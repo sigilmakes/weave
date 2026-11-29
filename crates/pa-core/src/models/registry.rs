@@ -661,6 +661,14 @@ impl ModelRegistry {
     /// auth). Both fetches are awaited, so the resolved catalog reflects
     /// them when the call returns.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
+        self.refresh_available_models_forced(false).await.0
+    }
+
+    /// [`ModelRegistry::refresh_available_models`] with the report from the
+    /// same pass, so callers can tell an empty catalog from failed discovery.
+    pub async fn refresh_available_models_with_report(
+        &mut self,
+    ) -> (Vec<Model>, pa_types::model_refresh::ModelRefreshReport) {
         self.refresh_available_models_forced(false).await
     }
 
@@ -671,17 +679,22 @@ impl ModelRegistry {
         &mut self,
         trigger: crate::models::RefreshTrigger,
     ) -> Vec<Model> {
-        self.refresh_available_models_forced(trigger.forced()).await
+        self.refresh_available_models_forced(trigger.forced())
+            .await
+            .0
     }
 
-    async fn refresh_available_models_forced(&mut self, force: bool) -> Vec<Model> {
+    async fn refresh_available_models_forced(
+        &mut self,
+        force: bool,
+    ) -> (Vec<Model>, pa_types::model_refresh::ModelRefreshReport) {
         let policy = if force {
             pa_models::RefreshPolicy::Force
         } else {
             pa_models::RefreshPolicy::IfStale
         };
-        self.update_catalog(policy, None).await;
-        self.get_available().into_iter().cloned().collect()
+        let report = self.update_catalog(policy, None).await;
+        (self.get_available().into_iter().cloned().collect(), report)
     }
 
     fn is_authorized_private_model(&self, model: &Model) -> bool {

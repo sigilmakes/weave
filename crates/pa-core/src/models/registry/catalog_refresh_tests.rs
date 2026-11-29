@@ -1224,3 +1224,30 @@ async fn a_defaults_change_keeps_the_last_good_discovery_cache() {
         "the last-good snapshot survives a failed refresh after defaults change"
     );
 }
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn the_reporting_refresh_pairs_an_empty_catalog_with_its_failed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let server = Loopback::start(HashMap::new()).await;
+    write_fact_plugin(&agent_dir, &server.base, 32_768);
+    let mut registry = ModelRegistry::create_for_agent_dir(auth(json!({})), &agent_dir);
+    let (models, report) = registry.refresh_available_models_with_report().await;
+    assert!(models.is_empty());
+    let gateway = report
+        .sources
+        .iter()
+        .find(|source| source.source == "gateway")
+        .expect("the plugin source is reported");
+    assert_eq!(
+        gateway,
+        &ModelRefreshSourceResult {
+            source: "gateway".into(),
+            status: ModelRefreshStatus::Failed,
+            model_count: None,
+            reason: Some(ModelRefreshReason::Network),
+        }
+    );
+}
