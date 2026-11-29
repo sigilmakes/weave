@@ -1601,6 +1601,20 @@ fn request_sandboxed_daemon_shutdown(socket: &std::path::Path) {
             eprintln!("supervisor at {} did not send a shutdown hello within 300 ms; terminating owned process tree", socket.display());
             return;
         }
+        // A supervisor already on its way down can reset the connection before
+        // its hello; the helper's job is best-effort sandbox teardown.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            eprintln!(
+                "supervisor at {} reset before its shutdown hello; terminating owned process tree",
+                socket.display()
+            );
+            return;
+        }
         Err(error) => panic!("supervisor shutdown hello at {}: {error}", socket.display()),
     };
     if hello_bytes == 0 {
@@ -1645,6 +1659,18 @@ fn request_sandboxed_daemon_shutdown(socket: &std::path::Path) {
                 ) =>
             {
                 eprintln!("supervisor {pid} did not acknowledge shutdown at {}; terminating owned process tree", socket.display());
+                break;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                eprintln!(
+                    "supervisor {pid} reset during shutdown at {}; terminating owned process tree",
+                    socket.display()
+                );
                 break;
             }
             Err(error) => panic!("supervisor {pid} shutdown at {}: {error}", socket.display()),
