@@ -47,6 +47,27 @@ fn session_flags_map_to_selections() {
     );
 }
 
+/// The launch prompt reaches the first session an agents-view launch opens and
+/// never the one a later switch opens.
+#[test]
+fn a_switched_session_never_replays_the_launch_prompt() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let mut options = build_tui_options(
+        &run_options_for_continue(dir.path()),
+        dir.path().join("daemon.sock"),
+        std::sync::Arc::new(std::sync::Mutex::new(
+            pa_tui::prompt_stash::PromptStashStore::default(),
+        )),
+    )
+    .expect("tui options");
+    options.initial_message = Some("aggents".to_string());
+    let launch = opened_session_options(&mut options, SessionSelection::New);
+    let switched =
+        opened_session_options(&mut options, SessionSelection::Attach("other".to_string()));
+    assert_eq!(launch.initial_message.as_deref(), Some("aggents"));
+    assert_eq!(switched.initial_message, None);
+}
+
 fn run_options_for_continue(dir: &std::path::Path) -> RunOptions {
     use crate::mode::{AppMode, RuntimeConfig};
     RunOptions {
