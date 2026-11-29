@@ -1,2 +1,2 @@
 - Lua plugins can now register a provider fact without a fixed model list: the model registry discovers the provider's models from its OpenAI-compatible `/v1/models` endpoint, and chat runs through the native completions transport.
-- Keyless local providers such as llama-swap complete requests without an API key, and fact-only provider plugins load in sessions without a runtime `run` hook; see `docs/lua-plugins.md`, `docs/lua-provider-facts.md`, and `docs/plugins/llama-swap.lua`.
+- Keyless local OpenAI-compatible providers complete requests without an API key, and fact-only provider plugins load in sessions without a runtime `run` hook; see `docs/lua-plugins.md` and `docs/lua-provider-facts.md`.

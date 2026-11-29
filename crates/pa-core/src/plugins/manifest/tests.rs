@@ -60,7 +60,7 @@ fn facts_load_from_relative_sources_and_keep_extra_data() {
         "plugins/local.lua",
         r#"
         return {providers = {
-          {name = "llama-swap", url = "http://127.0.0.1:8090/v1", protocol = "openai",
+          {name = "local-openai", url = "http://127.0.0.1:8080/v1", protocol = "openai",
            auth = null,
            headers = {["x-local"] = "1"},
            defaults = {reasoning = false},
@@ -74,8 +74,8 @@ fn facts_load_from_relative_sources_and_keep_extra_data() {
     assert_eq!(catalog.providers.len(), 1);
     let fact = &catalog.providers[0];
     assert_eq!(fact.plugin, "local");
-    assert_eq!(fact.name, "llama-swap");
-    assert_eq!(fact.url.as_deref(), Some("http://127.0.0.1:8090/v1"));
+    assert_eq!(fact.name, "local-openai");
+    assert_eq!(fact.url.as_deref(), Some("http://127.0.0.1:8080/v1"));
     assert_eq!(fact.protocol.as_deref(), Some("openai"));
     assert_eq!(fact.auth, Some(Value::Null));
     assert_eq!(fact.headers, Some(json!({"x-local": "1"})));
