@@ -237,6 +237,6 @@ with identical fixtures and report absolute values as well as ratios.
   Run affected `agents_view_*_headless` targets explicitly (Cargo's `--test` takes
   a target name, not a shell filename glob). Preserve existing budgets and waits;
   do not loosen tests to make an optimization appear successful.
-- A user-visible implementation needs the repository's TypeScript parity-diff
-  evidence for frames and inputs, plus normal merge gates. This document neither
-  supplies that evidence nor authorizes a harness/CI change.
+- A user-visible implementation needs the repository's visible-change evidence
+  for frames and inputs, plus normal merge gates. This document neither supplies
+  that evidence nor authorizes a harness/CI change.

@@ -19,16 +19,17 @@ Every contributor (human or agent) must read this before working on this repo.
 - Mnemosyne `origin` is the source of truth. Forgejo mirrors branches and tags to GitHub.
   Push only to `origin`; do not publish to `github` or `upstream`.
 - Keep this repository, its history, issues, and remotes. `upstream/main` is reference
-  material, not an automatic merge target. Preserve a TypeScript rollback checkpoint.
+  material, not an automatic merge target. The TypeScript rollback checkpoint
+  `archive/typescript-2026-10-18` stays in history only: no build, test, or gate
+  consults it.
 - Use Forgejo issues and PRs. Upstream release scripts and archived workflows are
   reference material, not this fork's publication procedure.
 - Routine validated commits and pushes are authorized for this fork. Releases and
   installation changes need explicit authorization for the change being deployed.
 - Test with isolated home, agent, session, kernel-venv, temporary, and daemon socket
   paths. Use local fake providers and MCP servers, never live user credentials.
-- TypeScript parity reference for downstream behavior is the preserved fork checkpoint
-  `archive/typescript-2026-10-18` (`239dbe344fcaf671af9898906ff952be73995614`), not
-  upstream `v0.9.8`. Set `PA_TS_REFERENCE` to a read-only checkout of that checkpoint.
+- The TypeScript implementation is reference material read out of git history when a
+  question needs it, not a comparison target for this fork's tests or CI.
 
 ## Style and structure
 
@@ -75,8 +76,8 @@ Every contributor (human or agent) must read this before working on this repo.
 - Do not add tests for statically defined values.
 - Do not add negative tests for logic that was removed.
 - Bug fixes need a regression test that fails without the fix.
-- Verifiers over self-assessment: tmux user-level tests, differential tests against the TS binary
-  on PATH, golden corpora replayed against real captured data. No lane merges without its verifier
+- Verifiers over self-assessment: tmux user-level tests, golden corpora replayed against real
+  captured data, headless frame and transcript fixtures. No lane merges without its verifier
   passing, rerun by the reviewer where feasible.
 - Tests must wait for observable readiness, not fixed sleeps or retry-to-green loops. If a
   test must be disabled, give a reason at the test. Use isolated ports and temporary paths, and
@@ -105,16 +106,11 @@ do not establish it.
   published. `make check` mirrors the local checks; `.forgejo/workflows/ci.yml` is the
   downstream CI entry point. Archived upstream workflows are reference material, not
   publication authority. Growth past 2,000 lines is review guidance, not a merge limit.
-- **Parity-diff evidence is a merge gate** (the port's definition, not optional polish): every PR
-  that touches a user-visible surface must include a "parity-diff evidence" section in its
-  description showing the TS-binary comparison for what it changed: (1) rendered output —
-  frame-diff vs the TS binary;
-  (2) interactive behavior — the same input handled identically (keys, mouse, timing); 
-  (3) wire parity — byte-compare the TS daemon's traffic for protocol changes; (4) user-visible
-  invariants — every user action produces the same visible reaction as TS (`/compact` shows
-  started+completed; `/model` shows the selector). A feature
-  that "works" but was never diffed against the TS binary does not pass review. If TS shows it,
-  Rust shows it identically; if Rust shows something TS does not, that is also a parity bug.
+- **Visible-change evidence is a merge gate**: every PR that touches a user-visible surface
+  must include an evidence section in its description showing what it changed and how it was
+  observed — the headless or e2e fixture that covers it, the frame or transcript it produces,
+  and the wire bytes for a protocol change. Diffing against the TypeScript binary is no longer
+  part of this gate: the reference is not built or installed here.
 - PRs must state ownership compliance (crate README scope/non-goals/public API, dependency
   direction) and classify the change: internals, new `pub` surface, or a new
   dependency/cross-crate re-export. The latter two are architectural changes — an innocent-looking

@@ -15,14 +15,13 @@ package version in the release notes. The source-release tag does not restamp
 ## Release gate
 
 1. Review the candidate through a Forgejo PR against the current `origin/main`.
-   Preserve `archive/typescript-2026-10-18` at
-   `239dbe344fcaf671af9898906ff952be73995614` as the TypeScript rollback checkpoint.
+   The TypeScript checkpoint `archive/typescript-2026-10-18` stays in git
+   history as reference; nothing in the release gate builds or diffs it.
 2. Verify the exact candidate with `make check` in the pinned `nix develop`
    environment and with `nix flake check --no-update-lock-file`. The full Rust
    gate is formatting, workspace clippy with `-D warnings`, and workspace tests.
    The audited Nix test subset is additional evidence, not a replacement.
-   Include the parity-diff evidence required by `AGENTS.md` for user-visible
-   changes. Keep test state and credentials isolated.
+   Keep test state and credentials isolated.
 3. Validate the installed Nix wrapper and its Python kernel in isolated state.
    A source build alone does not prove installed runtime readiness. Do not use
    a shared Cargo target as evidence without proving the executed binary's
@@ -78,7 +77,7 @@ or MCP credentials. Provider and MCP integration tests must use local fakes.
 A missing prerequisite, failed test, or timeout blocks the release; do not turn
 it into a green gate by filtering the workspace suite or silently skipping
 kernel preparation. Some individual tests have their own skip conditions;
-a workspace pass does not replace installed-kernel or parity evidence. Native
+a workspace pass does not replace installed-kernel evidence. Native
 verification is required before claiming this job passes on the fleet runner.
 
 For a minimal installed-kernel preparation probe, run the exact installed
@@ -110,9 +109,8 @@ scripts/update-prime-agent <40-character-commit-SHA>
 
 Review and validate that separate flake/lock change. Follow `/config`'s commit,
 push, and deployment rules; publishing a source release does not authorize a
-fleet pin update or deployment. Keep the TypeScript checkpoint available for a
-reviewed rollback. Nix-owned installations refuse self-update and rollback
-through the upstream installer.
+fleet pin update or deployment. Nix-owned installations refuse self-update and
+rollback through the upstream installer.
 
 ## Reference material, not publication authority
 
