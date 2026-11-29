@@ -35,7 +35,7 @@ Daemon wire mechanics shared by the serving side (pa-daemon) and clients (pa-tui
   log-file discovery, `--since`/`--until` window parsing, and report
   rendering belong to pa-cli; the notice polling, rotation-safe
   incremental reads, and dismissal horizons belong to pa-tui.
-- `themes`: the bundled theme definition files (`prime`/`dark`/`light`) as
+- `themes`: the bundled theme definition files (`weave`/`dark`/`light`) as
   pure data, shared by the TUI's theme loader (pa-tui renders terminal
   colors from them) and the session HTML exporter (pa-core resolves them
   into CSS variables). Everything built on top of the files — terminal

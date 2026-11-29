@@ -4,7 +4,7 @@ use crate::settings_menu::{SettingsCurrentValues, SettingsMenu, SettingsMenuActi
 use serde_json::{json, Value};
 
 fn custom_json() -> Value {
-    let mut value: Value = serde_json::from_str(PRIME_JSON).unwrap();
+    let mut value: Value = serde_json::from_str(WEAVE_JSON).unwrap();
     value["name"] = json!("Terminal native");
     value["vars"] = json!({"ansi": 4, "accentAlias": "ansi", "native": "", "resetAlias": "native"});
     let colors = value["colors"].as_object_mut().unwrap();
@@ -118,11 +118,11 @@ fn custom_discovery_is_sorted_unique_and_ignores_non_theme_entries() {
     std::fs::create_dir(dir.path().join("directory.json")).unwrap();
     assert_eq!(
         available_theme_names_in(dir.path()).unwrap(),
-        vec!["dark", "light", "prime", "terminal-native", "z-last"]
+        vec!["dark", "light", "terminal-native", "weave", "z-last"]
     );
     assert_eq!(
         available_theme_names_in(&dir.path().join("missing")).unwrap(),
-        vec!["dark", "light", "prime"]
+        vec!["dark", "light", "weave"]
     );
     let file = dir.path().join("not-a-directory");
     std::fs::write(&file, "x").unwrap();
@@ -142,7 +142,7 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
             std::fs::create_dir_all(agent_dir.join("themes")).unwrap();
             write_theme(&agent_dir.join("themes"), "terminal-native", &custom_json());
             // A builtin collision cannot replace the builtin's palette.
-            write_theme(&agent_dir.join("themes"), "prime", &custom_json());
+            write_theme(&agent_dir.join("themes"), "weave", &custom_json());
         }
         for use_override in [false, true] {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -180,11 +180,11 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
         return;
     }
     let names = available_theme_names().unwrap();
-    assert_eq!(names, vec!["dark", "light", "prime", "terminal-native"]);
+    assert_eq!(names, vec!["dark", "light", "terminal-native", "weave"]);
     let theme = crate::app::load_theme("terminal-native");
     assert_eq!(
-        load_named_theme("prime", ColorMode::TrueColor).unwrap(),
-        Theme::builtin("prime", ColorMode::TrueColor)
+        load_named_theme("weave", ColorMode::TrueColor).unwrap(),
+        Theme::builtin("weave", ColorMode::TrueColor)
     );
     for name in [
         "../escape",
@@ -198,17 +198,17 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
         assert!(load_named_theme(name, ColorMode::TrueColor).is_err());
         assert_eq!(
             crate::app::load_theme(name),
-            Theme::builtin("prime", ColorMode::TrueColor)
+            Theme::builtin("weave", ColorMode::TrueColor)
         );
     }
     assert_eq!(
         crate::app::load_theme(""),
-        Theme::builtin("prime", ColorMode::TrueColor)
+        Theme::builtin("weave", ColorMode::TrueColor)
     );
     let kb = crate::keybindings::KeybindingsManager::new();
     let values = SettingsCurrentValues {
         available_themes: names,
-        theme: "prime".to_string(),
+        theme: "weave".to_string(),
         ..Default::default()
     };
     let mut menu = SettingsMenu::new(crate::settings_menu::settings_menu_rows(&values));
@@ -218,9 +218,10 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
     assert!(lines.iter().any(|line| line
         .iter()
         .any(|span| span.content.contains("terminal-native"))));
-    for _ in 0..3 {
-        menu.handle_key("down", &kb);
-    }
+    // The list opens at its first name (dark); two steps down reach the
+    // custom theme before the default.
+    menu.handle_key("down", &kb);
+    menu.handle_key("down", &kb);
     let mut view = crate::view::AgentView::new(theme);
     view.settings_menu = Some(menu);
     view.editor.set_text("native prompt");
@@ -254,6 +255,6 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
     assert!(load_named_theme("terminal-native", ColorMode::TrueColor).is_err());
     assert_eq!(
         crate::app::load_theme("terminal-native"),
-        Theme::builtin("prime", ColorMode::TrueColor)
+        Theme::builtin("weave", ColorMode::TrueColor)
     );
 }

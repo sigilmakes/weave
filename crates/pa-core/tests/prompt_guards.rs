@@ -494,7 +494,8 @@ fn core_layer_documents_the_real_tool_surface() {
 
 /// The packaged skill set at TS tip `f62dae4d0` (`packages/coding-agent/skills/`): the generic
 /// `mcp` doc skill in, the per-service linear/notion pair out (TS removed theirs when the generic
-/// MCP surface landed).
+/// MCP surface landed), and the Prime Intellect product skill out (Weave keeps that inference
+/// provider, not its training, sandbox, and compute product surface).
 const TS_PACKAGED_SKILL_SET: &[&str] = &[
     "agent-message",
     "agent-observe",
@@ -503,13 +504,12 @@ const TS_PACKAGED_SKILL_SET: &[&str] = &[
     "edit",
     "goal",
     "mcp",
-    "prime-intellect",
     "rlm-heartbeat",
     "skill-creator",
     "websearch",
 ];
 
-/// The loadable skill set is exactly the historical TS set.
+/// The loadable skill set is the historical TS set without the retired product skill.
 /// The generic `mcp` skill stays markdown-only, and the retired per-service pair stays gone.
 #[pa_test_scratch::pa_test]
 #[test]

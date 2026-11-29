@@ -1,4 +1,4 @@
-//! The `prime`, `dark`, and `light` built-in palettes with the TS JSON
+//! The `weave`, `dark`, and `light` built-in palettes with the TS JSON
 //! themes' variable/color layout; colors resolve to truecolor or 256-color
 //! ANSI depending on `COLORTERM`/`TERM`.
 
@@ -784,21 +784,21 @@ fn bg_name_lookup(name: &str) -> Option<&'static str> {
 
 /// The bundled theme files, shared with the session HTML exporter
 /// via [`pa_types::themes`].
-pub const PRIME_JSON: &str = pa_types::themes::PRIME_THEME_JSON;
+pub const WEAVE_JSON: &str = pa_types::themes::WEAVE_THEME_JSON;
 pub const DARK_JSON: &str = pa_types::themes::DARK_THEME_JSON;
 pub const LIGHT_JSON: &str = pa_types::themes::LIGHT_THEME_JSON;
 
-/// Resolve a bundled theme JSON by name, falling back to the prime
+/// Resolve a bundled theme JSON by name, falling back to the default
 /// theme when the name is unknown.
 ///
 /// # Panics
 ///
-/// Panics only if the bundled `prime` theme JSON fails to parse.
+/// Panics only if the bundled default theme JSON fails to parse.
 #[must_use]
 pub fn builtin_theme_json(name: &str) -> ThemeJson {
-    let raw = pa_types::themes::builtin_theme_json(name).unwrap_or(PRIME_JSON);
+    let raw = pa_types::themes::builtin_theme_json(name).unwrap_or(WEAVE_JSON);
     serde_json::from_str(raw)
-        .unwrap_or_else(|_| serde_json::from_str(PRIME_JSON).expect("prime.json is valid"))
+        .unwrap_or_else(|_| serde_json::from_str(WEAVE_JSON).expect("weave.json is valid"))
 }
 
 /// Names are portable file stems, never paths or terminal control text.
@@ -867,7 +867,11 @@ pub(crate) enum ThemeSource {
 
 impl ThemeSource {
     pub(crate) fn resolve(name: &str) -> Result<Self> {
-        let name = if name.is_empty() { "prime" } else { name };
+        let name = if name.is_empty() {
+            pa_types::themes::DEFAULT_THEME_NAME
+        } else {
+            name
+        };
         anyhow::ensure!(valid_theme_name(name), "invalid theme name: {name:?}");
         if pa_types::themes::builtin_theme_json(name).is_some() {
             return Ok(Self::Builtin(name.to_string()));
@@ -926,7 +930,7 @@ pub fn load_theme_from_path(path: &std::path::Path, mode: ColorMode) -> Result<T
     // Match the TS schema: mdBody is optional. All other renderer slots are
     // required so an incomplete file never silently paints unstyled text. The
     // canvas and export metadata are not required.
-    let defaults = builtin_theme_json("prime");
+    let defaults = builtin_theme_json(pa_types::themes::DEFAULT_THEME_NAME);
     for name in defaults.colors.keys() {
         if (fg_name_lookup(name).is_some() || bg_name_lookup(name).is_some())
             && name.as_str() != "mdBody"
@@ -952,8 +956,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prime_theme_resolves() {
-        let theme = Theme::builtin("prime", ColorMode::TrueColor);
+    fn weave_theme_resolves() {
+        let theme = Theme::builtin("weave", ColorMode::TrueColor);
         let accent = theme.fg_style(ThemeColor::Accent);
         match accent.fg {
             Some(Color::Rgb(0x7c, 0x6f, 0xaf)) => {}
@@ -961,6 +965,20 @@ mod tests {
         }
         let panel = theme.bg_style(ThemeBg::ToolPanelBg);
         assert!(matches!(panel.bg, Some(Color::Rgb(0x0d, 0x0d, 0x10))));
+    }
+
+    /// A `theme: "prime"` settings value written before the rename loads the
+    /// default palette, not a missing-theme fallback.
+    #[test]
+    fn the_legacy_default_theme_name_loads_the_default_palette() {
+        let legacy = Theme::builtin(
+            pa_types::themes::LEGACY_DEFAULT_THEME_NAME,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(
+            legacy,
+            Theme::builtin(pa_types::themes::DEFAULT_THEME_NAME, ColorMode::TrueColor)
+        );
     }
 
     #[test]
@@ -971,7 +989,7 @@ mod tests {
 
     #[test]
     fn var_reference_resolves() {
-        let theme = Theme::builtin("prime", ColorMode::Color256);
+        let theme = Theme::builtin("weave", ColorMode::Color256);
         let accent = theme.fg_style(ThemeColor::Accent);
         assert!(matches!(accent.fg, Some(Color::Indexed(_))));
     }
@@ -992,11 +1010,11 @@ mod tests {
 
     #[test]
     fn the_selection_style_is_the_hover_color_never_the_accent() {
-        let theme = Theme::builtin("prime", ColorMode::TrueColor);
+        let theme = Theme::builtin("weave", ColorMode::TrueColor);
         assert_eq!(
             theme.selection_row_style(),
             theme.hover_row_style(),
-            "prime: the selection paints the hover's own band — the one-color ruling"
+            "weave: the selection paints the hover's own band — the one-color ruling"
         );
         assert_ne!(
             theme.selection_row_style().bg,
@@ -1044,7 +1062,7 @@ mod tests {
 
     #[test]
     fn soft_selection_reads_off_the_editor_surface() {
-        for name in ["prime", "dark", "light"] {
+        for name in ["weave", "dark", "light"] {
             for mode in [ColorMode::TrueColor, ColorMode::Color256] {
                 let theme = Theme::builtin(name, mode);
                 let wash = theme
@@ -1069,14 +1087,14 @@ mod tests {
 
     #[test]
     fn soft_selection_pins_the_contrast_ladder_values() {
-        let prime = Theme::builtin("prime", ColorMode::TrueColor);
+        let weave = Theme::builtin("weave", ColorMode::TrueColor);
         assert_eq!(
-            prime.soft_selection_style().bg,
+            weave.soft_selection_style().bg,
             Some(Color::Rgb(54, 54, 58))
         );
-        let prime256 = Theme::builtin("prime", ColorMode::Color256);
+        let weave256 = Theme::builtin("weave", ColorMode::Color256);
         assert_eq!(
-            prime256.soft_selection_style().bg,
+            weave256.soft_selection_style().bg,
             Some(Color::Indexed(237))
         );
         let dark = Theme::builtin("dark", ColorMode::TrueColor);
@@ -1128,7 +1146,7 @@ mod tests {
 
     #[test]
     fn the_hover_band_and_the_selection_share_one_color() {
-        for name in ["prime", "dark", "light"] {
+        for name in ["weave", "dark", "light"] {
             for mode in [ColorMode::TrueColor, ColorMode::Color256] {
                 let theme = Theme::builtin(name, mode);
                 let hover = theme.hover_row_style();
@@ -1163,7 +1181,7 @@ mod tests {
 
     #[test]
     fn the_hover_band_splits_on_grapheme_clusters() {
-        let theme = Theme::builtin("prime", ColorMode::TrueColor);
+        let theme = Theme::builtin("weave", ColorMode::TrueColor);
         let combining = "e\u{301}x";
         let wide = "\u{4e2d}y";
         let mut line = vec![crate::Span::raw(combining), crate::Span::raw(wide)];
@@ -1195,7 +1213,7 @@ mod tests {
 
     #[test]
     fn the_hover_band_covers_its_columns_and_never_demotes_the_selection() {
-        let theme = Theme::builtin("prime", ColorMode::TrueColor);
+        let theme = Theme::builtin("weave", ColorMode::TrueColor);
         let mut line = vec![
             crate::Span::raw("plain "),
             crate::Span::styled("focused".to_string(), theme.selection_row_style()),

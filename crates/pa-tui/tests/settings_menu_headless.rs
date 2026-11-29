@@ -403,7 +403,7 @@ fn options(socket: PathBuf, settings: Arc<RecordingSettings>) -> InteractiveOpti
         initial_message: None,
         show_images: true,
         fullscreen_mouse: true,
-        theme: "prime".to_string(),
+        theme: "weave".to_string(),
         code_block_indent: "  ".to_string(),
         tree_filter_mode: String::new(),
         branch_summary_skip_prompt: false,
@@ -423,7 +423,7 @@ fn options(socket: PathBuf, settings: Arc<RecordingSettings>) -> InteractiveOpti
 
 /// Run a plan against the mock daemon, with the recording settings seam.
 fn run_plan(steps: Vec<HeadlessStep>) -> (Vec<String>, Arc<RecordingSettings>) {
-    run_plan_with_themes(steps, &[], "prime")
+    run_plan_with_themes(steps, &[], "weave")
 }
 
 fn run_plan_with_themes(
@@ -790,7 +790,7 @@ fn threshold_percentage_cycles_through_the_persistence_seam() {
 #[pa_test_scratch::pa_test]
 #[test]
 fn a_discovered_custom_theme_is_rendered_previewed_and_persisted() {
-    let mut theme: Value = serde_json::from_str(pa_tui::theme::PRIME_JSON).unwrap();
+    let mut theme: Value = serde_json::from_str(pa_tui::theme::WEAVE_JSON).unwrap();
     theme["name"] = json!("terminal-native");
     theme["vars"] = json!({"native": "", "blue": 4, "alias": "blue"});
     for color in theme["colors"].as_object_mut().unwrap().values_mut() {
@@ -810,7 +810,8 @@ fn a_discovered_custom_theme_is_rendered_previewed_and_persisted() {
             needle: "terminal-native".into(),
             timeout_ms: 5000,
         },
-        HeadlessStep::Key(key(KeyCode::Down)),
+        // The list opens at its first name (dark); two steps down reach the
+        // custom theme before the default.
         HeadlessStep::Key(key(KeyCode::Down)),
         HeadlessStep::Key(key(KeyCode::Down)),
         HeadlessStep::WaitRender {
@@ -823,7 +824,7 @@ fn a_discovered_custom_theme_is_rendered_previewed_and_persisted() {
             timeout_ms: 5000,
         },
     ]);
-    let (frames, settings) = run_plan_with_themes(steps, &[("terminal-native", theme)], "prime");
+    let (frames, settings) = run_plan_with_themes(steps, &[("terminal-native", theme)], "weave");
     assert!(frames
         .iter()
         .any(|frame| frame.contains("› terminal-native")));
@@ -856,18 +857,18 @@ fn an_invalid_discovered_theme_shows_a_diagnostic_and_is_not_persisted() {
         },
         HeadlessStep::Key(key(KeyCode::Esc)),
         HeadlessStep::WaitRender {
-            needle: "using prime".into(),
+            needle: "using weave".into(),
             timeout_ms: 5000,
         },
     ]);
     let (frames, settings) = run_plan_with_themes(
         steps,
         &[("broken", json!({"name":"broken", "colors":{"text":999}}))],
-        "prime",
+        "weave",
     );
     let all = frames.join("\n");
     assert!(all.contains("invalid colors token"), "{all}");
-    assert!(all.contains("using prime"), "{all}");
+    assert!(all.contains("using weave"), "{all}");
     assert!(settings.log().is_empty(), "a rejected theme is never saved");
 }
 
@@ -878,7 +879,7 @@ fn bad_startup_themes_keep_a_visible_diagnostic_after_the_initial_paint() {
         let (frames, settings) = run_plan_with_themes(
             vec![
                 HeadlessStep::WaitRender {
-                    needle: "using prime".into(),
+                    needle: "using weave".into(),
                     timeout_ms: 3000,
                 },
                 HeadlessStep::Type("native draft".into()),
@@ -897,7 +898,7 @@ fn bad_startup_themes_keep_a_visible_diagnostic_after_the_initial_paint() {
             "theme name remains visible: {final_frame}"
         );
         assert!(
-            final_frame.contains("using prime"),
+            final_frame.contains("using weave"),
             "fallback remains visible: {final_frame}"
         );
         assert!(!frames.join("\n").contains("timed out waiting"));
@@ -911,7 +912,8 @@ fn bad_startup_themes_keep_a_visible_diagnostic_after_the_initial_paint() {
 #[pa_test_scratch::pa_test]
 #[test]
 fn valid_startup_themes_are_silent_and_do_not_rewrite_preferences() {
-    let custom: Value = serde_json::from_str(pa_tui::theme::PRIME_JSON).unwrap();
+    let custom: Value = serde_json::from_str(pa_tui::theme::WEAVE_JSON).unwrap();
+    // "prime" is the default theme's pre-rename name; a stored value still loads silently.
     for initial_theme in ["", "prime", "dark", "light", "terminal-native"] {
         let (frames, settings) = run_plan_with_themes(
             vec![HeadlessStep::Type("native draft".into())],
@@ -920,7 +922,7 @@ fn valid_startup_themes_are_silent_and_do_not_rewrite_preferences() {
         );
         let all = frames.join("\n");
         assert!(all.contains("native draft"), "{all}");
-        assert!(!all.contains("using prime"), "valid theme warned: {all}");
+        assert!(!all.contains("using weave"), "valid theme warned: {all}");
         assert!(!all.contains("⚠"), "valid theme warned: {all}");
         assert!(settings.log().is_empty(), "startup never saves a theme");
     }
@@ -944,7 +946,7 @@ fn a_stalled_startup_theme_does_not_hold_first_paint_or_typing() {
             },
             HeadlessStep::Timestamp(paint_tx),
             HeadlessStep::WaitRender {
-                needle: "using prime".into(),
+                needle: "using weave".into(),
                 timeout_ms: 3000,
             },
         ],
@@ -977,7 +979,7 @@ fn a_stalled_startup_theme_does_not_hold_first_paint_or_typing() {
     assert!(renders > 0, "timestamp follows a real rendered frame");
     let final_frame = frames.last().unwrap();
     assert!(final_frame.contains("native draft"), "{final_frame}");
-    assert!(final_frame.contains("using prime"), "{final_frame}");
+    assert!(final_frame.contains("using weave"), "{final_frame}");
     assert!(!frames.join("\n").contains("timed out waiting"));
     assert!(settings.log().is_empty());
 }

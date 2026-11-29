@@ -208,7 +208,7 @@ mod tests {
         let choice = OnboardingChoice::new(
             vec![
                 option("Personal account", None),
-                option("Prime", Some("prime-intellect")),
+                option("Team account", Some("acme-org")),
             ],
             Some(1),
             choice_config(None),
@@ -217,7 +217,7 @@ mod tests {
         // blank, prompt, blank, then the two option rows.
         assert_eq!(lines.len(), 5);
         let unselected = &lines[3];
-        // Label width = max(16, 19) → row width max(30, 2 + 19 + 6) = 30.
+        // Label width = max(16, 12 + 2 + 8) → row width max(30, 2 + 22 + 6) = 30.
         assert_eq!(
             unselected[1],
             Span::styled("  Personal account", theme.fg_style(ThemeColor::Muted))
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(
             selected[1],
             Span::styled(
-                "> Prime",
+                "> Team account",
                 theme
                     .fg_style(ThemeColor::Text)
                     .add_modifier(Modifier::BOLD)
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(
             selected[2],
             Span::styled(
-                format!("  @prime-intellect{}", " ".repeat(30 - 7 - 18)),
+                format!("  @acme-org{}", " ".repeat(30 - 14 - 11)),
                 theme.fg_style(ThemeColor::Dim).bg(wash)
             )
         );

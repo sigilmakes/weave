@@ -1,0 +1,4 @@
+- The built-in default theme is now `weave`; a settings file that still names the old `prime` theme keeps loading the same palette.
+- The `prime-intellect` product skill is no longer bundled: Prime Inference stays a provider, while the training, sandbox, and compute product surface no longer ships with the agent.
+- Removed the retired upstream daily-statistics report (`docs/daily-stats.md` and its scripts) and the stale pre-rename resource baseline (`docs/agent-resource-baseline.*`).
+- `docs/configuration-as-data.md` now describes the shipped `~/.weave/agent` directory instead of the pre-rename `.prime/agent` path.

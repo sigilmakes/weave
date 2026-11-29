@@ -74,7 +74,7 @@ async fn a_refused_startup_theme_falls_back_with_a_warning() {
         crate::theme::ColorMode::TrueColor,
     )
     .await;
-    assert_eq!(theme.name, "prime");
+    assert_eq!(theme.name, pa_types::themes::DEFAULT_THEME_NAME);
     assert!(
         warning.unwrap().contains("expected hex"),
         "the warning carries the load error"
@@ -96,7 +96,7 @@ async fn a_stalled_startup_theme_keeps_its_arm_and_paints_the_fallback() {
         crate::theme::ColorMode::TrueColor,
     )
     .await;
-    assert_eq!(theme.name, "prime");
+    assert_eq!(theme.name, pa_types::themes::DEFAULT_THEME_NAME);
     assert!(warning.is_none(), "a slow read is not an error");
     assert!(load.is_some(), "the late result keeps its arm");
     assert!(
