@@ -31,7 +31,7 @@ only to `origin`.
 - Explain the scope and how you validated the change.
 - Add or update tests for behavioral changes. Bug fixes need a regression test
   that fails without the fix.
-- User-visible changes need the parity-diff evidence described in
+- User-visible changes need the visible-change evidence described in
   [AGENTS.md](AGENTS.md).
 - State ownership compliance for crate changes as [AGENTS.md](AGENTS.md) requires.
 

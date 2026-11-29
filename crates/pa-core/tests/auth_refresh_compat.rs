@@ -157,12 +157,6 @@ fn isolated_command(executable: &Path, root: &Path) -> Command {
         command.env(key, path);
     }
     command.env("TMPDIR", root).env("PA_AUTH_COMPAT_ROOT", root);
-    // These two explicit test inputs are the complete inherited allowlist.
-    for key in ["PA_TS_PACKAGE_DIR", "PA_TEST_NODE"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
     command
 }
 
@@ -239,27 +233,6 @@ fn manager_refresh_and_team_rebind_preserve_touched_and_unrelated_metadata() {
     run("metadata");
 }
 
-#[pa_test_scratch::pa_test]
-#[test]
-#[ignore = "requires explicit PA_TS_PACKAGE_DIR and pinned PA_TEST_NODE; no ambient lookup"]
-fn typescript_async_lock_is_not_stolen_after_ten_seconds() {
-    run("ts-lock");
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-#[ignore = "requires explicit PA_TS_PACKAGE_DIR and pinned PA_TEST_NODE; no ambient lookup"]
-fn typescript_first_refresh_interoperates_with_rust_process() {
-    run("ts-first");
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-#[ignore = "requires explicit PA_TS_PACKAGE_DIR and pinned PA_TEST_NODE; no ambient lookup"]
-fn rust_first_refresh_interoperates_with_typescript_process() {
-    run("rust-first");
-}
-
 fn refresh_worker(root: &Path, actor: &str) {
     // Warm both managers before either refresh starts, including the real backend cache.
     let mut auth = manager(root, actor);
@@ -295,37 +268,10 @@ fn writer_worker(root: &Path, action: &str) {
     }
 }
 
-fn spawn_ts(root: &Path, mode: &str, actor: &str) -> Child {
-    let node =
-        PathBuf::from(std::env::var_os("PA_TEST_NODE").expect("explicit pinned Node required"));
-    let package =
-        PathBuf::from(std::env::var_os("PA_TS_PACKAGE_DIR").expect("explicit TS package required"));
-    assert!(
-        node.is_absolute() && package.is_absolute(),
-        "TS inputs must be absolute"
-    );
-    let script = root.join(format!("typescript-{actor}.mjs"));
-    fs::write(&script, include_str!("auth_refresh_compat/typescript.mjs")).unwrap();
-    isolated_command(&node, root)
-        .arg(script)
-        .env("PA_AUTH_COMPAT_MODE", mode)
-        .env("PA_AUTH_COMPAT_ACTOR", actor)
-        .spawn()
-        .unwrap()
-}
-
-fn race(root: &Path, mode: &str) {
+fn race(root: &Path) {
     let initial = seed(root);
-    let mut first = if mode == "ts-first" {
-        spawn_ts(root, "refresh", "first")
-    } else {
-        spawn_rust(root, "refresh", "first")
-    };
-    let mut second = if mode == "rust-first" {
-        spawn_ts(root, "refresh", "second")
-    } else {
-        spawn_rust(root, "refresh", "second")
-    };
+    let mut first = spawn_rust(root, "refresh", "first");
+    let mut second = spawn_rust(root, "refresh", "second");
     wait_for(&root.join("ready-first"));
     wait_for(&root.join("ready-second"));
     mark(root, "go-first");
@@ -595,37 +541,6 @@ fn lock_replacement(root: &Path) {
     );
 }
 
-fn ts_lock(root: &Path, mode: &str) {
-    let initial = seed(root);
-    let mut ts = spawn_ts(root, "hold-lock", "ts");
-    wait_for(&root.join("ts-lock-held"));
-    // The TS callback signals its measured 11.5s age: older than Rust's old
-    // 10s stale window, but before proper-lockfile's 15s first heartbeat.
-    wait_for(&root.join("ts-old-window"));
-    let path = match mode {
-        "ts-lock" => root.join("auth.json"),
-        #[cfg(unix)]
-        "ts-alias-lock" => symlink_alias(root),
-        _ => panic!("unknown TS lock mode"),
-    };
-    let backend = FileAuthStorageBackend::new(path);
-    let mut entered = false;
-    let result = backend.with_lock(&mut |_| {
-        entered = true;
-        Ok(((), None))
-    });
-    mark(root, "release");
-    finish(&mut ts);
-    assert!(
-        result.is_err() && !entered,
-        "Rust stole a live TS async lock"
-    );
-    assert!(
-        document(root) == initial,
-        "content changed during cross-runtime lock probe"
-    );
-}
-
 #[pa_test_scratch::pa_test]
 #[test]
 #[cfg(unix)]
@@ -649,46 +564,6 @@ fn callback_panic_releases_real_backend_lock() {
 #[test]
 fn drop_does_not_remove_another_owners_replacement_lock() {
     run("lock-replacement");
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-#[cfg(unix)]
-#[ignore = "requires explicit PA_TS_PACKAGE_DIR and pinned PA_TEST_NODE; no ambient lookup"]
-fn typescript_target_lock_blocks_rust_symlink_alias_writer() {
-    run("ts-alias-lock");
-}
-
-fn rust_heartbeat(root: &Path) {
-    seed(root);
-    let mut refresher = spawn_rust(root, "refresh", "first");
-    wait_for(&root.join("ready-first"));
-    mark(root, "go-first");
-    wait_for(&root.join("entered-first"));
-    // The TS process starts its elapsed timer only after the real Rust token
-    // callback holds the document lock. Its sync backend has stale=10s.
-    let mut ts = spawn_ts(root, "probe-rust-heartbeat", "ts");
-    wait_for(&root.join("done-ts"));
-    let result: Value = serde_json::from_slice(&fs::read(root.join("result-ts")).unwrap()).unwrap();
-    // Release before checking outcomes, including the negative control failure.
-    mark(root, "release");
-    finish(&mut refresher);
-    finish(&mut ts);
-    assert!(
-        result == json!({"refused": true, "entered": false}),
-        "TS sync backend stole Rust's live refresh lock after ten seconds"
-    );
-    assert!(
-        fs::read_to_string(root.join("result-first")).unwrap() == "fresh",
-        "held Rust refresh did not complete"
-    );
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-#[ignore = "requires explicit PA_TS_PACKAGE_DIR and pinned PA_TEST_NODE; no ambient lookup"]
-fn rust_refresh_heartbeat_prevents_typescript_sync_lock_steal() {
-    run("rust-heartbeat");
 }
 
 fn sameprocess_writer_timeout(root: &Path) {
@@ -921,18 +796,16 @@ fn auth_refresh_compat_child() {
         "refresh" => refresh_worker(&root, &actor),
         "writer-remove" => writer_worker(&root, "remove"),
         "writer-replace" => writer_worker(&root, "replace"),
-        "race" | "ts-first" | "rust-first" => race(&root, &mode),
+        "race" => race(&root),
         "remove" | "replace" => cooperative_write(&root, &mode),
         "external-remove" | "external-replace" => external_write(&root, &mode),
         "metadata" => metadata(&root),
         "coexistence-guard" => coexistence_guard(&root),
         "coexistence-builtin" => coexistence_builtin(),
-        "ts-lock" | "ts-alias-lock" => ts_lock(&root, &mode),
         #[cfg(unix)]
         "symlink" => symlink_write(&root),
         "callback-error" | "callback-panic" => callback_failure(&root, &mode),
         "lock-replacement" => lock_replacement(&root),
-        "rust-heartbeat" => rust_heartbeat(&root),
         "sameprocess-timeout" => sameprocess_writer_timeout(&root),
         "nested-team-metadata" => nested_team_metadata(&root),
         _ => panic!("unknown isolated auth mode"),

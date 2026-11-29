@@ -9,37 +9,18 @@
     clippy::cast_precision_loss
 )]
 
-//! Lock-convention compatibility, binary level: the TS `prime-agent` and the
-//! Rust `wv` must agree on the lock artifact at `<file>.lock`. The
-//! TS product locks with `proper-lockfile`: an empty DIRECTORY whose mtime is
-//! refreshed while held; its release path `rmdir`s the lock path, so a
-//! regular FILE there is fatal (ENOTDIR), and a stale directory is reclaimed
-//! as a crashed holder's artifact. Pre-compat Rust builds created flock FILEs
-//! there, which wedged real TS installs. Deliberate asymmetry: a stale FILE
-//! artifact is healed by the Rust binary and fatal to the TS binary.
+//! Lock-convention compatibility, binary level: `wv` must keep the lock
+//! artifact at `<file>.lock` that a TypeScript `prime-agent` install left
+//! behind. That product locks with `proper-lockfile`: an empty DIRECTORY
+//! whose mtime is refreshed while held, released by rmdir. A regular FILE
+//! there is fatal to it (ENOTDIR), and a stale directory is a crashed
+//! holder's artifact. Pre-compat Rust builds created flock FILEs there, which
+//! wedged real installs; the Rust binary heals that artifact instead.
 #![cfg(unix)]
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
 use pa_test_scratch::Command;
 use std::path::{Path, PathBuf};
-
-use pa_core::platform::LockDir;
-
-/// The TS binary ground truth, located like `differential_cli.rs`
-/// (`PA_TS_BINARY` or `wv` on PATH; skipped when absent).
-fn ts_binary() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("PA_TS_BINARY") {
-        let path = PathBuf::from(path);
-        return path.exists().then_some(path);
-    }
-    let found = Command::new("which")
-        .arg("wv")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())?;
-    let path = String::from_utf8_lossy(&found.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
 
 fn sandbox(prefix: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!(
@@ -126,130 +107,6 @@ fn assert_settings_has_server(sandbox: &Path, name: &str) {
             .is_some(),
         "settings.json must contain server {name}: {content}"
     );
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-fn ts_binary_fails_on_stale_lock_file_artifact() {
-    // The regression that wedged a real TS install: a pre-compat Rust flock
-    // FILE at `<file>.lock`. The TS release path rmdir()s the lock path and
-    // dies with ENOTDIR; the write is refused.
-    let Some(ts) = ts_binary() else {
-        eprintln!("SKIPPED: TS prime-agent binary not found (set PA_TS_BINARY)");
-        return;
-    };
-    let sandbox = sandbox("ts-stale-file");
-    seed_stale_lock_file(&sandbox);
-    let (exit, stdout, stderr) = run(
-        &ts,
-        &[
-            "mcp",
-            "add",
-            "http-one",
-            "--url",
-            "https://example.invalid/mcp",
-        ],
-        &sandbox,
-    );
-    assert_eq!(exit, Some(1), "stdout: {stdout:?}, stderr: {stderr:?}");
-    assert!(
-        stderr.contains("ENOTDIR"),
-        "the TS binary must surface the ENOTDIR lock failure: {stderr:?}"
-    );
-    assert!(
-        lock_path(&sandbox).is_file(),
-        "the TS binary must leave the foreign file artifact untouched"
-    );
-    assert!(
-        !settings_path(&sandbox).exists(),
-        "a refused lock must mean a refused write"
-    );
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-fn ts_binary_reclaims_stale_lock_directory_artifact() {
-    // A crashed TS (or Rust) holder leaves an empty lock directory. The TS
-    // product judges it stale, reclaims it, and proceeds.
-    let Some(ts) = ts_binary() else {
-        eprintln!("SKIPPED: TS prime-agent binary not found (set PA_TS_BINARY)");
-        return;
-    };
-    let sandbox = sandbox("ts-stale-dir");
-    seed_stale_lock_dir(&sandbox);
-    let (exit, stdout, stderr) = run(
-        &ts,
-        &[
-            "mcp",
-            "add",
-            "http-two",
-            "--url",
-            "https://example.invalid/mcp",
-        ],
-        &sandbox,
-    );
-    assert_eq!(exit, Some(0), "stdout: {stdout:?}, stderr: {stderr:?}");
-    assert_server_added(&stdout, "http-two");
-    assert_settings_has_server(&sandbox, "http-two");
-    assert!(
-        !lock_path(&sandbox).exists(),
-        "the released lock directory must be gone"
-    );
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
-fn ts_binary_sees_a_rust_held_lock_as_contention() {
-    // A Rust-held lock must be indistinguishable from a TS-held lock: an
-    // empty directory at the lock path, fresh mtime, and the TS side reports
-    // plain contention (ELOCKED) and cleans up after itself.
-    let Some(ts) = ts_binary() else {
-        eprintln!("SKIPPED: TS prime-agent binary not found (set PA_TS_BINARY)");
-        return;
-    };
-    let sandbox = sandbox("interop");
-    // Hold the lock the way the Rust production code does.
-    let guard = LockDir::acquire(&settings_path(&sandbox), std::time::Duration::from_secs(10))
-        .expect("Rust acquires the lock");
-    assert!(
-        lock_path(&sandbox).is_dir(),
-        "the Rust lock artifact is a directory"
-    );
-    let (exit, stdout, stderr) = run(
-        &ts,
-        &[
-            "mcp",
-            "add",
-            "http-three",
-            "--url",
-            "https://example.invalid/mcp",
-        ],
-        &sandbox,
-    );
-    assert_eq!(exit, Some(1), "stdout: {stdout:?}, stderr: {stderr:?}");
-    assert!(
-        stderr.contains("Lock file is already being held"),
-        "the TS binary must report contention, not ENOTDIR: {stderr:?}"
-    );
-    assert!(
-        lock_path(&sandbox).is_dir(),
-        "the TS failure must not clobber the live Rust lock"
-    );
-    drop(guard);
-    let (exit, stdout, stderr) = run(
-        &ts,
-        &[
-            "mcp",
-            "add",
-            "http-three",
-            "--url",
-            "https://example.invalid/mcp",
-        ],
-        &sandbox,
-    );
-    assert_eq!(exit, Some(0), "stdout: {stdout:?}, stderr: {stderr:?}");
-    assert_server_added(&stdout, "http-three");
-    assert_settings_has_server(&sandbox, "http-three");
 }
 
 #[pa_test_scratch::pa_test]

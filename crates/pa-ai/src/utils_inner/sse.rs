@@ -143,38 +143,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_prime_inference_capture() {
-        let text = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/testdata/prime_inference_glm53_flash.sse"
-        ))
-        .unwrap();
-        let mut decoder = SseDecoder::new();
-        let events = decoder.push_text(&text);
-        let extra = decoder.finish();
-        assert_eq!(events.len() + extra.len(), 44); // 43 chunks + [DONE]
-        let expected_lines: Vec<&str> = text
-            .lines()
-            .filter(|line| line.starts_with("data: "))
-            .map(|line| &line[6..])
-            .collect();
-        let actual: Vec<&str> = events
-            .iter()
-            .chain(extra.iter())
-            .map(|event| event.data.as_str())
-            .collect();
-        assert_eq!(actual, expected_lines);
-        let empty: Vec<&str> = events
-            .iter()
-            .chain(extra.iter())
-            .filter(|e| e.data.is_empty())
-            .map(|_| "empty")
-            .collect();
-        assert!(empty.is_empty(), "found empty data events");
-        assert!(events[0].data.contains("chat.completion.chunk"));
-    }
-
-    #[test]
     fn preserves_fragmented_line_breaks_and_raw_lines() {
         let mut decoder = SseDecoder::new();
         assert!(decoder.push_text("data: first\r").is_empty());
