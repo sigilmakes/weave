@@ -349,7 +349,8 @@ fn normalize(text: &str, sandbox: &Path) -> String {
         .replace(
             &sandbox.join("global-root").display().to_string(),
             "<SANDBOX>",
-        );
+        )
+        .replace("/.prime/agent", "/.weave/agent");
     let text = normalize_versions(&text);
     normalize_hashes(&text)
 }
