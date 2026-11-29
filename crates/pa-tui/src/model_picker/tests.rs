@@ -556,8 +556,56 @@ fn paging_moves_by_the_visible_window() {
 }
 
 #[test]
+fn a_signed_in_prime_model_is_not_pinned_above_the_current_model() {
+    let catalog = vec![
+        model("prime-inference", "z-model-2", "Z2", false, None),
+        model("openrouter", "o-model", "O", false, None),
+    ];
+    let mut options = picker_options(catalog);
+    options.current = Some(CurrentModel {
+        provider: "openrouter".to_string(),
+        model_id: "o-model".to_string(),
+    });
+    options.configured_providers = ["openrouter".to_string(), "prime-inference".to_string()]
+        .into_iter()
+        .collect();
+    let picker = ModelPicker::new(options);
+    let ids: Vec<&str> = picker
+        .all_models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["o-model", "z-model-2"]);
+}
+
+#[test]
+fn search_orders_by_match_quality_not_provider() {
+    let catalog = vec![
+        model(
+            "prime-inference",
+            "claude-sonnet-4.5",
+            "Sonnet via Prime",
+            false,
+            None,
+        ),
+        model("openrouter", "sonnet-4-5", "Sonnet", false, None),
+    ];
+    let mut options = picker_options(catalog);
+    options.current = None;
+    options.configured_providers = ["openrouter".to_string(), "prime-inference".to_string()]
+        .into_iter()
+        .collect();
+    let mut picker = ModelPicker::new(options);
+    picker.set_query("sonnet45");
+    assert_eq!(
+        filtered_ids(&picker),
+        vec!["sonnet-4-5", "claude-sonnet-4.5"]
+    );
+}
+
+#[test]
 fn the_sorted_order_matches_the_ts_chain() {
-    // The full sort chain: configured, pinned, current, recent, provider, featured, id.
+    // The full sort chain: configured, current, recent, provider, featured, id.
     let catalog = vec![
         model("other", "b-model", "B", false, None),
         model("prime-inference", "z-model-2", "Z2", false, None),

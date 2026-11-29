@@ -114,14 +114,12 @@ pub(super) fn onboarding_task(
             || options.session.fork.is_some(),
         api_key: config.api_key.clone(),
     };
-    let (current_model, _) = probe.resolve();
     Some(pa_tui::interactive::OnboardingTask {
         sink: std::sync::Arc::new(SettingsOnboardingSink {
             cwd: config.cwd.clone(),
             agent_dir: config.agent_dir.clone(),
         }),
         model_ready: std::sync::Arc::new(move || probe.resolve().1),
-        current_model,
         provider_auth,
     })
 }

@@ -176,14 +176,9 @@ fn wire_skeleton() -> Model {
     .expect("skeleton model serializes")
 }
 
-/// Preferred default: prime-inference glm-5.3 first, then per-provider defaults.
+/// Preferred default: the first available model that matches its provider's default.
 #[must_use]
 pub fn find_preferred_default_model(available_models: &[Model]) -> Option<&Model> {
-    if let Some(model) = available_models.iter().find(|model| {
-        model.provider == "prime-inference" && model.id == PRIME_INFERENCE_DEFAULT_MODEL_ID
-    }) {
-        return Some(model);
-    }
     available_models
         .iter()
         .find(|model| default_model_per_provider(&model.provider).is_some_and(|id| model.id == id))
@@ -576,7 +571,8 @@ pub struct InitialModelOptions<'a> {
 ///    first scoped model (skipped for a continued session)
 /// 3. The saved settings default, rebuilt from the provider template when the
 ///    saved id is missing from the catalog
-/// 4. The featured default (prime-inference glm-5.3, then per-provider ids)
+/// 4. The first available model that matches its provider's default, in
+///    catalog order
 /// 5. The first available model.
 #[must_use]
 pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
@@ -899,7 +895,20 @@ mod tests {
 
     #[pa_test_scratch::pa_test]
     #[test]
-    fn initial_model_falls_back_to_featured_then_first_available() {
+    fn preferred_default_follows_catalog_order_not_a_provider() {
+        // Prime Inference is an ordinary provider: a provider default that
+        // sits earlier in the catalog wins over its default.
+        let catalog = vec![
+            model("openrouter", "moonshotai/kimi-k2.6", "Kimi"),
+            model("prime-inference", "z-ai/glm-5.3", "GLM"),
+        ];
+        let model = find_preferred_default_model(&catalog).expect("a provider default resolves");
+        assert_eq!(model.provider, "openrouter");
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn initial_model_falls_back_to_a_provider_default_then_first_available() {
         let catalog = catalog();
         let options = InitialModelOptions {
             cli_provider: None,

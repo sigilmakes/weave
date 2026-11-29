@@ -292,12 +292,6 @@ fn onboarding_gate_follows_settings_and_auth() {
         !(task.model_ready)(),
         "the naked provider leaves the model not ready (the full flow)"
     );
-    assert!(
-        task.current_model
-            .as_ref()
-            .is_some_and(|model| model.id == "m2"),
-        "the resolved startup model rides the task (TS getCurrentModel)"
-    );
 }
 
 #[test]
@@ -765,13 +759,6 @@ fn onboarding_auth_readiness_resolves_commands_and_explicit_runtime_keys() {
         options.config.provider = Some(format!("onboarding-{name}"));
         options.config.model = Some("m".into());
         let task = onboarding_task(&options, None).unwrap();
-        assert!(
-            task.current_model
-                .as_ref()
-                .is_some_and(
-                    |model| model.provider == format!("onboarding-{name}") && model.id == "m"
-                )
-        );
         assert_eq!((task.model_ready)(), expected, "credential case {name}");
     }
     let mut options = run_options_for_continue(dir.path());
@@ -829,10 +816,6 @@ fn onboarding_transport_headers_without_a_credential_do_not_authorize() {
     options.config.provider = Some("onboarding-transport-only".into());
     options.config.model = Some("m".into());
     let task = onboarding_task(&options, None).unwrap();
-    assert!(task
-        .current_model
-        .as_ref()
-        .is_some_and(|model| model.id == "m"));
     assert!(
         !(task.model_ready)(),
         "noncredential transport headers cannot make an empty configured key usable"

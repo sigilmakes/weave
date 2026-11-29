@@ -331,7 +331,7 @@ fn parse_delete_args(args: &[String]) -> Result<DeleteArgs> {
         }
     }
     if ids.is_empty() {
-        bail!("Missing session id. Run \"prime-agent help sessions delete\" for usage.");
+        bail!("Missing session id. Run \"wv sessions delete --help\" for usage.");
     }
     Ok(DeleteArgs { dry_run, ids })
 }
@@ -1044,7 +1044,7 @@ mod tests {
         );
         assert_eq!(
             parse_delete_args(&args(&[])).unwrap_err().to_string(),
-            "Missing session id. Run \"prime-agent help sessions delete\" for usage."
+            "Missing session id. Run \"wv sessions delete --help\" for usage."
         );
     }
 

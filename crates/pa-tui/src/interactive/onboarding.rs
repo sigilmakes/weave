@@ -21,17 +21,15 @@ pub trait OnboardingSink: Send + Sync {
 }
 
 /// The model-readiness probe: the composition root re-resolves the startup model chain, because the
-/// flow's own steps can change the answer (the Prime sign-in configures the startup model).
+/// flow's own steps can change the answer (a provider sign-in configures the startup model).
 pub type ModelReadiness = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The first-run flow to run before the session screen. A model-ready home skips the flow; a home
-/// with no usable model runs the welcome login, the Prime Inference sign-in, the default-model
-/// apply, and the connect-more-providers picker.
+/// with no usable model runs the welcome, the provider picker, and the selected provider's sign-in.
 #[derive(Clone)]
 pub struct OnboardingTask {
     pub sink: std::sync::Arc<dyn OnboardingSink>,
     pub model_ready: ModelReadiness,
-    pub current_model: Option<pa_types::ai::Model>,
     /// The provider auth flows the full branch signs in through; `None` skips its sign-in step.
     pub provider_auth: Option<crate::provider_auth::ProviderAuthCommandsHandle>,
 }
@@ -323,7 +321,7 @@ async fn run_onboarding_flow(
         return Ok(false);
     }
 
-    // The full flow: sign in, select an account, and connect providers. A flow that aborts leaves
+    // The full flow: pick a provider, sign in, and connect more. A flow that aborts leaves
     // the marker unset so the next launch retries.
     let screen = crate::onboarding::OnboardingScreen::welcome();
     let (mut screen, outcome) =
@@ -342,107 +340,15 @@ async fn run_onboarding_flow(
     let Some(provider_auth) = task.provider_auth.clone() else {
         return Ok(false);
     };
-    let prime_row = provider_auth
-        .0
-        .login_options()
-        .await
-        .into_iter()
-        .find(|row| row.id == crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID);
-    let Some(prime_row) = prime_row else {
-        return Ok(false);
-    };
-    let prime_panel = session.auth_panel_handle();
-    let prime_cancel = prime_panel.cancel_signal();
-    // The panel mounts chrome-less — the splash's heading names the step — and the panel
-    // carries the flow's cancel signal (TS: the dialog's abort signal).
-    let mut prime_dialog =
-        crate::auth_panel::AuthPanel::onboarding(format!("Login to {}", prime_row.name));
-    prime_dialog.set_cancel_signal(prime_cancel.clone());
-    screen.mount_panel(crate::onboarding_flow::OnboardingPanel::Auth {
-        panel: std::boxed::Box::new(prime_dialog),
-        heading: Some(crate::onboarding_flow::PRIME_LOGIN_HEADING.to_string()),
-    });
-    let prime_row_for_flow = prime_row.clone();
-    let prime_auth = provider_auth.clone();
-    let prime_flow = OnboardingFlowTask::spawn(
-        async move {
-            prime_auth
-                .0
-                .login_on_panel(&prime_row_for_flow, prime_panel)
-                .await
-        },
-        prime_cancel,
-    );
-    let (mut screen, outcome) = drive_onboarding_pane(
-        view,
-        &mut *drive,
-        screen,
-        Some(prime_flow),
-        &mut session.osc_sink,
-    )
-    .await?;
-    let login = match outcome {
-        PaneOutcome::InputClosed => return Ok(false),
-        PaneOutcome::Decision(crate::onboarding::OnboardingDecision::Exit) => return Ok(true),
-        PaneOutcome::Flow(result) => result.unwrap_or_else(|_| {
-            crate::provider_auth::ProviderAuthOutcome::Error(
-                "the Prime Inference login task failed".to_string(),
-            )
-        }),
-        PaneOutcome::Decision(_) => {
-            unreachable!("the login dialog yields no decisions")
-        }
-    };
-    match login {
-        crate::provider_auth::ProviderAuthOutcome::Status(message) => {
-            session
-                .apply_auth_outcome(
-                    crate::provider_auth::ProviderAuthOutcome::Status(message),
-                    crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
-                    view,
-                )
-                .await;
-        }
-        outcome => {
-            session
-                .apply_auth_outcome(
-                    outcome,
-                    crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
-                    view,
-                )
-                .await;
-            return Ok(false);
-        }
-    }
-
-    // The default-model apply: only a home with no current model picks the Prime default. The
-    // daemon resolves the model against its own registry — read fresh at the switch, so the
-    // just-stored credential is what makes the default available (the client's startup snapshot
-    // predates the sign-in). A resolution failure surfaces as the switch's error row and the flow
-    // still completes.
-    if task.current_model.is_none() {
-        session
-            .apply_model_selection(
-                crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
-                crate::provider_auth::PRIME_INFERENCE_DEFAULT_MODEL_ID,
-                view,
-            )
-            .await;
-    }
-
-    // The connect-more-providers picker: the picker stays mounted between logins so several
-    // can connect in one pass, with fresh connected marks after each one.
+    // The provider picker: it stays mounted between logins so several providers can be
+    // connected in one pass, with fresh connected marks after each one.
     loop {
         let rows = provider_auth.0.login_options().await;
-        // One row per provider id, never the Prime row the flow just signed in and never a
-        // service (`mcp:` integrations are services, not model providers).
+        // One row per provider id; services (`mcp:` integrations) are not model providers.
         let mut seen = std::collections::HashSet::new();
         let options: Vec<crate::onboarding_flow::ProviderPickerOption> = rows
             .iter()
-            .filter(|row| {
-                row.id != crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID
-                    && !row.id.starts_with("mcp:")
-            })
+            .filter(|row| !row.id.starts_with("mcp:"))
             .filter(|row| seen.insert(row.id.clone()))
             .map(|row| crate::onboarding_flow::ProviderPickerOption {
                 id: row.id.clone(),
@@ -487,7 +393,6 @@ async fn run_onboarding_flow(
             api_key_dialog.set_cancel_signal(prompt_cancel.clone());
             screen.mount_panel(crate::onboarding_flow::OnboardingPanel::Auth {
                 panel: std::boxed::Box::new(api_key_dialog),
-                heading: None,
             });
             let prompt_cancel_body = prompt_cancel.clone();
             let provider_id = row.id.clone();
@@ -557,7 +462,6 @@ async fn run_onboarding_flow(
             service_dialog.set_cancel_signal(service_cancel.clone());
             screen.mount_panel(crate::onboarding_flow::OnboardingPanel::Auth {
                 panel: std::boxed::Box::new(service_dialog),
-                heading: None,
             });
             let provider_id = row.id.clone();
             let row = row.clone();

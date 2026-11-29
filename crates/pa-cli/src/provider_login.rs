@@ -228,10 +228,10 @@ impl ProviderAuth {
 
 impl ProviderAuthCommands for ProviderAuth {
     /// TS `getLoginProviderOptions`: the subscription rows and the
-    /// API-key model providers, sorted TS-style with prime-inference
-    /// first. The service rows (the MCP OAuth integrations, the
-    /// web-search credential) live on the `/mcp` view (the operator's
-    /// 2026-09-24 `/login`-is-providers-only directive).
+    /// API-key model providers, sorted configured-first then by auth type and
+    /// name. The service rows (the MCP OAuth integrations, the web-search
+    /// credential) live on the `/mcp` view (the operator's 2026-09-24
+    /// `/login`-is-providers-only directive).
     fn login_options(&self) -> ProviderRowsFuture {
         let provider = self.clone();
         Box::pin(async move {
@@ -383,8 +383,7 @@ impl ProviderAuth {
                 });
             }
 
-            // Configured first, prime-inference first among them, then oauth before api key by
-            // name.
+            // Configured first, then oauth before api key by name.
             rows.sort_by(|a, b| {
                 let configured = |row: &ProviderRow| {
                     matches!(
@@ -394,16 +393,7 @@ impl ProviderAuth {
                 };
                 configured(b).cmp(&configured(a)).then(ts_row_order(a, b))
             });
-            let mut sorted: Vec<ProviderRow> = Vec::with_capacity(rows.len());
-            let mut rest = rows;
-            if let Some(index) = rest
-                .iter()
-                .position(|row| row.id == PRIME_INFERENCE_PROVIDER_ID)
-            {
-                sorted.push(rest.remove(index));
-            }
-            sorted.append(&mut rest);
-            sorted
+            rows
         }
     }
 
