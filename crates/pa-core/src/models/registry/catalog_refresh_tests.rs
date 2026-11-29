@@ -249,8 +249,27 @@ async fn ollama_forwards_custom_authorization_only_on_the_configured_origin() {
         }]
     );
     let requests = server.requests();
-    assert_eq!(requests.len(), 2);
-    for request in &requests {
+    assert_eq!(
+        requests.len(),
+        3,
+        "listing, detail, and one published rate page"
+    );
+    let rate_page = requests
+        .iter()
+        .find(|request| request.starts_with("GET /library/fixture-cloud:2099 "))
+        .expect("the public rate page is fetched");
+    assert!(
+        !rate_page.to_ascii_lowercase().contains("authorization"),
+        "public rate pages receive no credentials"
+    );
+    assert!(
+        !rate_page.to_ascii_lowercase().contains("x-do-not-forward"),
+        "configured headers are forwarded only to the catalog endpoints"
+    );
+    for request in requests
+        .iter()
+        .filter(|request| !request.starts_with("GET /library/"))
+    {
         assert!(request.contains("authorization: Basic fixture-custom-authorization"));
         assert!(request
             .to_ascii_lowercase()

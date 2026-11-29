@@ -288,6 +288,10 @@ impl ProviderCatalog {
         (models, private)
     }
 
+    // One pass per source carries its policy, cache identity, headers and fetch
+    // shape; splitting those guards into single-use helpers obscures which
+    // request each branch authorizes.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn refresh(
         &self,
         sources: &[ResolvedSource],
@@ -301,6 +305,7 @@ impl ProviderCatalog {
             .filter(|(_, source)| crate::provider_catalogs::selected(selected, &source.id))
         {
             let cache = self.cache(source);
+            let models_dir = self.dir.clone();
             let source = source.clone();
             tasks.push(tokio::spawn(async move {
                 let format = source.format;
@@ -311,10 +316,15 @@ impl ProviderCatalog {
                 let fetch_payload = Some(Arc::new(move || {
                     let url = url.clone();
                     let headers = headers.clone();
+                    let models_dir = models_dir.clone();
                     Box::pin(async move {
                         if format == CatalogFormat::Ollama {
-                            return crate::ollama_cloud::fetch_catalog_with_headers(&url, &headers)
-                                .await;
+                            return crate::ollama_cloud_pricing::fetch_catalog(
+                                &url,
+                                &headers,
+                                models_dir.as_deref(),
+                            )
+                            .await;
                         }
                         let fetcher = if format == CatalogFormat::PrimeInferencePrivate {
                             CatalogFetcher::with_limits(
@@ -765,6 +775,7 @@ fn normalize_ollama(
         .get("deniedIds")
         .and_then(serde_json::Value::as_array)
         .ok_or("Invalid Ollama denied list")?;
+    let rates = crate::ollama_cloud_pricing::RateTable::from_payload(payload);
     let mut result = Vec::new();
     for id in listed
         .iter()
@@ -811,13 +822,28 @@ fn normalize_ollama(
             } else {
                 vec![ModelInput::Text]
             });
-            // Ollama Cloud bills a flat subscription, not per token. Its rows
-            // therefore have known zero rates and the pinned output ceiling,
-            // satisfying admission for IDs absent from the curated baseline.
+            // Published rates are the only cost source for Ollama Cloud. A
+            // model without a fetched rate keeps its last-good prices from the
+            // prior snapshot, or zero when no source ever reported any. Zero
+            // here means "unpriced", never "free"; cache writes are not billed.
             row.max_tokens = Some(crate::ollama_cloud::MAX_OUTPUT_TOKENS);
-            row.input_price = Some(0.0);
-            row.output_price = Some(0.0);
-            row.cache_read = Some(0.0);
+            let last_good = prior
+                .get(id)
+                .and_then(|old| Some((old.input_price?, old.output_price?, old.cache_read?)));
+            let (input_price, output_price, cache_read) = rates
+                .get(id)
+                .map(|rates| {
+                    (
+                        rates.default.input,
+                        rates.default.output,
+                        rates.default.cached_input,
+                    )
+                })
+                .or(last_good)
+                .unwrap_or((0.0, 0.0, 0.0));
+            row.input_price = Some(input_price);
+            row.output_price = Some(output_price);
+            row.cache_read = Some(cache_read);
             row.cache_write = Some(0.0);
             row.context = raw
                 .get("model_info")

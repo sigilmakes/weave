@@ -117,6 +117,10 @@ pub fn parse_catalog(payload: &Value, base_url: &str) -> Result<Vec<Model>, Stri
     if models.is_empty() {
         return Err("Ollama Cloud catalog contains no tool-capable models".into());
     }
+    let rates = crate::ollama_cloud_pricing::RateTable::from_payload(payload);
+    if !rates.is_empty() {
+        crate::ollama_cloud_pricing::merge_rates(&mut models, &rates);
+    }
     Ok(models)
 }
 
@@ -151,7 +155,11 @@ pub fn merge_catalog(payload: &Value, previous: Option<&Value>) -> Result<Value,
             }
         }
     }
-    Ok(json!({"models":merged, "listedIds":payload["listedIds"], "deniedIds":payload["deniedIds"]}))
+    let mut result = json!({"models":merged, "listedIds":payload["listedIds"], "deniedIds":payload["deniedIds"]});
+    if let Some(pricing) = payload.get("pricing") {
+        result["pricing"] = pricing.clone();
+    }
+    Ok(result)
 }
 
 fn transport(message: &str) -> FetchError {
@@ -467,10 +475,10 @@ mod tests {
         let detail = json!({"capabilities":["tools"],"model_info":{}});
         let previous =
             json!({"models":{"gone":detail,"denied":detail,"transient":detail,"good":detail}});
-        let payload = json!({"models":{"good":{"capabilities":["tools","thinking"],"model_info":{},"api":"malicious"}},"listedIds":["denied","transient","good"],"deniedIds":["denied"]});
+        let payload = json!({"models":{"good":{"capabilities":["tools","thinking"],"model_info":{},"api":"malicious"}},"listedIds":["denied","transient","good"],"deniedIds":["denied"],"pricing":{"good":{"input":1.0,"cachedInput":0.1,"output":2.0}}});
         assert_eq!(
             merge_catalog(&payload, Some(&previous)).unwrap(),
-            json!({"models":{"transient":detail,"good":{"capabilities":["tools","thinking"],"model_info":{}}},"listedIds":["denied","transient","good"],"deniedIds":["denied"]})
+            json!({"models":{"transient":detail,"good":{"capabilities":["tools","thinking"],"model_info":{}}},"listedIds":["denied","transient","good"],"deniedIds":["denied"],"pricing":{"good":{"input":1.0,"cachedInput":0.1,"output":2.0}}})
         );
     }
 
