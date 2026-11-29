@@ -359,7 +359,7 @@ def parser():
     arguments.add_argument(
         "--root",
         type=Path,
-        default=Path.home() / ".prime" / "agent" / "sessions",
+        default=Path.home() / ".weave" / "agent" / "sessions",
         help="session log directory (default: ~/.prime/agent/sessions)",
     )
     arguments.add_argument(

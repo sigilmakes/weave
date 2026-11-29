@@ -12,7 +12,7 @@ rustPlatform.buildRustPackage {
         filter = path: type:
             let name = baseNameOf path;
             in lib.cleanSourceFilter path type
-                && !(builtins.elem name [ "target" "result" ".prime" ".env" ".venv" "__pycache__" ])
+                && !(builtins.elem name [ "target" "result" ".prime" ".weave" ".env" ".venv" "__pycache__" ])
                 && !(lib.hasSuffix ".bundled.json" name);
     };
     cargoLock.lockFile = ../Cargo.lock;
