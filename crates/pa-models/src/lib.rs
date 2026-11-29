@@ -30,6 +30,5 @@ pub use discovery::{
 
 pub use chain::ModelCatalog;
 pub use pa_types::ai::Model;
-pub use provider_catalogs::DEFAULT_MODEL_CATALOG_URL;
 
 pub const CATALOG_REFRESH_INTERVAL_MS: u64 = 60 * 60_000;

@@ -9,12 +9,14 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 
 ## Scope
 
-- Fetch layer: unauthenticated GET on the two catalog URLs; 5 s timeout,
-  8 MiB cap (content-length AND streaming), redirects refused, ETag
-  `If-None-Match` with 304 snapshot reuse; `PI_OFFLINE` disables the network.
-- No-cold-start chain: validated last-good disk cache -> build-time bundled
-  snapshot -> compiled fallback (42 transport tuples + 110 offline Prime
-  Inference entries).
+- Fetch layer: unauthenticated GET on a provider or credentialed catalog
+  endpoint; 5 s timeout, 8 MiB cap (content-length AND streaming), redirects
+  refused, ETag `If-None-Match` with 304 snapshot reuse; `PI_OFFLINE` disables
+  the network.
+- No-cold-start chain: the bundled snapshot shipped beside the executable ->
+  compiled fallback (42 transport tuples + 110 offline Prime Inference
+  entries). The bundled catalog is the source: there is no remote aggregate to
+  refresh, so a `curated` or `default` refresh reports as unconfigured.
 - Strict schemas: serde `deny_unknown_fields`, version gates (models
   `schemaVersion == 1`), skip-invalid for remote model refresh, compat
   validation per `api`. Unsupported future versions keep last-good
@@ -68,8 +70,7 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 - `cache::CatalogCache<T>` (generic last-good cache; the plugins lane
   instantiates it with its own fail-closed parser),
   `cache::{RefreshOptions, PUBLIC_SCOPE}`
-- `fetch::{CatalogFetcher, FetchOutcome, FetchError, MODEL_CATALOG_URL,
-  MCP_SERVICE_CATALOG_URL}`
+- `fetch::{CatalogFetcher, FetchOutcome, FetchError}`
 - `schema::{parse_model_catalog, InvalidEntries, ModelCatalogV1}`
 - `compat::is_model_compat`
 - `pinning::{parse_provider_model_catalog, pin_catalog_models, PinnedTemplates}`

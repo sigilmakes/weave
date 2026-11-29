@@ -118,8 +118,8 @@ do not establish it.
 - The compiled fallback model catalog `crates/pa-ai/src/models_generated.rs` is
   hand-maintained Rust mirroring the TS `packages/ai/src/models.generated.ts` object
   literal — edit it by hand, exactly like its TS source (there is no generator). The
-  parity fixture `crates/pa-models/tests/fixtures/catalog.v1.json` refreshes with
-  `scripts/generate-catalog-fixture.py`. Bulk data files are exempt from the size guidance.
+  shipped catalog snapshots live in `catalog/` as repo data; the parity verifier and the
+  package read them. Bulk data files are exempt from the size guidance.
 
 ## Privacy
 

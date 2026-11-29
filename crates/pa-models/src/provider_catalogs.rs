@@ -1,9 +1,25 @@
 //! Credential-free source reports and default-selector validation.
+use std::sync::OnceLock;
+
 use crate::cache::{CatalogRefreshOutcome, CatalogRefreshReport};
 use pa_types::model_refresh::{ModelRefreshReason, ModelRefreshSourceResult, ModelRefreshStatus};
 
-pub const DEFAULT_MODEL_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/defaults.v1.json";
+/// The report for a source that has no remote endpoint. The bundled snapshot
+/// is the source, so an explicit refresh of it neither fetches nor fails.
+pub(crate) fn bundled_snapshot_result(source: &str) -> ModelRefreshSourceResult {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            "model catalog: the bundled snapshot is the source; remote catalog refresh is retired"
+        );
+    });
+    ModelRefreshSourceResult {
+        source: source.to_string(),
+        status: ModelRefreshStatus::Skipped,
+        model_count: None,
+        reason: Some(ModelRefreshReason::Unconfigured),
+    }
+}
 
 pub(crate) fn selected(sources: Option<&[String]>, source: &str) -> bool {
     sources.is_none_or(|sources| sources.iter().any(|item| item == source))

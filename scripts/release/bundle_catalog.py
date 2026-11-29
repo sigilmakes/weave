@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Generate and validate the bundled catalog assets for Weave releases.
+"""Copy and validate the bundled catalog assets for Weave releases.
 
 Port of the TS catalog asset tool (packages/coding-agent/scripts/catalog-assets.mjs
 on the TS client's `feat/catalog-client` line) for the Rust release pipeline.
 The two assets are the client's no-cold-start layer 2 (spec §3.2):
 
-  models.bundled.json        byte-identical copy of the catalog repo's
-                             models/catalog.v1.json ({schemaVersion, models})
-  mcp-services.bundled.json  byte-identical copy of plugins/catalog.v2.json
-                             ({version, counts, entries})
+  models.bundled.json        the committed model catalog snapshot
+                             (catalog/models.bundled.json)
+  mcp-services.bundled.json  the committed MCP service catalog snapshot
+                             (catalog/mcp-services.bundled.json)
 
-They are generated at BUILD time and never committed: `--catalog-dir` copies
-from a local catalog checkout, the network mode fetches the live catalog repo
-for CI/packaging, and `--fixture` emits a synthetic snapshot that still
-passes the full validation gates so offline builds work end to end.
+The snapshots are repo data: `generate` copies them verbatim from `catalog/`
+into the payload directory, and `verify` gates a directory that already holds
+them. `--fixture` emits a synthetic snapshot that still passes the full
+validation gates so offline builds work end to end.
 
 Validation (the release packer runs the same functions before packing):
   models   schemaVersion == 1, models is an array, and at least
@@ -22,13 +22,8 @@ Validation (the release packer runs the same functions before packing):
 
 Usage:
     python3 scripts/release/bundle_catalog.py generate \
-        [--catalog-dir DIR | --network | --fixture] [--out DIR] \
-        [--models-url URL] [--mcp-services-url URL] [--allow-small-fixture]
+        [--fixture] [--out DIR] [--allow-small-fixture]
     python3 scripts/release/bundle_catalog.py verify [--out DIR] [--allow-small-fixture]
-
-Network mode reads GITHUB_TOKEN / PRIME_CATALOG_REPO_TOKEN (optional Bearer;
-the catalog repo is public), aborts after 5 s, refuses redirects, and caps
-responses at MAX_REMOTE_CATALOG_BYTES.
 """
 
 from __future__ import annotations
@@ -36,13 +31,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import re
 import shutil
 import sys
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -56,19 +47,8 @@ BUNDLED_CATALOG_FILES = ("models.bundled.json", "mcp-services.bundled.json")
 MIN_MODEL_TRANSPORT_TUPLES = 42
 MIN_MCP_SERVICES = 68
 
-DEFAULT_MODEL_CATALOG_URL = (
-    "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog"
-    "/main/models/catalog.v1.json"
-)
-DEFAULT_MCP_SERVICE_CATALOG_URL = (
-    "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog"
-    "/main/plugins/catalog.v2.json"
-)
-
-# Build-time fetch limits (TS parity: 20 MiB cap, 5 s hard timeout, no
-# redirects — a moved catalog must be a client change).
-MAX_REMOTE_CATALOG_BYTES = 20 * 1024 * 1024
-FETCH_TIMEOUT_SECONDS = 5
+# The committed snapshots `generate` copies and `verify` gates.
+SOURCE_DIR = ROOT / "catalog"
 
 # The 14 derived count keys of the plugins v2 envelope (spec §1.2).
 COUNTS_KEYS = (
@@ -696,83 +676,15 @@ def fixture_catalog_bodies() -> dict:
 
 
 # --------------------------------------------------------------------------
-# Source modes
+# Sources
 # --------------------------------------------------------------------------
 
-def catalog_source_paths(catalog_dir: Path) -> dict:
-    return {
-        "models.bundled.json": catalog_dir / "models" / "catalog.v1.json",
-        "mcp-services.bundled.json": catalog_dir / "plugins" / "catalog.v2.json",
-    }
+def bundled_sources(catalog_dir: Path) -> dict:
+    return {name: catalog_dir / name for name in BUNDLED_CATALOG_FILES}
 
 
 def bundled_targets(out_dir: Path) -> dict:
     return {name: out_dir / name for name in BUNDLED_CATALOG_FILES}
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url, code,
-            f"refused redirect to {newurl} (catalog moves require a client change)",
-            headers, fp)
-
-
-def fetch_catalog(url: str, label: str) -> str:
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("PRIME_CATALOG_REPO_TOKEN")
-    request = urllib.request.Request(url, headers={
-        "accept": "application/json",
-        "cache-control": "no-cache",
-        **({"authorization": f"Bearer {token}"} if token else {}),
-    })
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        response = opener.open(request, timeout=FETCH_TIMEOUT_SECONDS)
-    except urllib.error.HTTPError as error:
-        hint = ""
-        if error.code in (401, 404):
-            hint = (" The catalog repo is private or absent; set GITHUB_TOKEN "
-                    "or PRIME_CATALOG_REPO_TOKEN.")
-        elif 300 <= error.code < 400:
-            hint = f" ({error.reason})"
-        fail(f"Failed to fetch {label} catalog from {url}: HTTP {error.code}.{hint}")
-    except (urllib.error.URLError, OSError, TimeoutError) as error:
-        fail(f"Failed to fetch {label} catalog from {url}: {error}")
-    with response:
-        content_length = response.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > MAX_REMOTE_CATALOG_BYTES:
-                    fail(
-                        f"{label} catalog is too large: {content_length} bytes "
-                        f"exceeds {MAX_REMOTE_CATALOG_BYTES}"
-                    )
-            except ValueError:
-                pass
-        body = bytearray()
-        # The 5 s timeout is the TOTAL fetch budget, not per blocking op:
-        # a slow-drip server that always delivers a chunk just before the
-        # socket timeout would otherwise keep the read loop alive until the
-        # size cap. read1 returns whatever is available (no waiting for the
-        # full buffer) so the absolute deadline is checked between chunks.
-        deadline = time.monotonic() + FETCH_TIMEOUT_SECONDS
-        while True:
-            if time.monotonic() >= deadline:
-                fail(
-                    f"{label} catalog fetch exceeded the "
-                    f"{FETCH_TIMEOUT_SECONDS}s hard timeout"
-                )
-            chunk = response.read1(64 * 1024)
-            if not chunk:
-                break
-            body.extend(chunk)
-            if len(body) > MAX_REMOTE_CATALOG_BYTES:
-                fail(
-                    f"{label} catalog is too large: exceeds "
-                    f"{MAX_REMOTE_CATALOG_BYTES} bytes"
-                )
-        text = body.decode("utf-8")
-    return text if text.endswith("\n") else f"{text}\n"
 
 
 def generate_bundled_catalog_assets(options) -> dict:
@@ -780,35 +692,18 @@ def generate_bundled_catalog_assets(options) -> dict:
         else (ROOT / "target" / "catalog-assets")
     out_dir.mkdir(parents=True, exist_ok=True)
     targets = bundled_targets(out_dir)
-    modes = [mode for mode, chosen in (
-        ("--fixture", options.fixture),
-        ("--catalog-dir", options.catalog_dir is not None),
-        ("--network", options.network),
-    ) if chosen]
-    if len(modes) > 1:
-        fail(f"pick one source mode ({', '.join(modes)} are mutually exclusive)")
     if options.fixture:
         for name, body in fixture_catalog_bodies().items():
             targets[name].write_text(body)
-    elif options.catalog_dir is not None:
-        sources = catalog_source_paths(Path(options.catalog_dir))
-        for name, source in sources.items():
-            if not source.is_file():
-                fail(f"catalog checkout missing {source}; pass a valid --catalog-dir")
-            shutil.copyfile(source, targets[name])
     else:
-        # Network mode is the default for CI/packaging (TS parity: fetch both
-        # live files and write the bodies verbatim). Both bodies are fetched
-        # BEFORE either target is replaced: a failed MCP fetch must not leave
-        # a mixed snapshot (a fresh models file beside the previous services
-        # file would pack together).
-        model_body = fetch_catalog(
-            options.models_url or DEFAULT_MODEL_CATALOG_URL, "model")
-        mcp_body = fetch_catalog(
-            options.mcp_services_url or DEFAULT_MCP_SERVICE_CATALOG_URL,
-            "MCP service")
-        targets["models.bundled.json"].write_text(model_body)
-        targets["mcp-services.bundled.json"].write_text(mcp_body)
+        # The committed snapshots are the only source: both are copied before
+        # the gate runs, so a missing file fails the whole generation instead
+        # of leaving a mixed payload (a fresh models file beside the previous
+        # services file would pack together).
+        for name, source in bundled_sources(SOURCE_DIR).items():
+            if not source.is_file():
+                fail(f"missing committed catalog asset {source}")
+            shutil.copyfile(source, targets[name])
     allow_small = options.allow_small_fixture or options.fixture
     result = validate_bundled_catalog_dir(out_dir, allow_small_fixture=allow_small)
     result["outDir"] = str(out_dir)
@@ -822,16 +717,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="generate (default) or verify an existing --out dir")
     parser.add_argument("--out", dest="out_dir", default=None,
                         help="asset output directory (default: target/catalog-assets)")
-    parser.add_argument("--catalog-dir", default=None,
-                        help="copy from a local prime-agent-catalog checkout")
-    parser.add_argument("--network", action="store_true",
-                        help="fetch the live catalog repo (CI/packaging default)")
     parser.add_argument("--fixture", action="store_true",
                         help="emit the synthetic full-gate snapshot (offline builds)")
-    parser.add_argument("--models-url", default=None,
-                        help="override the model catalog URL")
-    parser.add_argument("--mcp-services-url", default=None,
-                        help="override the MCP service catalog URL")
     parser.add_argument("--allow-small-fixture", action="store_true",
                         help="skip the minimum-count gates (smoke fixtures only)")
     return parser.parse_args(argv)
