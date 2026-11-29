@@ -77,7 +77,11 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
                     // line instead.
                     let anchor =
                         (!outcome.session_id.is_empty()).then(|| outcome.session_id.clone());
-                    run_agents_view_flow(tui_options, anchor, outcome.agents_view_notice).await
+                    // The launch prompt went to the launch session; the sessions
+                    // the view opens are other sessions.
+                    let mut view_options = tui_options;
+                    view_options.initial_message = None;
+                    run_agents_view_flow(view_options, anchor, outcome.agents_view_notice).await
                 } else {
                     print_resume_hint(outcome.resume_hint.as_deref());
                     Ok(())
@@ -108,10 +112,24 @@ fn print_resume_hint(hint: Option<&str>) {
     pa_tui::exit_guard::note_exit_progress();
 }
 
+/// Options for one session the agents view opens. The launch prompt is one-shot:
+/// the first opened session takes it, and every later open — a switch or
+/// `/resume` — gets none, the same rule `SessionUi::create_options` follows for
+/// `/new`.
+fn opened_session_options(
+    base: &mut InteractiveOptions,
+    selection: SessionSelection,
+) -> InteractiveOptions {
+    let mut options = base.clone();
+    options.session = selection;
+    options.initial_message = base.initial_message.take();
+    options
+}
+
 /// The agents-view loop: open the view, run the session it opens, and return
 /// to the view on agents-back or bare `/resume`; every other exit ends the app.
 async fn run_agents_view_flow(
-    base: InteractiveOptions,
+    mut base: InteractiveOptions,
     anchor: Option<String>,
     notice: Option<String>,
 ) -> Result<()> {
@@ -176,8 +194,7 @@ async fn run_agents_view_flow(
         status_message = view.status_message.clone();
         incident_notice_state = Some(view.incident_notice_state);
         query = if scope_frame_popped { None } else { view.query };
-        let mut session_options = base.clone();
-        session_options.session = selection;
+        let mut session_options = opened_session_options(&mut base, selection);
         session_options.session_rlm_depth = view.opened_rlm_depth;
         session_options.session_has_children = view.opened_has_children;
         // A scoped panel's own exit reopens the chat with the dock focused
@@ -218,8 +235,7 @@ async fn run_agents_view_flow(
         }
         let mut pending = outcome.selection_request;
         while let Some(selection) = pending.take() {
-            let mut next = base.clone();
-            next.session = selection;
+            let next = opened_session_options(&mut base, selection);
             let outcome = pa_tui::interactive::run_interactive(next, UiMode::Terminal).await?;
             if !outcome.session_id.is_empty() {
                 anchor = Some(outcome.session_id.clone());
