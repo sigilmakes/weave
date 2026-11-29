@@ -33,9 +33,13 @@ pub fn rows_without_header(entries: &[FileEntry]) -> Vec<FileEntry> {
 /// projection is total — a row this build cannot interpret is
 /// [`Place::NotSent`], an edit that no longer resolves is [`Place::Stale`]
 /// with the walk's own message, and an unresolved fork is carried in
-/// [`SessionView::unresolved`]. None of these shorten `rows` or shift an
-/// index. An unknown `active_leaf` falls back to the record's last row
+/// [`SessionView::unresolved`]. None of these add, remove, or reorder a
+/// record row. An unknown `active_leaf` falls back to the record's last row
 /// instead of yielding an empty view.
+///
+/// `Row::index` and `InputRow` positions are record-row positions after the
+/// header strip. An adapter that cross-references its own file slice passes
+/// that slice through [`rows_without_header`] first.
 ///
 /// `missing_forks` is supplied by composition; Phase 1a passes an empty slice.
 #[must_use]

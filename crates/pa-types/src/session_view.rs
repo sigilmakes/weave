@@ -76,7 +76,8 @@ pub struct Label {
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub facts: SessionFacts,
-    /// Record order: one row per input row, `rows[i].index == i`.
+    /// Record order: one row per record row, `rows[i].index == i`. The
+    /// `session` header is not a record row.
     pub rows: Vec<Row>,
     /// Request order: what the model is sent.
     pub live: LiveView,
@@ -114,7 +115,8 @@ impl SessionView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
-    /// Position in the input row list.
+    /// Position in the record row list. The `session` header is not a row, so
+    /// this indexes the header-stripped list, not a file's raw entry slice.
     pub index: usize,
     /// The record row, unmodified.
     pub entry: FileEntry,
