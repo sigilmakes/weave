@@ -38,6 +38,7 @@ STATUS = {
     "used": 92151,
     "window": 300000,
     "estimate": 94000,
+    "messages": 812,
     "largest": [{"selector": {"turn": 37}, "tokens": 41208, "preview": "tool \u00b7 frames"}],
 }
 
@@ -47,6 +48,7 @@ class HistorySurfaceTest(unittest.TestCase):
         history, host = history_namespace({"history.status": STATUS})
         status = asyncio.run(history.status())
         self.assertEqual(status, STATUS)
+        self.assertEqual(status["messages"], 812, "the count reaches the model unchanged")
         self.assertEqual(host.calls, [("history.status", {"session": "session-a"})])
 
     def test_one_selector_round_trips_unchanged(self):

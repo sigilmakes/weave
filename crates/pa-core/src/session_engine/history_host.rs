@@ -398,6 +398,11 @@ mod tests {
         let request = crate::session::build_session_context(&entries, None).messages;
         assert_eq!(status["ok"], true);
         assert_eq!(status["used"], estimate_context_tokens(&request).tokens);
+        assert_eq!(
+            status["messages"],
+            request.len(),
+            "the count is the request the daemon builds"
+        );
         assert_eq!(status["window"], 200_000);
         assert!(status["estimate"].as_u64().unwrap() > 0);
         assert!(status["largest"].as_array().unwrap().len() <= 8);

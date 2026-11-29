@@ -49,6 +49,10 @@ pub(crate) struct InsertedRef {
 }
 
 /// What one applied edit removed, replaced, and inserted.
+///
+/// Counts what the edit named. A row the pairing repair removes afterwards, a
+/// result stranded by a dropped call, is not counted; `Applied.after.entries`
+/// counts what the view holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditCounts {
     pub dropped: usize,
@@ -260,6 +264,12 @@ impl HistoryWalk {
     #[must_use]
     pub fn messages(&self) -> Vec<AgentMessage> {
         sent_messages(&self.entries)
+    }
+
+    /// How many messages the request carries, counted without building them.
+    #[must_use]
+    pub fn message_count(&self) -> usize {
+        sent_count(&self.entries)
     }
 
     /// A record-backed entry by id, live or dropped from the live view.
@@ -1106,6 +1116,22 @@ fn sent_messages(entries: &[HistoryEntry]) -> Vec<AgentMessage> {
             _ => Some(message.clone()),
         })
         .collect()
+}
+
+/// The number of messages `sent_messages` returns, counted without cloning.
+fn sent_count(entries: &[HistoryEntry]) -> usize {
+    let results = result_ids(entries);
+    entries
+        .iter()
+        .filter(|entry| match entry.message.as_ref() {
+            None => false,
+            Some(AgentMessage::Assistant(assistant)) => assistant
+                .content
+                .iter()
+                .any(|block| !unpaired(block, &results)),
+            Some(_) => true,
+        })
+        .count()
 }
 
 fn text_tokens(text: &str) -> u64 {
@@ -2785,5 +2811,44 @@ mod tests {
             replayed, promised,
             "replay sees the view the receipt promised"
         );
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn message_count_is_the_number_of_messages_the_request_sends() {
+        let calling = serde_json::json!([text_block("running"), tool_call_block("call-1")]);
+        let bare = serde_json::json!([tool_call_block("call-9")]);
+        let shapes: Vec<Vec<String>> = vec![
+            vec![
+                header(),
+                user_row("u0", "", "one"),
+                assistant_row("a0", "u0", &serde_json::json!([text_block("two")])),
+            ],
+            vec![
+                header(),
+                user_row("u0", "", "go"),
+                assistant_row("a0", "u0", &calling),
+                tool_result_row("t0", "a0", "call-1", "done"),
+                user_row("u1", "t0", "next"),
+            ],
+            // A call with no result and a result with no call: the repair keeps
+            // the assistant's text and drops both loose ends.
+            vec![
+                header(),
+                user_row("u0", "", "go"),
+                assistant_row("a0", "u0", &calling),
+                tool_result_row("t0", "a0", "call-1", "orphan"),
+                assistant_row("a1", "t0", &bare),
+                user_row("u1", "a1", "next"),
+            ],
+        ];
+        for lines in shapes {
+            let walk = walk_history(&parse_session_entries(&lines.join("\n")), None);
+            assert_eq!(
+                walk.message_count(),
+                walk.messages().len(),
+                "the count agrees with the request the repair builds"
+            );
+        }
     }
 }

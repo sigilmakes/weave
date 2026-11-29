@@ -447,6 +447,7 @@ pub fn status(walk: &HistoryWalk, window: Option<u64>, used: Option<u64>) -> Val
         "used": used,
         "window": window,
         "estimate": estimate(walk),
+        "messages": walk.message_count(),
         "hidden": walk.hidden.len(),
         "hidden_estimate": hidden_estimate,
         "unpaired_calls": walk.unpaired_calls(),
@@ -1135,6 +1136,11 @@ mod tests {
         assert_eq!(status["ok"], true);
         assert_eq!(status["used"], 1_234);
         assert_eq!(status["window"], 200_000);
+        assert_eq!(
+            status["messages"],
+            walk.messages().len(),
+            "a caller sizing a message selector has the count the request carries"
+        );
         assert_eq!(
             status["estimate"],
             walk.entries
