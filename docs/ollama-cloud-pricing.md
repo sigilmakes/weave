@@ -78,8 +78,9 @@ The runtime derives rates only from model pages (`/library/<slug>` and its
 `https://ollama.com/pricing` table. A model whose only published price is that
 table stays at zero cost until its own page carries a complete block. At the
 time of writing the only live id in that gap is `nemotron-3-super`. `clef:27b`
-is unpriced for a different reason: its page publishes an input rate only, so
-there is no complete triple to apply.
+is unpriced for a different reason: the `/pricing` table lists an input rate
+only (`-` for cached and output), and its model page has no block, so there is
+no complete triple to apply.
 
 ## Why not the usage API
 
@@ -161,8 +162,8 @@ models instead of aborting the batch. The catalog refresh succeeds either way.
   the error can last for the session's lifetime, as described above.
 - Coverage is page-based. A model whose only published price is the
   `https://ollama.com/pricing` table, with no complete model-page block, stays
-  at zero cost; at the time of writing that is `nemotron-3-super`. `clef:27b`
-  publishes input only and stays unpriced rather than inventing cached and
-  output rates. `web_search` and `web_fetch` are non-token usage and are not
+  at zero cost; at the time of writing that is `nemotron-3-super`. The
+  `/pricing` table gives `clef:27b` an input rate only, so it stays unpriced
+  rather than inventing cached and output rates. `web_search` and `web_fetch` are non-token usage and are not
   priced as models.
 - Retired models have no live page and are not priced from archives.
