@@ -12,15 +12,30 @@ use pa_types::session_view::{
 
 use super::history::{turn_numbers, walk_history, HistoryWalk, WalkEditResult};
 
+/// The record rows of a session log, with every `session` header removed.
+///
+/// A header is not a record row, and a caller that keeps it shifts every
+/// source index by one. Adapters that read a file (`SessionFile`, a
+/// `history_snapshot`) pass their entries through this before projecting.
+#[must_use]
+pub fn rows_without_header(entries: &[FileEntry]) -> Vec<FileEntry> {
+    entries
+        .iter()
+        .filter(|entry| !matches!(entry, FileEntry::Header { .. }))
+        .cloned()
+        .collect()
+}
+
 /// Project one leaf of a session record.
 ///
-/// `rows` excludes the `session` header: each element becomes exactly one
-/// [`Row`] at the same index. The projection is total — a row this build
-/// cannot interpret is [`Place::NotSent`], an edit that no longer resolves is
-/// [`Place::Stale`] with the walk's own message, and an unresolved fork is
-/// carried in [`SessionView::unresolved`]. None of these shorten `rows` or
-/// shift an index. An unknown `active_leaf` falls back to the record's last
-/// row instead of yielding an empty view.
+/// Each record row becomes exactly one [`Row`] at the same index; the
+/// `session` header, if a caller leaves one in, is stripped first. The
+/// projection is total — a row this build cannot interpret is
+/// [`Place::NotSent`], an edit that no longer resolves is [`Place::Stale`]
+/// with the walk's own message, and an unresolved fork is carried in
+/// [`SessionView::unresolved`]. None of these shorten `rows` or shift an
+/// index. An unknown `active_leaf` falls back to the record's last row
+/// instead of yielding an empty view.
 ///
 /// `missing_forks` is supplied by composition; Phase 1a passes an empty slice.
 #[must_use]
@@ -29,7 +44,11 @@ pub fn from_log(
     active_leaf: Option<&str>,
     missing_forks: &[Unresolved],
 ) -> SessionView {
-    let entries: Vec<FileEntry> = rows.iter().map(|row| row.entry.clone()).collect();
+    let record_rows: Vec<&InputRow> = rows
+        .iter()
+        .filter(|row| !matches!(row.entry, FileEntry::Header { .. }))
+        .collect();
+    let entries: Vec<FileEntry> = record_rows.iter().map(|row| row.entry.clone()).collect();
     let resolved_leaf = match active_leaf {
         Some(id) if !id.is_empty() && entries.iter().any(|entry| entry.id() == Some(id)) => {
             Some(id.to_string())
@@ -52,8 +71,9 @@ pub fn from_log(
         .collect();
     let on_path: HashSet<usize> = walk.path_rows().iter().copied().collect();
     let turns = turn_numbers(&walk.entries);
-    let mut out = Vec::with_capacity(rows.len());
-    for (index, row) in rows.iter().enumerate() {
+    let mut out = Vec::with_capacity(record_rows.len());
+    for row in &record_rows {
+        let index = out.len();
         let place = place_of(index, &walk, &view_positions, &on_path, &entries);
         let effect = match trace.edit_results.get(&index) {
             Some(WalkEditResult::Applied(applied)) => Some(Effect {

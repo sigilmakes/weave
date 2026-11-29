@@ -27,10 +27,8 @@ pub fn file_entries(store: &SessionFile) -> Vec<FileEntry> {
 /// Project the store's rows at its current leaf.
 #[must_use]
 pub fn session_view(store: &SessionFile) -> SessionView {
-    let rows: Vec<InputRow> = file_entries(store)
-        .into_iter()
-        .map(InputRow::owned)
-        .collect();
+    let entries = pa_core::session::view::rows_without_header(&file_entries(store));
+    let rows: Vec<InputRow> = entries.into_iter().map(InputRow::owned).collect();
     pa_core::session::view::from_log(&rows, store.leaf_id(), &[])
 }
 

@@ -10,6 +10,7 @@ pub mod metadata;
 pub mod read;
 pub mod storage;
 pub mod view;
+pub use view::{from_log, rows_without_header};
 pub mod window;
 mod window_cache;
 

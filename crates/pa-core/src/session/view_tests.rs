@@ -7,7 +7,7 @@ use pa_types::session::{
 use pa_types::session_view::{EntryRef, InputRow, Place, TouchKind};
 
 use super::super::history::walk_history;
-use super::from_log;
+use super::{from_log, rows_without_header};
 
 const TS: &str = "2024-01-01T00:00:00.000Z";
 
@@ -520,4 +520,29 @@ fn touch_turns_use_the_pre_edit_numbering() {
     assert_eq!(touched[0].turn, 1);
     assert_eq!(touched[1].kind, TouchKind::Insert);
     assert_eq!(touched[1].turn, 2);
+}
+
+#[test]
+fn a_header_row_is_stripped_before_projection() {
+    let header: FileEntry = serde_json::from_value(json!({
+        "type": "session",
+        "id": "s1",
+        "version": 3,
+        "cwd": "/w",
+        "timestamp": TS
+    }))
+    .expect("header");
+    let entries = vec![
+        header,
+        user("u1", None, "one"),
+        assistant("a1", Some("u1"), "answer"),
+    ];
+    assert_eq!(rows_without_header(&entries).len(), 2);
+    let view = from_log(&rows(entries), None, &[]);
+    assert_eq!(view.rows.len(), 2);
+    for (index, row) in view.rows.iter().enumerate() {
+        assert_eq!(row.index, index);
+    }
+    assert_eq!(ids(&view), vec!["u1", "a1"]);
+    assert_eq!(view.rows[0].place, Place::InView { position: 0 });
 }
