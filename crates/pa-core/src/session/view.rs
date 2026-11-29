@@ -19,7 +19,8 @@ use super::history::{turn_numbers, walk_history, HistoryWalk, WalkEditResult};
 /// cannot interpret is [`Place::NotSent`], an edit that no longer resolves is
 /// [`Place::Stale`] with the walk's own message, and an unresolved fork is
 /// carried in [`SessionView::unresolved`]. None of these shorten `rows` or
-/// shift an index.
+/// shift an index. An unknown `active_leaf` falls back to the record's last
+/// row instead of yielding an empty view.
 ///
 /// `missing_forks` is supplied by composition; Phase 1a passes an empty slice.
 #[must_use]
@@ -28,13 +29,14 @@ pub fn from_log(
     active_leaf: Option<&str>,
     missing_forks: &[Unresolved],
 ) -> SessionView {
-    debug_assert!(
-        rows.iter()
-            .all(|row| !matches!(row.entry, FileEntry::Header { .. })),
-        "the session view takes record rows; the header is not a row"
-    );
     let entries: Vec<FileEntry> = rows.iter().map(|row| row.entry.clone()).collect();
-    let walk = walk_history(&entries, active_leaf);
+    let resolved_leaf = match active_leaf {
+        Some(id) if !id.is_empty() && entries.iter().any(|entry| entry.id() == Some(id)) => {
+            Some(id.to_string())
+        }
+        _ => entries.last().and_then(FileEntry::id).map(str::to_owned),
+    };
+    let walk = walk_history(&entries, resolved_leaf.as_deref());
     let trace = walk.trace();
     let (depth, children) = depths_and_children(&entries);
     let labels = active_labels(&entries);
@@ -79,7 +81,7 @@ pub fn from_log(
             effect,
         });
     }
-    let live = live_view(&walk, active_leaf, &view_positions, &turns);
+    let live = live_view(&walk, resolved_leaf.as_deref(), &view_positions, &turns);
     SessionView {
         facts: SessionFacts { labels },
         rows: out,
@@ -137,7 +139,7 @@ fn row_id(entries: &[FileEntry], source: usize) -> String {
 
 fn live_view(
     walk: &HistoryWalk,
-    active_leaf: Option<&str>,
+    resolved_leaf: Option<&str>,
     view_positions: &HashMap<usize, u32>,
     turns: &[u32],
 ) -> LiveView {
@@ -155,8 +157,18 @@ fn live_view(
             seq: entry.seq,
         })
         .collect();
-    let estimate = entries.iter().map(|entry| entry.tokens).sum();
-    let hidden_estimate = walk.hidden.iter().map(|entry| entry.tokens).sum();
+    let estimate = walk
+        .entries
+        .iter()
+        .filter(|entry| entry.message.is_some())
+        .map(|entry| entry.tokens)
+        .sum();
+    let hidden_estimate = walk
+        .hidden
+        .iter()
+        .filter(|entry| entry.message.is_some())
+        .map(|entry| entry.tokens)
+        .sum();
     let archive = walk
         .trace()
         .archive_source
@@ -175,20 +187,7 @@ fn live_view(
         .trace()
         .archive_source
         .and_then(|source| view_positions.get(&source).copied());
-    let resolved_leaf = match active_leaf {
-        Some("") | None => walk.entries.last().and_then(|entry| entry.id.clone()),
-        Some(id) => {
-            if walk
-                .entries
-                .iter()
-                .any(|entry| entry.id.as_deref() == Some(id))
-            {
-                Some(id.to_string())
-            } else {
-                walk.entries.last().and_then(|entry| entry.id.clone())
-            }
-        }
-    };
+    let active_leaf = resolved_leaf.map(str::to_owned);
     LiveView {
         entries,
         estimate,
@@ -197,7 +196,7 @@ fn live_view(
         hidden: u32::try_from(walk.hidden.len()).unwrap_or(u32::MAX),
         hidden_estimate,
         skipped_edits: u32::try_from(walk.skipped_edits).unwrap_or(u32::MAX),
-        active_leaf: resolved_leaf,
+        active_leaf,
         archive,
         archive_row,
         model: walk.model.as_ref().map(|(provider, model_id)| ModelRef {

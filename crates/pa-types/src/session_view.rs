@@ -159,7 +159,8 @@ pub enum Place {
 #[serde(rename_all = "camelCase")]
 pub struct LiveView {
     pub entries: Vec<ViewEntry>,
-    /// Sum of `entries[].tokens`.
+    /// Sent-entry token sum: entries without a provider message (notes, the
+    /// native archive's view-only summary) are excluded.
     pub estimate: u64,
     pub drift: UsageDrift,
     /// Mirrors `drift.anchor_lost`.
@@ -263,7 +264,8 @@ pub struct Effect {
     pub anchor_lost: bool,
 }
 
-/// A live view size.
+/// A live view size. `estimate` counts sent entries only, matching
+/// [`LiveView::estimate`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Size {

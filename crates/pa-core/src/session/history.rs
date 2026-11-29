@@ -466,7 +466,7 @@ impl HistoryWalk {
         let mut anchor_lost = drift.anchor_lost;
         let mut dropped: HashSet<usize> = HashSet::new();
         let mut replaced: HashMap<usize, HistoryEntry> = HashMap::new();
-        let mut inserted: Vec<(usize, HistoryEntry)> = Vec::new();
+        let mut inserted: Vec<(usize, u32, HistoryEntry)> = Vec::new();
         let mut insert_slot = 0u32;
         for change in &edit.changes {
             match change {
@@ -537,8 +537,10 @@ impl HistoryWalk {
                         &snapshot,
                         self.turn.max(1),
                         timestamp,
-                        &edit_id,
-                        insert_slot,
+                        InsertedRef {
+                            edit: edit_id.clone(),
+                            slot: insert_slot,
+                        },
                     );
                     insert_slot += 1;
                     if anchor.is_some_and(|anchor| after_position.map_or(0, |at| at + 1) <= anchor)
@@ -546,11 +548,19 @@ impl HistoryWalk {
                     {
                         drift.tokens += i64::from(u32::try_from(entry.tokens).unwrap_or(u32::MAX));
                     }
-                    inserted.push((after_position.map_or(0, |position| position + 1), entry));
+                    let insert_turn = after_position
+                        .and_then(|position| before_turns.get(position))
+                        .copied()
+                        .unwrap_or(1);
+                    inserted.push((
+                        after_position.map_or(0, |position| position + 1),
+                        insert_turn,
+                        entry,
+                    ));
                 }
             }
         }
-        inserted.sort_by_key(|(position, _)| *position);
+        inserted.sort_by_key(|(position, _, _)| *position);
         let mut view = Vec::with_capacity(snapshot.len() + inserted.len());
         let mut hidden = Vec::new();
         let mut counts = EditCounts::default();
@@ -559,7 +569,8 @@ impl HistoryWalk {
         let mut cursor = 0usize;
         for (position, entry) in snapshot.iter().enumerate() {
             while cursor < inserted.len() && inserted[cursor].0 == position {
-                let inserted_entry = &inserted[cursor].1;
+                let insert_turn = inserted[cursor].1;
+                let inserted_entry = &inserted[cursor].2;
                 view.push(inserted_entry.clone());
                 counts.inserted += 1;
                 touched.push((
@@ -568,7 +579,7 @@ impl HistoryWalk {
                     Touch {
                         kind: TouchKind::Insert,
                         reference: entry_reference(inserted_entry, &edit_id),
-                        turn: 0,
+                        turn: insert_turn,
                         tokens_before: 0,
                         tokens_after: inserted_entry.tokens,
                     },
@@ -599,7 +610,7 @@ impl HistoryWalk {
                     Touch {
                         kind: TouchKind::Replace,
                         reference: entry_reference(&snapshot[position], &edit_id),
-                        turn: 0,
+                        turn: before_turns.get(position).copied().unwrap_or(1),
                         tokens_before: snapshot[position].tokens,
                         tokens_after: entry.tokens,
                     },
@@ -610,7 +621,8 @@ impl HistoryWalk {
             view.push(entry.clone());
         }
         while cursor < inserted.len() {
-            let inserted_entry = &inserted[cursor].1;
+            let insert_turn = inserted[cursor].1;
+            let inserted_entry = &inserted[cursor].2;
             view.push(inserted_entry.clone());
             counts.inserted += 1;
             touched.push((
@@ -619,7 +631,7 @@ impl HistoryWalk {
                 Touch {
                     kind: TouchKind::Insert,
                     reference: entry_reference(inserted_entry, &edit_id),
-                    turn: 0,
+                    turn: insert_turn,
                     tokens_before: 0,
                     tokens_after: inserted_entry.tokens,
                 },
@@ -641,12 +653,6 @@ impl HistoryWalk {
             anchor_lost = true;
         }
         let after = view_size(&view);
-        let after_turns = turn_numbers(&view);
-        for (_, _, touch) in &mut touched {
-            if touch.turn == 0 {
-                touch.turn = turn_at_touch(touch, &view, &after_turns);
-            }
-        }
         touched.sort_by_key(|(position, tie, _)| (*position, *tie));
         for position in &dropped {
             if let Some(source) = snapshot[*position].source {
@@ -792,7 +798,11 @@ impl HistoryWalk {
 fn view_size(entries: &[HistoryEntry]) -> Size {
     Size {
         entries: u32::try_from(entries.len()).unwrap_or(u32::MAX),
-        estimate: entries.iter().map(|entry| entry.tokens).sum(),
+        estimate: entries
+            .iter()
+            .filter(|entry| entry.message.is_some())
+            .map(|entry| entry.tokens)
+            .sum(),
     }
 }
 
@@ -825,24 +835,6 @@ fn entry_reference(entry: &HistoryEntry, edit_id: &str) -> EntryRef {
             slot: 0,
         },
     }
-}
-
-/// The view-relative turn at a touched entry's position in the resulting view.
-fn turn_at_touch(touch: &Touch, view: &[HistoryEntry], turns: &[u32]) -> u32 {
-    let position = match &touch.reference {
-        EntryRef::Record(id) => view
-            .iter()
-            .position(|entry| entry.id.as_deref() == Some(id)),
-        EntryRef::Inserted { edit, slot } => view.iter().position(|entry| {
-            entry
-                .inserted
-                .as_ref()
-                .is_some_and(|reference| reference.edit == *edit && reference.slot == *slot)
-        }),
-    };
-    position
-        .and_then(|position| turns.get(position).copied())
-        .unwrap_or(1)
 }
 
 /// The newest view position whose message carries provider-reported usage.
@@ -924,16 +916,12 @@ fn inserted_entry(
     snapshot: &[HistoryEntry],
     fallback_turn: usize,
     timestamp: u64,
-    edit: &str,
-    slot: u32,
+    inserted: InsertedRef,
 ) -> HistoryEntry {
     let neighbour = anchor.and_then(|position| snapshot.get(position));
     let turn = neighbour.map_or(fallback_turn, |entry| entry.turn);
     let seq = neighbour.map_or(usize::MAX, |entry| entry.seq);
-    let inserted = Some(InsertedRef {
-        edit: edit.to_string(),
-        slot,
-    });
+    let inserted = Some(inserted);
     if role == ContextRole::Notes {
         return HistoryEntry {
             id: None,

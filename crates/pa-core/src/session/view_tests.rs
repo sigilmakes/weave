@@ -218,12 +218,7 @@ fn a_stale_edit_carries_the_walks_message_and_later_edits_still_apply() {
     let mut reference = walk_history(&entries, None);
     let error = reference.apply(&edit_entry, 0).unwrap_err();
     let view = project(entries);
-    assert_eq!(
-        view.rows[2].place,
-        Place::Stale {
-            error: error.clone()
-        }
-    );
+    assert_eq!(view.rows[2].place, Place::Stale { error });
     assert_eq!(view.live.skipped_edits, 1);
     assert_eq!(view.rows[3].place, Place::Applied);
     assert_eq!(
@@ -295,7 +290,7 @@ fn labels_last_write_wins_and_a_null_clears() {
         label("l3", "l2", "u1", None),
     ];
     let view = project(entries);
-    assert!(view.facts.labels.get("u1").is_none());
+    assert!(!view.facts.labels.contains_key("u1"));
     assert!(view.rows[0].label.is_none());
 }
 
@@ -418,4 +413,111 @@ fn a_compaction_attributes_covered_rows_and_exposes_the_archive_row() {
         Some(pa_types::session_view::ArchiveKind::Portable)
     );
     assert_eq!(view.live.entries[0].id.as_deref(), Some("c1"));
+}
+
+#[test]
+fn an_unknown_leaf_falls_back_to_the_last_row() {
+    let entries = vec![user("u1", None, "one"), user("u2", Some("u1"), "two")];
+    let view = from_log(&rows(entries), Some("missing"), &[]);
+    assert_eq!(ids(&view), vec!["u1", "u2"]);
+    assert_eq!(view.live.active_leaf.as_deref(), Some("u2"));
+}
+
+#[test]
+fn a_malformed_context_edit_degrades_and_later_edits_still_write() {
+    let malformed: FileEntry = serde_json::from_value(json!({
+        "type": "context_edit",
+        "id": "e1",
+        "parentId": "u1",
+        "timestamp": TS,
+        "by": "agent",
+        "changes": [{"op": "not-an-op"}]
+    }))
+    .expect("bad payload");
+    assert!(matches!(malformed, FileEntry::Unknown { .. }));
+    let entries = vec![
+        user("u1", None, "one"),
+        malformed,
+        user("u2", Some("e1"), "two"),
+        edit("e2", "u2", vec![drop_id("u2")]),
+    ];
+    let view = project(entries);
+    assert_eq!(view.rows.len(), 4);
+    assert_eq!(view.rows[1].place, Place::NotSent);
+    assert_eq!(view.rows[3].place, Place::Applied);
+    assert_eq!(ids(&view), vec!["u1"]);
+    assert_eq!(view.live.skipped_edits, 0);
+}
+
+#[test]
+fn the_active_leaf_round_trips_through_a_reprojection() {
+    let entries = vec![
+        user("u1", None, "one"),
+        assistant("a1", Some("u1"), "answer"),
+        user("u2", Some("a1"), "two"),
+        edit("e1", "u2", vec![drop_id("a1")]),
+    ];
+    let view = project(entries.clone());
+    assert_eq!(view.live.active_leaf.as_deref(), Some("e1"));
+    let again = from_log(&rows(entries), Some("e1"), &[]);
+    assert_eq!(again.live.active_leaf, view.live.active_leaf);
+    assert_eq!(ids(&again), ids(&view));
+    assert_eq!(again.rows[1].place, view.rows[1].place);
+}
+
+#[test]
+fn the_live_estimate_counts_only_sent_entries() {
+    let entries = vec![
+        user("u1", None, "one"),
+        assistant("a1", Some("u1"), "answer"),
+        edit(
+            "e1",
+            "a1",
+            vec![ContextChange::Insert {
+                text: "STATE ".repeat(40),
+                role: pa_types::session::ContextRole::Notes,
+                after: pa_types::session::ContextAnchor::EntryId("u1".to_string()),
+            }],
+        ),
+    ];
+    let view = project(entries);
+    let all: u64 = view.live.entries.iter().map(|entry| entry.tokens).sum();
+    assert!(all > view.live.estimate);
+    assert_eq!(
+        view.live.estimate,
+        view.live
+            .entries
+            .iter()
+            .filter(|entry| entry.id.is_some())
+            .map(|entry| entry.tokens)
+            .sum::<u64>()
+    );
+}
+
+#[test]
+fn touch_turns_use_the_pre_edit_numbering() {
+    let entries = vec![
+        user("u1", None, "one"),
+        assistant("a1", Some("u1"), "answer"),
+        user("u2", Some("a1"), "two"),
+        edit(
+            "e1",
+            "u2",
+            vec![
+                drop_id("a1"),
+                ContextChange::Insert {
+                    text: "note".to_string(),
+                    role: pa_types::session::ContextRole::Notes,
+                    after: pa_types::session::ContextAnchor::EntryId("u2".to_string()),
+                },
+            ],
+        ),
+    ];
+    let view = project(entries);
+    let touched = &view.rows[3].effect.as_ref().expect("effect").touched;
+    assert_eq!(touched.len(), 2);
+    assert_eq!(touched[0].kind, TouchKind::Drop);
+    assert_eq!(touched[0].turn, 1);
+    assert_eq!(touched[1].kind, TouchKind::Insert);
+    assert_eq!(touched[1].turn, 2);
 }
