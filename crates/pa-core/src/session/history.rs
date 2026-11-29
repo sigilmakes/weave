@@ -77,6 +77,8 @@ pub struct Applied {
 pub(crate) enum HiddenBy {
     Edit(usize),
     Compaction(usize),
+    /// The row's tool call is not in the view, so the provider would refuse it.
+    Unpaired,
 }
 
 /// The outcome of one recorded edit row, as the walk applied it.
@@ -217,17 +219,110 @@ pub fn walk_history(entries: &[FileEntry], leaf_id: Option<&str>) -> HistoryWalk
     for index in path {
         walk.visit(entries, index);
     }
+    walk.drop_unpaired_results();
     walk
 }
 
 impl HistoryWalk {
-    /// The messages the request is built from: notes never cross to the
-    /// provider.
+    /// The tokens the request carries after the repair `messages` makes: by
+    /// construction the figure a sent-entry sum gets wrong, because a row can
+    /// stay in the view while some or all of it is not sent.
     #[must_use]
-    pub fn messages(&self) -> Vec<AgentMessage> {
+    pub fn sent_estimate(&self) -> u64 {
+        self.messages().iter().map(estimate_tokens).sum()
+    }
+
+    /// A tool result whose call is not in the view is an orphan: a provider
+    /// rejects the whole request for one unknown `tool_call_id`, and a row
+    /// imported from another build can lose its call and keep its result. The
+    /// result stays in the record and leaves the view.
+    fn drop_unpaired_results(&mut self) {
+        let calls = self.call_ids();
+        let mut unpaired = Vec::new();
+        self.entries.retain(|entry| {
+            let Some(AgentMessage::ToolResult(result)) = entry.message.as_ref() else {
+                return true;
+            };
+            if calls.contains(result.tool_call_id.as_str()) {
+                return true;
+            }
+            unpaired.push(entry.clone());
+            false
+        });
+        for entry in &unpaired {
+            if let Some(source) = entry.source {
+                self.trace.hidden_by.insert(source, HiddenBy::Unpaired);
+            }
+        }
+        self.hidden.extend(unpaired);
+    }
+
+    /// The ids of the tool calls the view carries.
+    fn call_ids(&self) -> HashSet<String> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.message.clone())
+            .filter_map(|entry| match entry.message.as_ref() {
+                Some(AgentMessage::Assistant(assistant)) => Some(assistant),
+                _ => None,
+            })
+            .flat_map(|assistant| assistant.content.iter())
+            .filter_map(|block| match block {
+                AssistantContentBlock::ToolCall(call) => Some(call.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The result ids the view carries.
+    fn result_ids(&self) -> HashSet<&str> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry.message.as_ref() {
+                Some(AgentMessage::ToolResult(result)) => Some(result.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Assistant tool calls the view carries with no result beside them: a tool
+    /// still running, a turn that ended, or a row whose result was lost. One
+    /// such call is enough for a provider to refuse every later request.
+    #[must_use]
+    pub fn unpaired_calls(&self) -> usize {
+        let results = self.result_ids();
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry.message.as_ref() {
+                Some(AgentMessage::Assistant(assistant)) => Some(assistant),
+                _ => None,
+            })
+            .flat_map(|assistant| assistant.content.iter())
+            .filter(|block| unpaired(block, &results))
+            .count()
+    }
+
+    /// The messages the request is built from: notes never cross to the
+    /// provider, and an unpaired tool call is left out of its row rather than
+    /// sent alone, which is the one repair a provider cannot refuse.
+    #[must_use]
+    pub fn messages(&self) -> Vec<AgentMessage> {
+        let results = self.result_ids();
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.message.as_ref())
+            .filter_map(|message| match message {
+                AgentMessage::Assistant(assistant)
+                    if assistant
+                        .content
+                        .iter()
+                        .any(|block| unpaired(block, &results)) =>
+                {
+                    let mut assistant = assistant.clone();
+                    assistant.content.retain(|block| !unpaired(block, &results));
+                    (!assistant.content.is_empty()).then_some(AgentMessage::Assistant(assistant))
+                }
+                _ => Some(message.clone()),
+            })
             .collect()
     }
 
@@ -450,6 +545,11 @@ impl HistoryWalk {
     /// the current path, a range spanning branches, an unknown op, or a key the
     /// op does not use.
     pub fn apply(&mut self, edit: &ContextEditEntry, timestamp: u64) -> Result<Applied, String> {
+        // A position the planner recorded counts rows of the view it planned
+        // against, so a row the repair hides must be gone before one resolves:
+        // during a replay the walk is still building and the hide would
+        // otherwise happen after the edit already moved past it.
+        self.drop_unpaired_results();
         let snapshot = self.entries.clone();
         let before = view_size(&snapshot);
         let before_turns = turn_numbers(&snapshot);
@@ -972,6 +1072,10 @@ fn normalize_bound(position: i64, len: usize) -> Option<usize> {
         position
     };
     (0..=len_i64).contains(&index).then_some(index as usize)
+}
+
+fn unpaired(block: &AssistantContentBlock, results: &HashSet<&str>) -> bool {
+    matches!(block, AssistantContentBlock::ToolCall(call) if !results.contains(call.id.as_str()))
 }
 
 fn text_tokens(text: &str) -> u64 {

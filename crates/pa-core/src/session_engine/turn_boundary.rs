@@ -86,6 +86,17 @@ pub struct TurnBoundaryRequests {
     /// streams from a private copy of the view, so its next request must be
     /// rebuilt before the provider sees it.
     pending_refresh: std::sync::atomic::AtomicBool,
+    /// The figure the last assembled view reported, keyed by the record head so
+    /// `history.status` answers a repeat call without assembling again.
+    assembled: std::sync::Mutex<Option<AssembledFigure>>,
+}
+
+/// One successful assembly: the record head it described and the tokens it
+/// carried.
+struct AssembledFigure {
+    leaf: Option<String>,
+    retained: usize,
+    tokens: u64,
 }
 
 impl TurnBoundaryRequests {
@@ -116,6 +127,7 @@ impl TurnBoundaryRequests {
     /// Re-bind the model facts after a live model switch (the agent and
     /// session cells stay).
     pub fn rebind_model_facts(&self, model_info: ModelInfo, context_window: Option<u64>) {
+        self.forget_assembled();
         let Some(current) = self.bound() else {
             return;
         };
@@ -175,6 +187,15 @@ impl TurnBoundaryRequests {
     pub fn mark_refresh(&self) {
         self.pending_refresh
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.forget_assembled();
+    }
+
+    /// Drop the cached figure: the next `history.status` assembles again.
+    fn forget_assembled(&self) {
+        *self
+            .assembled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Consume the stale marker; `true` means the loop must re-read the view
@@ -195,6 +216,31 @@ impl TurnBoundaryRequests {
             .live_view()
             .ok_or_else(|| anyhow::anyhow!("the session has no live-view assembly"))?;
         live_view().await
+    }
+
+    /// The token figure the last assembly produced for this exact record head.
+    #[must_use]
+    pub fn assembled_tokens(&self, leaf: Option<&str>, retained: usize) -> Option<u64> {
+        let cell = self
+            .assembled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cell.as_ref()
+            .filter(|figure| figure.retained == retained && figure.leaf.as_deref() == leaf)
+            .map(|figure| figure.tokens)
+    }
+
+    /// Remember one successful assembly, so a repeat status call is free.
+    pub fn remember_assembled(&self, leaf: Option<&str>, retained: usize, tokens: u64) {
+        let mut cell = self
+            .assembled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cell = Some(AssembledFigure {
+            leaf: leaf.map(str::to_owned),
+            retained,
+            tokens,
+        });
     }
 
     /// The scheduled compaction without consuming it (the consumer
@@ -431,7 +477,7 @@ fn compaction_request_skip_reason(
 }
 
 /// Estimated context usage of one assembled view: [`context_tokens_with_drift`],
-/// the figure the request builder and `history.index` use. `None` when the
+/// the figure the request builder and `history.status` use. `None` when the
 /// context window is unknown.
 #[must_use]
 pub fn context_usage(

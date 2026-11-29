@@ -144,6 +144,10 @@ fn place_of(
             super::history::HiddenBy::Compaction(source) => Place::Covered {
                 by: row_id(entries, source),
             },
+            // The row's tool call left the view, so the provider would refuse
+            // it. `Place` gains its own variant in a follow-up; until then the
+            // row is simply not sent.
+            super::history::HiddenBy::Unpaired => Place::NotSent,
         };
     }
     if on_path.contains(&index) {
@@ -181,12 +185,7 @@ fn live_view(
             seq: entry.seq,
         })
         .collect();
-    let estimate = walk
-        .entries
-        .iter()
-        .filter(|entry| entry.message.is_some())
-        .map(|entry| entry.tokens)
-        .sum();
+    let estimate = walk.sent_estimate();
     let hidden_estimate = walk
         .hidden
         .iter()

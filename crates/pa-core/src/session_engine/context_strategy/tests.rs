@@ -630,12 +630,11 @@ async fn native_archive_restores_raw_prefix_and_appends_only_uncovered_continuat
     assert!(f.engine.session.agent().state().await.messages.is_empty());
     let mut handlers = crate::kernel::shared::HostRequestHandlers::default();
     super::super::history_host::register_history_handlers(&f.engine.turn_boundary, &mut handlers);
-    let index =
-        handlers.get("history.index").unwrap().clone()(crate::kernel::shared::HostRequestPayload {
-            data: json!({}),
-        })
-        .await
-        .unwrap();
+    let history_status = handlers.get("history.status").unwrap().clone()(
+        crate::kernel::shared::HostRequestPayload { data: json!({}) },
+    )
+    .await
+    .unwrap();
     let route = pa_ai::compaction::CompactionRoute {
         provider: model.provider.clone(),
         endpoint: format!("{}/responses/compact", model.base_url),
@@ -653,7 +652,7 @@ async fn native_archive_restores_raw_prefix_and_appends_only_uncovered_continuat
         .replay(&adapter, &cancel)
         .unwrap();
     let expected = super::super::compaction::estimate_tokens(&user(replayed.input_json()));
-    assert_eq!(index["live_tokens"], expected);
+    assert_eq!(history_status["used"], expected);
     assert!(!f.engine.session.auto_compaction_due(&model).await.unwrap());
     let mut small_window = model.clone();
     small_window.context_window = 22_000;

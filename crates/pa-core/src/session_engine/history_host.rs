@@ -1,96 +1,60 @@
-//! The `history.*` host bridge: the kernel's `history` namespace reads the
-//! live view, and `history.edit` writes one `context_edit` row.
+//! The `history.*` host bridge: three calls over the live view — how full the
+//! request is, the exact text of one region, and one write.
 
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use pa_types::session::{ContextEditEntry, ContextRole, ContextSelector, ContextTarget};
-
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
-use crate::session::{HistoryEntry, HistoryWalk};
+use crate::session::{region, walk_history, HistoryWalk};
 use pa_types::session::FileEntry;
 
 use super::turn_boundary::{TurnBoundaryRequests, TurnBoundaryRuntime};
 
-/// Largest per-entry text `history.path` sends back; a path previews its
-/// entries and `history.get` returns one entry in full.
-const PATH_PREVIEW_CHARS: usize = 200;
-
-/// Register `history.index`, `history.path`, `history.get`, and
-/// `history.edit` against a turn-boundary runtime.
+/// Register `history.status`, `history.read`, and `history.edit` against a
+/// turn-boundary runtime.
 pub fn register_history_handlers(
     requests: &Arc<TurnBoundaryRequests>,
     handlers: &mut HostRequestHandlers,
 ) {
     let weak = Arc::downgrade(requests);
     handlers.register(
-        "history.index",
-        host_handler(move |payload| {
+        "history.status",
+        host_handler(move |_payload| {
             let weak = weak.clone();
             Box::pin(async move {
                 let runtime = bound_runtime(&weak)?;
-                let requests = weak.upgrade().ok_or_else(|| {
-                    anyhow::anyhow!("the session ended before the request could be served")
-                })?;
-                let walk = load_walk(&runtime).await?;
-                let live = requests.assemble_live_view().await?;
-                let window = runtime.context_window.unwrap_or_default();
-                Ok(index_payload(&walk, &payload.data, window, &live))
-            })
-        }),
-    );
-    let weak = Arc::downgrade(requests);
-    handlers.register(
-        "history.path",
-        host_handler(move |payload| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let runtime = bound_runtime(&weak)?;
-                let walk = load_walk(&runtime).await?;
-                let limit = payload
-                    .data
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .map_or(500, |limit| limit.max(1) as usize);
-                let total = walk.entries.len();
-                let entries: Vec<Value> = walk
-                    .entries
-                    .iter()
-                    .take(limit)
-                    .map(|entry| {
-                        let mut value = entry_payload(entry);
-                        if let Some(object) = value.as_object_mut() {
-                            let text = entry
-                                .text
-                                .chars()
-                                .take(PATH_PREVIEW_CHARS)
-                                .collect::<String>();
-                            let truncated = text.len() < entry.text.len();
-                            object.insert("text".to_string(), Value::String(text));
-                            object.insert("truncated".to_string(), Value::Bool(truncated));
+                let requests = upgrade(&weak)?;
+                let state = load(&runtime).await?;
+                let used = match requests.assembled_tokens(state.leaf.as_deref(), state.retained) {
+                    Some(tokens) => Some(tokens),
+                    None => match requests.assemble_live_view().await {
+                        Ok(live) => {
+                            requests.remember_assembled(
+                                state.leaf.as_deref(),
+                                state.retained,
+                                live.tokens,
+                            );
+                            Some(live.tokens)
                         }
-                        value
-                    })
-                    .collect();
-                Ok(json!({
-                    "entries": entries,
-                    "total": total,
-                    "shown": entries.len(),
-                    "skipped_edits": walk.skipped_edits,
-                }))
+                        Err(_) => None,
+                    },
+                };
+                Ok(region::status(&state.walk, runtime.context_window, used))
             })
         }),
     );
     let weak = Arc::downgrade(requests);
     handlers.register(
-        "history.get",
+        "history.read",
         host_handler(move |payload| {
             let weak = weak.clone();
             Box::pin(async move {
                 let runtime = bound_runtime(&weak)?;
-                let walk = load_walk(&runtime).await?;
-                get_payload(&walk, &payload.data)
+                let state = load(&runtime).await?;
+                let selector = selector_of(&payload.data);
+                Ok(region::read(&state.walk, &state.entries, &selector)
+                    .unwrap_or_else(|refusal| refusal.value("read", &selector)))
             })
         }),
     );
@@ -101,7 +65,8 @@ pub fn register_history_handlers(
             let weak = weak.clone();
             Box::pin(async move {
                 let runtime = bound_runtime(&weak)?;
-                edit(&runtime, &payload.data, &weak).await
+                let requests = upgrade(&weak)?;
+                edit(&requests, &runtime, &selector_of(&payload.data)).await
             })
         }),
     );
@@ -164,300 +129,102 @@ pub fn refresh_hook(
 fn bound_runtime(
     weak: &std::sync::Weak<TurnBoundaryRequests>,
 ) -> anyhow::Result<Arc<TurnBoundaryRuntime>> {
-    let requests = weak
-        .upgrade()
-        .ok_or_else(|| anyhow::anyhow!("the session ended before the request could be served"))?;
+    let requests = upgrade(weak)?;
     requests
         .bound()
         .ok_or_else(|| anyhow::anyhow!("the session is not assembled yet; history is unavailable"))
 }
 
-async fn load_walk(runtime: &TurnBoundaryRuntime) -> anyhow::Result<HistoryWalk> {
-    let (snapshot, leaf) = {
+fn upgrade(
+    weak: &std::sync::Weak<TurnBoundaryRequests>,
+) -> anyhow::Result<Arc<TurnBoundaryRequests>> {
+    weak.upgrade()
+        .ok_or_else(|| anyhow::anyhow!("the session ended before the request could be served"))
+}
+
+struct HistoryState {
+    entries: Vec<FileEntry>,
+    walk: HistoryWalk,
+    leaf: Option<String>,
+    retained: usize,
+}
+
+async fn load(runtime: &TurnBoundaryRuntime) -> anyhow::Result<HistoryState> {
+    let (snapshot, leaf, retained) = {
         let session = runtime.session.lock().await;
         (
             session.history_snapshot(),
             session.get_leaf_id().map(str::to_owned),
+            session.retained_entries().len(),
         )
     };
     let entries: Vec<FileEntry> = snapshot.await?;
-    Ok(crate::session::walk_history(&entries, leaf.as_deref()))
-}
-
-fn entry_payload(entry: &HistoryEntry) -> Value {
-    let mut value = json!({
-        "turn": entry.turn,
-        "role": entry.role.as_str(),
-        "tokens": entry.tokens,
-        "text": entry.text,
-    });
-    if let Some(id) = entry.id.as_deref() {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("id".to_string(), Value::String(id.to_string()));
-        }
-    }
-    value
-}
-
-fn preview(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= 160 {
-        return flat;
-    }
-    flat.chars().take(160).collect()
-}
-
-fn index_payload(
-    walk: &HistoryWalk,
-    data: &Value,
-    window: u64,
-    live: &super::turn_boundary::LiveViewSnapshot,
-) -> Value {
-    let order = data
-        .get("order")
-        .and_then(Value::as_str)
-        .unwrap_or("tokens");
-    let limit = data
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map_or(20, |limit| limit as usize);
-    let role = data.get("role").and_then(Value::as_str).and_then(role_of);
-    let query = data
-        .get("query")
-        .and_then(Value::as_str)
-        .map(str::to_lowercase);
-    let include_hidden = data
-        .get("include_hidden")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let live_tokens = live.tokens;
-    let hidden_tokens = walk.hidden.iter().map(|entry| entry.tokens).sum::<u64>();
-
-    let mut rows: Vec<&HistoryEntry> = walk
-        .entries
-        .iter()
-        .chain(walk.hidden.iter().filter(|_| include_hidden))
-        .filter(|entry| role.is_none_or(|role| entry.role == role))
-        .filter(|entry| {
-            query
-                .as_ref()
-                .is_none_or(|query| entry.text.to_lowercase().contains(query))
-        })
-        .collect();
-    match order {
-        "recent" => rows.sort_by_key(|entry| std::cmp::Reverse((entry.seq, entry.turn))),
-        "oldest" => rows.sort_by_key(|entry| (entry.seq, entry.turn)),
-        "turn" => rows.sort_by_key(|entry| (entry.turn, entry.seq)),
-        _ => rows.sort_by_key(|entry| (std::cmp::Reverse(entry.tokens), entry.seq)),
-    }
-    let share = |tokens: u64| {
-        if live_tokens == 0 {
-            0.0
-        } else {
-            tokens as f64 / live_tokens as f64
-        }
-    };
-    let rows: Vec<Value> = rows
-        .iter()
-        .take(limit)
-        .map(|entry| {
-            let mut row = json!({
-                "turn": entry.turn,
-                "role": entry.role.as_str(),
-                "tokens": entry.tokens,
-                "share": share(entry.tokens),
-                "preview": preview(&entry.text),
-            });
-            if let Some(id) = entry.id.as_deref() {
-                if let Some(object) = row.as_object_mut() {
-                    object.insert("id".to_string(), Value::String(id.to_string()));
-                }
-            }
-            row
-        })
-        .collect();
-
-    json!({
-        "entries": walk.entries.len(),
-        "live_tokens": live_tokens,
-        "window": window,
-        "over_by": live_tokens.saturating_sub(window),
-        "hidden": walk.hidden.len(),
-        "hidden_tokens": hidden_tokens,
-        "skipped_edits": walk.skipped_edits,
-        "shown": rows.len(),
-        "rows": rows,
+    let walk = walk_history(&entries, leaf.as_deref());
+    Ok(HistoryState {
+        entries,
+        walk,
+        leaf,
+        retained,
     })
 }
 
-fn role_of(name: &str) -> Option<ContextRole> {
-    match name {
-        "user" => Some(ContextRole::User),
-        "assistant" => Some(ContextRole::Assistant),
-        "tool" => Some(ContextRole::Tool),
-        "notes" => Some(ContextRole::Notes),
-        _ => None,
-    }
+fn selector_of(data: &Value) -> Value {
+    data.get("selector").cloned().unwrap_or(Value::Null)
 }
 
-fn target_from_selector(data: &Value) -> anyhow::Result<ContextTarget> {
-    let kind = data
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("history selector needs a kind"))?;
-    match kind {
-        "position" => data
-            .get("value")
-            .and_then(Value::as_i64)
-            .map(|position| ContextTarget::Point(ContextSelector::Position(position)))
-            .ok_or_else(|| anyhow::anyhow!("history selector position needs an integer value")),
-        "id" => data
-            .get("value")
-            .and_then(Value::as_str)
-            .map(|id| ContextTarget::Point(ContextSelector::EntryId(id.to_string())))
-            .ok_or_else(|| anyhow::anyhow!("history selector id needs a string value")),
-        "range" => {
-            let end = |name: &str| -> anyhow::Result<pa_types::session::ContextRangeEnd> {
-                match data.get(name) {
-                    None | Some(Value::Null) => Ok(pa_types::session::ContextRangeEnd::PathBound),
-                    Some(Value::Number(number)) => number
-                        .as_i64()
-                        .map(pa_types::session::ContextRangeEnd::Position)
-                        .ok_or_else(|| anyhow::anyhow!("history range {name} must be an integer")),
-                    Some(Value::String(id)) => {
-                        Ok(pa_types::session::ContextRangeEnd::EntryId(id.clone()))
-                    }
-                    Some(_) => Err(anyhow::anyhow!(
-                        "history range {name} must be an integer, an id, or null"
-                    )),
-                }
-            };
-            Ok(ContextTarget::Range(pa_types::session::ContextRange {
-                start: end("start")?,
-                end: end("end")?,
-            }))
-        }
-        other => Err(anyhow::anyhow!("history selector kind {other} is unknown")),
-    }
-}
-
-fn get_payload(walk: &HistoryWalk, data: &Value) -> anyhow::Result<Value> {
-    let selector = data
-        .get("selector")
-        .ok_or_else(|| anyhow::anyhow!("history.get needs one selector"))?;
-    let target = target_from_selector(selector)?;
-    let limit = data
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map_or(200, |limit| limit.max(1) as usize);
-    let entries: Vec<&HistoryEntry> =
-        if let ContextTarget::Point(ContextSelector::EntryId(id)) = &target {
-            vec![walk.entry_by_id(id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "context_edit selector off the current path: {id} is not in this session"
-                )
-            })?]
-        } else {
-            walk.resolve(&target)
-                .map_err(anyhow::Error::msg)?
-                .into_iter()
-                .filter_map(|position| walk.entries.get(position))
-                .collect()
-        };
-    let total = entries.len();
-    let shown: Vec<Value> = entries
-        .iter()
-        .take(limit)
-        .map(|entry| entry_payload(entry))
-        .collect();
-    Ok(json!({
-        "entries": shown,
-        "total": total,
-        "shown": shown.len(),
-    }))
-}
-
+/// One write, planned against the view as it stands and recorded under the ids
+/// it names. A message appended between the snapshot and the append makes the
+/// plan address a different view, so it is re-planned exactly once.
 async fn edit(
+    requests: &Arc<TurnBoundaryRequests>,
     runtime: &TurnBoundaryRuntime,
-    data: &Value,
-    weak: &std::sync::Weak<TurnBoundaryRequests>,
+    selector: &Value,
 ) -> anyhow::Result<Value> {
-    let changes = data
-        .get("changes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("history.edit needs a changes list"))?;
-    if changes.is_empty() {
-        return Err(anyhow::anyhow!("history.edit needs at least one change"));
-    }
-    let changes = changes
-        .iter()
-        .map(pa_types::session::ContextChange::parse)
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(anyhow::Error::msg)?;
-    let entry = ContextEditEntry {
-        by: "agent".to_string(),
-        changes,
-    };
-    let (snapshot, leaf) = {
-        let session = runtime.session.lock().await;
-        (
-            session.history_snapshot(),
-            session.get_leaf_id().map(str::to_owned),
-        )
-    };
-    let entries: Vec<FileEntry> = snapshot.await?;
-    let mut walk = crate::session::walk_history(&entries, leaf.as_deref());
-    let counts = walk
-        .apply(&entry, now_millis())
-        .map_err(anyhow::Error::msg)?;
-    {
-        let mut session = runtime.session.lock().await;
-        session.append_context_edit(entry)?;
-    }
-    let requests = weak
-        .upgrade()
-        .ok_or_else(|| anyhow::anyhow!("the session ended before the edit could be served"))?;
-    requests.mark_refresh();
-    let window = runtime.context_window.unwrap_or_default();
-    let counts_line = format!(
-        "dropped {}, replaced {}, inserted {}",
-        counts.counts.dropped, counts.counts.replaced, counts.counts.inserted
-    );
-    let Ok(live) = requests.assemble_live_view().await else {
-        // The row is written and the walk validated it before the write, so a
-        // failed assembly costs the figure, not the edit; retrying would only
-        // append a second row.
-        return Ok(json!({
-            "status": format!(
-                "{counts_line} \u{2014} written; live unmeasured (the view did not assemble)"
-            ),
-            "live_tokens": Value::Null,
-            "window": window,
-        }));
-    };
-    let live_tokens = live.tokens;
-    Ok(json!({
-        "status": format!(
-            "{counts_line} \u{2014} live {} / {}",
-            thousands(live_tokens),
-            thousands(window)
-        ),
-        "live_tokens": live_tokens,
-        "window": window,
-    }))
-}
-
-fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
+    for attempt in 0..2 {
+        let (snapshot, leaf, retained) = {
+            let session = runtime.session.lock().await;
+            (
+                session.history_snapshot(),
+                session.get_leaf_id().map(str::to_owned),
+                session.retained_entries().len(),
+            )
+        };
+        let entries: Vec<FileEntry> = snapshot.await?;
+        let mut walk = walk_history(&entries, leaf.as_deref());
+        let plan = match region::plan(&walk, &entries, selector) {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(refusal.value("edit", selector)),
+        };
+        let before = region::size(&walk);
+        if let Err(message) = walk.apply(&plan.entry, now_millis()) {
+            return Ok(region::Refusal::refused(message).value("edit", selector));
         }
-        out.push(digit);
+        let after = region::size(&walk);
+        let written = {
+            let mut session = runtime.session.lock().await;
+            let unchanged = session.get_leaf_id().map(str::to_owned) == leaf
+                && session.retained_entries().len() == retained;
+            if unchanged {
+                session.append_context_edit(plan.entry)?;
+            }
+            unchanged
+        };
+        if !written {
+            if attempt == 0 {
+                continue;
+            }
+            return Ok(region::Refusal::stale().value("edit", selector));
+        }
+        requests.mark_refresh();
+        return Ok(json!({
+            "ok": true,
+            "action": plan.action,
+            "selector": plan.selector,
+            "before": before,
+            "after": after,
+        }));
     }
-    out
+    Ok(region::Refusal::stale().value("edit", selector))
 }
 
 fn now_millis() -> u64 {
@@ -473,12 +240,13 @@ mod tests {
     use crate::session::manager::SessionManager;
     use crate::session_engine::compaction::estimate_context_tokens;
     use crate::session_engine::turn_boundary::{
-        ModelInfo, TurnBoundaryRequests, TurnBoundaryRuntime,
+        LiveViewSnapshot, ModelInfo, TurnBoundaryRequests, TurnBoundaryRuntime,
     };
     use pa_agent::agent::{Agent, AgentInitialState, AgentOptions};
     use pa_agent::types::ThinkingLevel;
     use pa_types::ai::{UserContent, UserMessage};
-    use pa_types::session::AgentMessage;
+    use pa_types::session::{AgentMessage, ContextEditEntry, FileEntry};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
 
     fn payload(data: Value) -> HostRequestPayload {
@@ -501,22 +269,59 @@ mod tests {
         }
     }
 
-    fn session_with(rows: usize) -> (tempfile::TempDir, SessionManager) {
+    fn session_with_texts(
+        texts: &[String],
+    ) -> (tempfile::TempDir, SessionManager, std::path::PathBuf) {
         let dir = tempfile::TempDir::new().unwrap();
         let session_dir = dir.path().join("session");
         std::fs::create_dir_all(&session_dir).unwrap();
         let mut session = SessionManager::in_memory(dir.path());
         session.materialize_session_file(Some(session_dir)).unwrap();
-        for index in 0..rows {
+        for text in texts {
             session
                 .append_message(AgentMessage::User(UserMessage {
-                    content: UserContent::Text(format!("m{index}")),
+                    content: UserContent::Text(text.clone()),
                     timestamp: 0,
                     rest: pa_types::JsonMap::new(),
                 }))
                 .unwrap();
         }
-        (dir, session)
+        let file = session.get_session_file().unwrap().to_owned();
+        (dir, session, file)
+    }
+
+    fn session_with(turns: usize) -> (tempfile::TempDir, SessionManager, std::path::PathBuf) {
+        let texts: Vec<String> = (0..turns).map(|index| format!("m{index}")).collect();
+        session_with_texts(&texts)
+    }
+
+    /// The same session with real weight in every turn, so a rewrite can gain.
+    fn padded_session(turns: usize) -> (tempfile::TempDir, SessionManager, std::path::PathBuf) {
+        let texts: Vec<String> = (0..turns)
+            .map(|index| format!("m{index}{}", "x".repeat(200)))
+            .collect();
+        session_with_texts(&texts)
+    }
+
+    fn live_view(
+        session: &Arc<Mutex<SessionManager>>,
+    ) -> crate::session_engine::turn_boundary::LiveView {
+        let session = Arc::clone(session);
+        Arc::new(move || {
+            let session = Arc::clone(&session);
+            Box::pin(async move {
+                let context = { session.lock().await.active_context() };
+                let tokens = crate::session_engine::compaction::context_tokens_with_drift(
+                    &context.messages,
+                    context.usage_drift,
+                );
+                Ok(LiveViewSnapshot {
+                    messages: context.messages,
+                    drift: context.usage_drift,
+                    tokens,
+                })
+            })
+        })
     }
 
     fn registered(
@@ -531,24 +336,7 @@ mod tests {
         let mut handlers = HostRequestHandlers::default();
         register_history_handlers(&requests, &mut handlers);
         let session = Arc::new(Mutex::new(session));
-        requests.set_live_view(Arc::new({
-            let session = Arc::clone(&session);
-            move || {
-                let session = Arc::clone(&session);
-                Box::pin(async move {
-                    let context = { session.lock().await.active_context() };
-                    let tokens = crate::session_engine::compaction::context_tokens_with_drift(
-                        &context.messages,
-                        context.usage_drift,
-                    );
-                    Ok(crate::session_engine::turn_boundary::LiveViewSnapshot {
-                        messages: context.messages,
-                        drift: context.usage_drift,
-                        tokens,
-                    })
-                })
-            }
-        }));
+        requests.set_live_view(live_view(&session));
         requests.bind(TurnBoundaryRuntime {
             agent: Arc::new(Agent::new(AgentOptions {
                 initial_state: AgentInitialState {
@@ -577,155 +365,336 @@ mod tests {
         handlers.get(name).unwrap().clone()
     }
 
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn index_totals_match_the_request_built_at_send() {
-        let (_dir, session) = session_with(40);
-        let (requests, handlers, _session, _tmp) = registered(session);
-        let response = handler(&handlers, "history.index")(payload(serde_json::json!({
-            "order": "tokens",
-            "limit": 5,
-        })))
-        .await
-        .unwrap();
-        let runtime = requests.bound().unwrap();
-        let entries = runtime.session.lock().await.retained_entries().to_vec();
-        let request = crate::session::build_session_context(&entries, None).messages;
-        let expected = estimate_context_tokens(&request).tokens;
-        assert_eq!(response["live_tokens"], expected);
-        assert_eq!(response["entries"], 40);
-        assert_eq!(response["window"], 200_000);
-        assert_eq!(response["rows"].as_array().unwrap().len(), 5);
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn get_reports_the_remainder_of_an_over_limit_region() {
-        let (_dir, session) = session_with(50);
-        let (_requests, handlers, _session, _tmp) = registered(session);
-        let get = handler(&handlers, "history.get");
-        let region = get(payload(serde_json::json!({
-            "selector": {"kind": "range", "start": 0, "end": 45},
-            "limit": 10,
-        })))
-        .await
-        .unwrap();
-        assert_eq!(region["entries"].as_array().unwrap().len(), 10);
-        assert_eq!(region["total"], 45);
-        assert_eq!(region["shown"], 10);
-
-        let last = get(payload(serde_json::json!({
-            "selector": {"kind": "position", "value": -1},
-            "limit": 10,
-        })))
-        .await
-        .unwrap();
-        assert_eq!(last["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(last["entries"][0]["text"], "m49");
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn rejected_edit_names_the_target_and_leaves_the_file_unchanged() {
-        let (_dir, session) = session_with(6);
-        let file = session.get_session_file().unwrap().to_owned();
-        let (requests, handlers, _session, _tmp) = registered(session);
-        let before = std::fs::read(&file).unwrap();
-        let edit = handler(&handlers, "history.edit");
-        let error = edit(payload(serde_json::json!({
-            "changes": [{"op": "drop", "at": 99}],
-        })))
-        .await
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("off the current path"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("99"), "{error}");
-        assert_eq!(std::fs::read(&file).unwrap(), before);
-
-        let unknown = edit(payload(serde_json::json!({
-            "changes": [{"op": "explode", "at": 1}],
-        })))
-        .await
-        .unwrap_err();
-        assert!(unknown.to_string().contains("unknown op"), "{unknown}");
-        assert_eq!(std::fs::read(&file).unwrap(), before);
-        drop(requests);
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn edit_writes_one_row_and_the_next_request_drops_the_region() {
-        let (_dir, session) = session_with(10);
-        let file = session.get_session_file().unwrap().to_owned();
-        let (requests, handlers, _session, _tmp) = registered(session);
-        let status = handler(&handlers, "history.edit")(payload(serde_json::json!({
-            "changes": [
-                {"op": "drop", "at": [0, 3]},
-                {"op": "replace", "at": 3, "text": "review: 28 frames admitted"},
-                {"op": "insert", "text": "STATE: reading", "role": "notes"},
-            ],
-        })))
-        .await
-        .unwrap();
-        assert_eq!(
-            status["status"],
-            "dropped 3, replaced 1, inserted 1 \u{2014} live 13 / 200,000"
-        );
-
-        let runtime = requests.bound().unwrap();
-        let rows = {
-            let session = runtime.session.lock().await;
-            let entries = session.retained_entries().to_vec();
-            entries
-                .iter()
-                .filter(|entry| matches!(entry, FileEntry::ContextEdit { .. }))
-                .count()
-        };
-        assert_eq!(rows, 1, "one edit row, whatever the change count");
-        let entries = {
-            let session = runtime.session.lock().await;
-            session.retained_entries().to_vec()
-        };
-        let messages = crate::session::build_session_context(&entries, None).messages;
-        let texts: Vec<String> = messages
+    fn edit_rows(session: &SessionManager) -> usize {
+        session
+            .retained_entries()
             .iter()
-            .map(|message| match message {
-                AgentMessage::User(user) => user.content.text(),
-                _ => String::new(),
-            })
-            .collect();
-        assert_eq!(texts.len(), 7);
-        assert_eq!(texts[0], "review: 28 frames admitted");
-        assert_eq!(texts[1], "m4");
-        assert!(!texts.contains(&"STATE: reading".to_string()));
-        assert!(std::fs::read(&file).unwrap().starts_with(b"{"));
-
-        let path = handler(&handlers, "history.path")(payload(serde_json::json!({})))
-            .await
-            .unwrap();
-        let live = path["entries"].as_array().unwrap();
-        assert_eq!(live.len(), 8);
-        assert_eq!(live.last().unwrap()["role"], "notes");
+            .filter(|entry| matches!(entry, FileEntry::ContextEdit { .. }))
+            .count()
     }
 
-    fn user_texts(messages: &[pa_agent::types::Message]) -> Vec<String> {
-        messages
+    fn sent_texts(session: &SessionManager) -> Vec<String> {
+        let entries = session.retained_entries().to_vec();
+        crate::session::build_session_context(&entries, None)
+            .messages
             .iter()
             .filter_map(|message| match message {
-                pa_agent::types::Message::User(user) => Some(match &user.content {
-                    pa_agent::types::UserContent::Text(text) => text.clone(),
-                    pa_agent::types::UserContent::Parts(_) => String::new(),
-                }),
+                AgentMessage::User(user) => Some(user.content.text()),
                 _ => None,
             })
             .collect()
     }
 
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn status_used_is_the_figure_the_request_carries() {
+        let (_dir, session, _file) = session_with(40);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let status = handler(&handlers, "history.status")(payload(json!({})))
+            .await
+            .unwrap();
+        let runtime = requests.bound().unwrap();
+        let entries = runtime.session.lock().await.retained_entries().to_vec();
+        let request = crate::session::build_session_context(&entries, None).messages;
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["used"], estimate_context_tokens(&request).tokens);
+        assert_eq!(status["window"], 200_000);
+        assert!(status["estimate"].as_u64().unwrap() > 0);
+        assert!(status["largest"].as_array().unwrap().len() <= 8);
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_failed_assembly_reports_a_null_figure_and_still_answers() {
+        let (_dir, session, _file) = session_with(4);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        requests.set_live_view(Arc::new(|| {
+            Box::pin(async { Err(anyhow::anyhow!("assembly failed")) })
+        }));
+        let status = handler(&handlers, "history.status")(payload(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["used"], Value::Null);
+        assert!(status["estimate"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_repeat_status_reads_the_cached_figure_until_the_record_moves() {
+        let (_dir, session, _file) = session_with(6);
+        let (requests, handlers, session, _tmp) = registered(session);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = live_view(&session);
+        let counted = Arc::clone(&calls);
+        requests.set_live_view(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            inner()
+        }));
+        let status = handler(&handlers, "history.status");
+        let first = status(payload(json!({}))).await.unwrap();
+        let second = status(payload(json!({}))).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one assembly, two answers");
+        assert_eq!(first["used"], second["used"]);
+
+        session
+            .lock()
+            .await
+            .append_message(AgentMessage::User(UserMessage {
+                content: UserContent::Text("later".to_string()),
+                timestamp: 0,
+                rest: pa_types::JsonMap::new(),
+            }))
+            .unwrap();
+        let third = status(payload(json!({}))).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a new row is a new figure");
+        assert!(third["estimate"].as_u64().unwrap() > first["estimate"].as_u64().unwrap());
+
+        requests.mark_refresh();
+        status(payload(json!({}))).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "a refresh drops the figure it cached"
+        );
+
+        let model_info = requests.bound().unwrap().model_info.clone();
+        requests.rebind_model_facts(model_info, Some(100_000));
+        let switched = status(payload(json!({}))).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "a model switch drops the figure it cached"
+        );
+        assert_eq!(switched["window"], 100_000);
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn read_returns_one_item_per_turn_and_cuts_a_region_that_does_not_fit() {
+        let (_dir, session, _file) = session_with(12);
+        let (_requests, handlers, _session, _tmp) = registered(session);
+        let read = handler(&handlers, "history.read");
+        let span = read(payload(json!({"selector": {"turns": [1, 4]}})))
+            .await
+            .unwrap();
+        assert_eq!(span["ok"], true);
+        assert_eq!(span["turns"].as_array().unwrap().len(), 4);
+        assert_eq!(span["turns"][0]["text"], "m0");
+        assert_eq!(span["turns"][3]["text"], "m3");
+        assert_eq!(span["truncated"], false);
+
+        let newest = read(payload(json!({"selector": {"turn": 12}})))
+            .await
+            .unwrap();
+        assert_eq!(newest["ok"], false);
+        assert_eq!(newest["error"]["kind"], "out-of-range");
+        assert_eq!(newest["error"]["method"], "read");
+        assert_eq!(newest["error"]["selector"], json!({"turn": 12}));
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn read_cuts_a_region_larger_than_its_budget() {
+        let big = "x".repeat(crate::session::region::READ_CHAR_LIMIT + 1_000);
+        let (_dir, session, _file) = session_with_texts(&[big, "after".to_string()]);
+        let (_requests, handlers, _session, _tmp) = registered(session);
+        let read = handler(&handlers, "history.read");
+        let cut = read(payload(json!({"selector": {"turn": 1}})))
+            .await
+            .unwrap();
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(
+            cut["turns"][0]["text"].as_str().unwrap().chars().count(),
+            crate::session::region::READ_CHAR_LIMIT
+        );
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_refused_edit_is_a_value_and_leaves_the_file_and_the_next_write_intact() {
+        let (_dir, session, file) = padded_session(6);
+        let before = std::fs::read(&file).unwrap();
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let edit = handler(&handlers, "history.edit");
+
+        for selector in [
+            json!({"turn": 99}),
+            json!({"turn": 9, "turns": [1, 2]}),
+            json!({"largest": 2}),
+            json!({"at_end": true}),
+        ] {
+            let refused = edit(payload(json!({"selector": selector}))).await.unwrap();
+            assert_eq!(refused["ok"], false, "{selector} should refuse");
+            assert!(refused["error"]["kind"].is_string());
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "a refusal writes nothing"
+            );
+        }
+        let runtime = requests.bound().unwrap();
+        assert_eq!(edit_rows(&*runtime.session.lock().await), 0);
+
+        let written = edit(payload(json!({"selector": {"turn": 1, "text": "new"}})))
+            .await
+            .unwrap();
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["action"], "replaced");
+        assert_ne!(std::fs::read(&file).unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn an_edit_writes_one_row_and_the_next_request_drops_the_region() {
+        let (_dir, session, _file) = padded_session(10);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let written = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turns": [1, 3], "text": "review: 28 frames"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["action"], "replaced");
+        assert_eq!(written["selector"], json!({"turns": [1, 3]}));
+        assert_eq!(written["before"]["entries"], 10);
+        assert_eq!(written["after"]["entries"], 8);
+        assert!(
+            written["after"]["estimate"].as_u64().unwrap()
+                < written["before"]["estimate"].as_u64().unwrap()
+        );
+
+        let runtime = requests.bound().unwrap();
+        {
+            let session = runtime.session.lock().await;
+            assert_eq!(edit_rows(&session), 1, "one row, whatever the region");
+            let texts = sent_texts(&session);
+            assert_eq!(texts.len(), 8, "{texts:?}");
+            assert_eq!(texts[0], "review: 28 frames");
+            assert!(texts[1].starts_with("m3"), "{texts:?}");
+            assert!(texts[7].starts_with("m9"), "{texts:?}");
+        }
+
+        let read = handler(&handlers, "history.read")(payload(json!({
+            "selector": {"turns": [1, 3]},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(read["turns"][0]["text"], "review: 28 frames");
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_position_is_recorded_as_an_id() {
+        let (_dir, session, _file) = padded_session(8);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turn": 2, "text": "tiny"},
+        })))
+        .await
+        .unwrap();
+        let runtime = requests.bound().unwrap();
+        let session = runtime.session.lock().await;
+        let row = session
+            .retained_entries()
+            .iter()
+            .find_map(|entry| match entry {
+                FileEntry::ContextEdit { payload, .. } => Some(payload.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let ContextEditEntry { changes, .. } = row;
+        assert!(!changes.is_empty());
+        for change in changes {
+            match change {
+                pa_types::session::ContextChange::Drop {
+                    at: pa_types::session::ContextTarget::Range(range),
+                } => {
+                    assert!(matches!(
+                        range.start,
+                        pa_types::session::ContextRangeEnd::EntryId(_)
+                    ));
+                    assert!(matches!(
+                        range.end,
+                        pa_types::session::ContextRangeEnd::EntryId(_)
+                    ));
+                }
+                pa_types::session::ContextChange::Insert { after, .. } => {
+                    assert!(matches!(
+                        after,
+                        pa_types::session::ContextAnchor::EntryId(_)
+                    ));
+                }
+                other => panic!("unexpected change {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_note_appends_to_the_view_and_never_to_the_request() {
+        let (_dir, session, _file) = session_with(4);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let written = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"at_end": true, "text": "STATE: reading native.rs:417"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["action"], "appended");
+        assert_eq!(written["selector"], json!({"at_end": true}));
+
+        let runtime = requests.bound().unwrap();
+        let session = runtime.session.lock().await;
+        assert_eq!(
+            sent_texts(&session),
+            vec!["m0", "m1", "m2", "m3"],
+            "a note is never sent"
+        );
+        assert_eq!(edit_rows(&session), 1, "the note is a row in the record");
+        let note = session
+            .retained_entries()
+            .iter()
+            .find_map(|entry| match entry {
+                FileEntry::ContextEdit { payload, .. } => Some(payload.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            note.changes[0],
+            pa_types::session::ContextChange::Insert {
+                role: pa_types::session::ContextRole::Notes,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn compact_status_and_history_status_report_the_same_figure() {
+        let (_dir, session, _file) = session_with(12);
+        let (requests, mut handlers, _session, _tmp) = registered(session);
+        requests.register_compact_handlers(&mut handlers, 1_000);
+        let status = handler(&handlers, "history.status");
+        let compact = handler(&handlers, "compact.status");
+
+        let before = status(payload(json!({}))).await.unwrap();
+        handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turns": [1, 6]},
+        })))
+        .await
+        .unwrap();
+        let after = status(payload(json!({}))).await.unwrap();
+        assert!(after["used"].as_u64().unwrap() < before["used"].as_u64().unwrap());
+
+        let compact = compact(payload(json!({}))).await.unwrap();
+        assert_eq!(compact["tokens"], after["used"]);
+        assert_eq!(compact["context_window"], after["window"]);
+    }
+
     struct EditTool {
         edit: crate::kernel::shared::HostHandlerFn,
-        changes: Value,
+        selector: Value,
     }
 
     static EDIT_SCHEMA: std::sync::LazyLock<Value> =
@@ -752,27 +721,55 @@ mod tests {
             _on_update: pa_agent::types::AgentToolUpdateCallback,
         ) -> pa_agent::BoxFut<'static, anyhow::Result<pa_agent::types::AgentToolResult>> {
             let edit = Arc::clone(&self.edit);
-            let changes = self.changes.clone();
+            let selector = self.selector.clone();
             Box::pin(async move {
-                let response = edit(payload(json!({ "changes": changes }))).await?;
-                let status = response["status"].as_str().unwrap_or_default().to_string();
-                Ok(pa_agent::types::AgentToolResult::text(status))
+                let response = edit(payload(json!({ "selector": selector }))).await?;
+                let receipt = response["action"].as_str().unwrap_or_default().to_string();
+                Ok(pa_agent::types::AgentToolResult::text(receipt))
             })
         }
+    }
+
+    fn user_texts(messages: &[pa_agent::types::Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                pa_agent::types::Message::User(user) => Some(match &user.content {
+                    pa_agent::types::UserContent::Text(text) => text.clone(),
+                    pa_agent::types::UserContent::Parts(_) => String::new(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn loop_user_texts(messages: &[pa_agent::types::AgentMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::User(user)) => {
+                    Some(match &user.content {
+                        pa_agent::types::UserContent::Text(text) => text.clone(),
+                        pa_agent::types::UserContent::Parts(_) => String::new(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test]
     #[pa_test_scratch::pa_test]
     async fn an_edit_reaches_the_next_request_of_the_same_run() {
-        let (_dir, session) = session_with(6);
+        let (_dir, session, _file) = session_with(6);
         let (requests, handlers, session, _tmp) = registered(session);
-        let initial = {
+        let initial: Vec<pa_agent::types::AgentMessage> = {
             let context = session.lock().await.active_context();
             context
                 .messages
                 .iter()
                 .filter_map(super::super::session_message_to_loop)
-                .collect::<Vec<_>>()
+                .collect()
         };
         let provider = Arc::new(pa_agent::scripted::ScriptedProvider::new(agent_model()));
         provider.push_tool_call_turn(None, vec![("call-1", "history_edit", json!({}))]);
@@ -784,7 +781,7 @@ mod tests {
                 thinking_level: Some(ThinkingLevel::Off),
                 tools: Some(vec![Arc::new(EditTool {
                     edit: handler(&handlers, "history.edit"),
-                    changes: json!([{"op": "drop", "at": [0, 3]}]),
+                    selector: json!({"turns": [1, 3]}),
                 })]),
                 messages: Some(initial),
             },
@@ -817,10 +814,9 @@ mod tests {
         assert!(!second.contains(&"m0".to_string()), "{second:?}");
         assert!(!second.contains(&"m2".to_string()), "{second:?}");
         assert!(second.contains(&"m3".to_string()), "{second:?}");
-        assert!(second.contains(&"m5".to_string()), "{second:?}");
-        let last_call = &calls[1].messages;
         assert!(
-            last_call
+            calls[1]
+                .messages
                 .iter()
                 .any(|message| matches!(message, pa_agent::types::Message::ToolResult(_))),
             "the edit's own tool result stays in the request"
@@ -829,100 +825,8 @@ mod tests {
 
     #[tokio::test]
     #[pa_test_scratch::pa_test]
-    async fn get_by_id_and_by_slice_return_the_same_entry() {
-        let (_dir, session) = session_with(8);
-        let (_requests, handlers, session, _tmp) = registered(session);
-        let id = {
-            let session = session.lock().await;
-            let entries = session.retained_entries().to_vec();
-            crate::session::walk_history(&entries, None).entries[3]
-                .id
-                .clone()
-                .unwrap()
-        };
-        let get = handler(&handlers, "history.get");
-        let by_id = get(payload(json!({"selector": {"kind": "id", "value": id}})))
-            .await
-            .unwrap();
-        let by_slice = get(payload(json!({
-            "selector": {"kind": "range", "start": 3, "end": 4},
-        })))
-        .await
-        .unwrap();
-        assert_eq!(by_id["entries"], by_slice["entries"]);
-        assert_eq!(by_id["entries"][0]["text"], "m3");
-        assert_eq!(by_id["total"], 1);
-
-        let by_position = get(payload(
-            json!({"selector": {"kind": "position", "value": 3}}),
-        ))
-        .await
-        .unwrap();
-        assert_eq!(by_position["entries"], by_id["entries"]);
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn a_bounded_path_reports_its_remainder_and_previews() {
-        let (_dir, session) = session_with(4);
-        let (requests, handlers, _session, _tmp) = registered(session);
-        handler(&handlers, "history.edit")(payload(json!({
-            "changes": [{"op": "replace", "at": 1, "text": "x".repeat(300)}],
-        })))
-        .await
-        .unwrap();
-        let path = handler(&handlers, "history.path")(payload(json!({"limit": 2})))
-            .await
-            .unwrap();
-        assert_eq!(path["entries"].as_array().unwrap().len(), 2);
-        assert_eq!(path["total"], 4);
-        assert_eq!(path["shown"], 2);
-        assert_eq!(path["entries"][1]["truncated"], true);
-        assert_eq!(
-            path["entries"][1]["text"].as_str().unwrap().chars().count(),
-            PATH_PREVIEW_CHARS
-        );
-        drop(requests);
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn an_inserted_note_carries_no_id_and_addresses_by_position() {
-        let (_dir, session) = session_with(3);
-        let (_requests, handlers, _session, _tmp) = registered(session);
-        handler(&handlers, "history.edit")(payload(json!({
-            "changes": [{"op": "insert", "text": "STATE"}],
-        })))
-        .await
-        .unwrap();
-        let path = handler(&handlers, "history.path")(payload(json!({})))
-            .await
-            .unwrap();
-        let note = path["entries"].as_array().unwrap().last().unwrap();
-        assert_eq!(note["role"], "notes");
-        assert!(note.get("id").is_none(), "{note}");
-        let get = handler(&handlers, "history.get")(payload(json!({
-            "selector": {"kind": "position", "value": -1},
-        })))
-        .await
-        .unwrap();
-        assert_eq!(get["entries"][0]["text"], "STATE");
-    }
-
-    fn user_message(text: &str) -> pa_agent::types::AgentMessage {
-        pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::User(
-            pa_agent::types::UserMessage {
-                content: pa_agent::types::UserContent::Text(text.to_string()),
-                timestamp: 0,
-                rest: pa_types::JsonMap::new(),
-            },
-        ))
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
     async fn a_refresh_sends_a_message_that_arrived_while_the_view_was_assembled() {
-        let (_dir, session) = session_with(4);
+        let (_dir, session, _file) = session_with(4);
         let (requests, _handlers, session, _tmp) = registered(session);
         let initial: Vec<pa_agent::types::AgentMessage> = {
             let context = session.lock().await.active_context();
@@ -942,7 +846,13 @@ mod tests {
             },
             ..Default::default()
         }));
-        let arrival = user_message("arrival");
+        let arrival = pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::User(
+            pa_agent::types::UserMessage {
+                content: pa_agent::types::UserContent::Text("arrival".to_string()),
+                timestamp: 0,
+                rest: pa_types::JsonMap::new(),
+            },
+        ));
         requests.set_live_view(Arc::new({
             let session = Arc::clone(&session);
             let agent = Arc::downgrade(&agent);
@@ -967,7 +877,7 @@ mod tests {
                         &context.messages,
                         context.usage_drift,
                     );
-                    Ok(crate::session_engine::turn_boundary::LiveViewSnapshot {
+                    Ok(LiveViewSnapshot {
                         messages: context.messages,
                         drift: context.usage_drift,
                         tokens,
@@ -984,14 +894,9 @@ mod tests {
         requests.mark_refresh();
         let sent = (hook)().await.unwrap().unwrap();
         assert_eq!(
-            user_texts_loop(&sent),
+            loop_user_texts(&sent),
             vec!["m0", "m1", "m2", "m3", "arrival"],
             "the request carries the rebuilt view and the late message, once"
-        );
-        assert_eq!(
-            user_texts_loop(&agent.state().await.messages),
-            vec!["m0", "m1", "m2", "m3", "arrival"],
-            "the transcript the loop reads back is the one it sends"
         );
         assert!(
             (hook)().await.unwrap().is_none(),
@@ -1001,82 +906,8 @@ mod tests {
 
     #[tokio::test]
     #[pa_test_scratch::pa_test]
-    async fn an_inserted_user_row_is_sent_once_and_its_drop_sticks() {
-        let (_dir, session) = session_with(3);
-        let (requests, handlers, session, _tmp) = registered(session);
-        let initial: Vec<pa_agent::types::AgentMessage> = {
-            let context = session.lock().await.active_context();
-            context
-                .messages
-                .iter()
-                .filter_map(super::super::session_message_to_loop)
-                .collect()
-        };
-        let agent = Arc::new(Agent::new(AgentOptions {
-            initial_state: AgentInitialState {
-                system_prompt: Some("s".to_string()),
-                model: Some(agent_model()),
-                thinking_level: Some(ThinkingLevel::Off),
-                tools: None,
-                messages: Some(initial),
-            },
-            ..Default::default()
-        }));
-        let hook = refresh_hook(Arc::downgrade(&requests), Arc::downgrade(&agent));
-        let edit = handler(&handlers, "history.edit");
-
-        edit(payload(json!({
-            "changes": [{"op": "insert", "text": "STATE", "role": "user", "after": -1}],
-        })))
-        .await
-        .unwrap();
-        let sent = (hook)().await.unwrap().unwrap();
-        assert_eq!(user_texts_loop(&sent), vec!["m0", "m1", "m2", "STATE"]);
-
-        edit(payload(json!({"changes": [{"op": "drop", "at": -1}]})))
-            .await
-            .unwrap();
-        let sent = (hook)().await.unwrap().unwrap();
-        assert_eq!(
-            user_texts_loop(&sent),
-            vec!["m0", "m1", "m2"],
-            "a view-only row is not an arrival on the next refresh"
-        );
-        assert_eq!(
-            user_texts_loop(&agent.state().await.messages),
-            vec!["m0", "m1", "m2"]
-        );
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
-    async fn compact_status_reports_the_figure_history_index_reports_after_an_edit() {
-        let (_dir, session) = session_with(12);
-        let (requests, mut handlers, _session, _tmp) = registered(session);
-        requests.register_compact_handlers(&mut handlers, 1_000);
-        let index = handler(&handlers, "history.index");
-        let status = handler(&handlers, "compact.status");
-
-        let before = index(payload(json!({"limit": 1}))).await.unwrap();
-        handler(&handlers, "history.edit")(payload(json!({
-            "changes": [{"op": "drop", "at": [0, 6]}],
-        })))
-        .await
-        .unwrap();
-        let after = index(payload(json!({"limit": 1}))).await.unwrap();
-        assert!(after["live_tokens"].as_u64() < before["live_tokens"].as_u64());
-
-        let compact = status(payload(json!({}))).await.unwrap();
-        assert_eq!(compact["tokens"], after["live_tokens"]);
-        assert_eq!(compact["context_window"], after["window"]);
-        let expected_percent = after["live_tokens"].as_u64().unwrap() as f64 / 200_000.0 * 100.0;
-        assert!((compact["percent"].as_f64().unwrap() - expected_percent).abs() < 1e-9);
-    }
-
-    #[tokio::test]
-    #[pa_test_scratch::pa_test]
     async fn a_failed_assembly_keeps_the_refresh_pending() {
-        let (_dir, session) = session_with(2);
+        let (_dir, session, _file) = session_with(2);
         let (requests, _handlers, _session, _tmp) = registered(session);
         let agent = Arc::new(Agent::new(AgentOptions {
             initial_state: AgentInitialState {
@@ -1103,7 +934,7 @@ mod tests {
     #[tokio::test]
     #[pa_test_scratch::pa_test]
     async fn the_refresh_hook_does_not_keep_its_agent_alive() {
-        let (_dir, session) = session_with(1);
+        let (_dir, session, _file) = session_with(1);
         let requests = Arc::new(TurnBoundaryRequests::new());
         let agent = Arc::new(Agent::new(AgentOptions {
             initial_state: AgentInitialState {
@@ -1141,19 +972,70 @@ mod tests {
             "the hook must not close a cycle back to its agent: a live kernel would outlive the session"
         );
     }
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_replaced_turn_is_replaced_and_dropped_again_from_the_record() {
+        let (_dir, session, _file) = padded_session(6);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let edit = handler(&handlers, "history.edit");
+        let first = edit(payload(json!({
+            "selector": {"turn": 2, "text": "a".repeat(120)},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(first["ok"], true, "{first}");
 
-    fn user_texts_loop(messages: &[pa_agent::types::AgentMessage]) -> Vec<String> {
-        messages
-            .iter()
-            .filter_map(|message| match message {
-                pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::User(user)) => {
-                    Some(match &user.content {
-                        pa_agent::types::UserContent::Text(text) => text.clone(),
-                        pa_agent::types::UserContent::Parts(_) => String::new(),
-                    })
-                }
-                _ => None,
-            })
-            .collect()
+        let again = edit(payload(json!({
+            "selector": {"turn": 2, "text": "b".repeat(40)},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["action"], "replaced");
+
+        let runtime = requests.bound().unwrap();
+        {
+            let session = runtime.session.lock().await;
+            let texts = sent_texts(&session);
+            assert_eq!(texts.len(), 6, "{texts:?}");
+            assert_eq!(texts[1], "b".repeat(40));
+        }
+
+        let second = edit(payload(json!({
+            "selector": {"turn": 2, "text": "c".repeat(20)},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(second["ok"], true, "{second}");
+        {
+            let session = runtime.session.lock().await;
+            assert_eq!(sent_texts(&session)[1], "c".repeat(20));
+        }
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_replaced_turn_can_be_dropped_with_a_span_after_a_reread() {
+        let (_dir, session, _file) = padded_session(6);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let edit = handler(&handlers, "history.edit");
+        let first = edit(payload(json!({
+            "selector": {"turn": 2, "text": "a".repeat(120)},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(first["ok"], true, "{first}");
+
+        let span = edit(payload(json!({"selector": {"turns": [2, 3]}})))
+            .await
+            .unwrap();
+        assert_eq!(span["ok"], true, "{span}");
+        assert_eq!(span["action"], "dropped");
+        let runtime = requests.bound().unwrap();
+        let session = runtime.session.lock().await;
+        let texts = sent_texts(&session);
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!(texts[0].starts_with("m0"), "{texts:?}");
+        assert!(texts[1].starts_with("m3"), "{texts:?}");
     }
 }

@@ -494,11 +494,11 @@ async fn create_session_appends_missing_resume_settings_rows() {
     );
 }
 
-/// `history.index` reports the figure the engine actually sends: the same
+/// `history.status` reports the figure the engine actually sends: the same
 /// assembled view, measured with the drift the engine publishes.
 #[tokio::test]
 #[pa_test_scratch::pa_test]
-async fn history_index_matches_the_request_the_engine_sends() {
+async fn history_status_matches_the_request_the_engine_sends() {
     let model = pa_agent::types::Model {
         id: "m".into(),
         name: "m".into(),
@@ -570,22 +570,23 @@ async fn history_index_matches_the_request_the_engine_sends() {
         &engine.turn_boundary,
         &mut handlers,
     );
-    let index =
-        handlers.get("history.index").unwrap().clone()(crate::kernel::shared::HostRequestPayload {
-            data: serde_json::json!({"limit": 5}),
-        })
-        .await
-        .unwrap();
+    let status = handlers.get("history.status").unwrap().clone()(
+        crate::kernel::shared::HostRequestPayload {
+            data: serde_json::json!({}),
+        },
+    )
+    .await
+    .unwrap();
 
     let (sent, _) = engine.session.assembled_context(None).await.unwrap();
     let drift = engine.session.context_usage_drift().await;
     let expected = crate::session_engine::compaction::context_tokens_with_drift(&sent, drift);
-    assert_eq!(index["live_tokens"], expected);
-    assert_eq!(index["window"], model.context_window);
+    assert_eq!(status["used"], expected);
+    assert_eq!(status["window"], model.context_window);
 }
 
-/// The engine's live view is the send path, not a build-time snapshot: an edit
-/// appended to the session changes both, and the compact figure follows.
+/// The engine's live view is the send path, not a build-time snapshot: dropping
+/// a settled turn changes both, and the compact figure follows.
 #[tokio::test]
 #[pa_test_scratch::pa_test]
 async fn the_live_view_tracks_the_session_and_the_send_path() {
@@ -604,6 +605,7 @@ async fn the_live_view_tracks_the_session_and_the_send_path() {
     };
     let provider = Arc::new(ScriptedProvider::new(model.clone()));
     provider.push_text_turn("done");
+    provider.push_text_turn("second");
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -654,6 +656,11 @@ async fn the_live_view_tracks_the_session_and_the_send_path() {
         .await
         .unwrap();
     engine.session.agent().wait_for_idle().await;
+    engine
+        .prompt("second turn", PromptOptions::default())
+        .await
+        .unwrap();
+    engine.session.agent().wait_for_idle().await;
 
     let before = engine.turn_boundary.assemble_live_view().await.unwrap();
     let (sent, _) = engine.session.assembled_context(None).await.unwrap();
@@ -664,11 +671,13 @@ async fn the_live_view_tracks_the_session_and_the_send_path() {
         &engine.turn_boundary,
         &mut handlers,
     );
-    handlers.get("history.edit").unwrap().clone()(crate::kernel::shared::HostRequestPayload {
-        data: serde_json::json!({"changes": [{"op": "drop", "at": 0}]}),
-    })
-    .await
-    .unwrap();
+    let receipt =
+        handlers.get("history.edit").unwrap().clone()(crate::kernel::shared::HostRequestPayload {
+            data: serde_json::json!({"selector": {"turn": 1}}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt["ok"], true, "{receipt}");
 
     let after = engine.turn_boundary.assemble_live_view().await.unwrap();
     let (sent, _) = engine.session.assembled_context(None).await.unwrap();
@@ -716,7 +725,8 @@ struct EngineEditTool {
     requests: Arc<
         std::sync::Mutex<Option<Arc<crate::session_engine::turn_boundary::TurnBoundaryRequests>>>,
     >,
-    changes: serde_json::Value,
+    receipt: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    selector: serde_json::Value,
 }
 
 static ENGINE_EDIT_SCHEMA: std::sync::LazyLock<serde_json::Value> =
@@ -742,7 +752,8 @@ impl pa_agent::types::AgentTool for EngineEditTool {
         _signal: pa_agent::abort::AbortSignal,
         _on_update: pa_agent::types::AgentToolUpdateCallback,
     ) -> pa_agent::BoxFut<'static, anyhow::Result<pa_agent::types::AgentToolResult>> {
-        let changes = self.changes.clone();
+        let selector = self.selector.clone();
+        let receipt = Arc::clone(&self.receipt);
         let requests = self.requests.lock().unwrap().clone().expect("bound engine");
         Box::pin(async move {
             let mut handlers = crate::kernel::shared::HostRequestHandlers::default();
@@ -752,20 +763,30 @@ impl pa_agent::types::AgentTool for EngineEditTool {
             );
             let edit = handlers.get("history.edit").unwrap().clone();
             let response = edit(crate::kernel::shared::HostRequestPayload {
-                data: serde_json::json!({"changes": changes}),
+                data: serde_json::json!({"selector": selector}),
             })
             .await?;
-            let status = response["status"].as_str().unwrap_or_default().to_string();
-            Ok(pa_agent::types::AgentToolResult::text(status))
+            let outcome = if response["ok"].as_bool().unwrap_or(false) {
+                format!("edit {}", response["action"].as_str().unwrap_or("ok"))
+            } else {
+                format!(
+                    "edit refused: {}",
+                    response["error"]["kind"].as_str().unwrap_or("unknown")
+                )
+            };
+            *receipt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(response);
+            Ok(pa_agent::types::AgentToolResult::text(outcome))
         })
     }
 }
 
-/// An edit inside a real run: request two must lack the dropped turn, and
-/// `history.index` must report the usage the provider returned after it.
+/// An edit inside a real run: the request after it must lack the dropped turn,
+/// and `history.status` must report the usage the provider returned for it.
 #[tokio::test]
 #[pa_test_scratch::pa_test]
-async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usage() {
+async fn an_edit_lands_in_a_later_request_and_status_reports_the_post_edit_usage() {
     let model = pa_agent::types::Model {
         id: "m".into(),
         name: "m".into(),
@@ -780,6 +801,7 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
         max_tokens_explicit: false,
     };
     let provider = Arc::new(ScriptedProvider::new(model.clone()));
+    provider.push_text_turn("first");
     provider.push_turn(turn_with_usage(
         pa_agent::scripted::tool_call_turn_steps(
             &model,
@@ -796,6 +818,7 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let slot = Arc::new(std::sync::Mutex::new(None));
+    let receipt = Arc::new(std::sync::Mutex::new(None));
     let engine = create_session(SessionEngineConfig {
         on_late_sent_agent_message: None,
         context_startup_boundary: crate::session_engine::ContextStartupBoundary::Current,
@@ -817,7 +840,8 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
         stream_fn: Some(provider.stream_fn()),
         tools: vec![Arc::new(EngineEditTool {
             requests: Arc::clone(&slot),
-            changes: serde_json::json!([{"op": "drop", "at": 0}]),
+            receipt: Arc::clone(&receipt),
+            selector: serde_json::json!({"turn": 1}),
         })],
         custom_system_prompt: None,
         prompt_guidelines: vec![],
@@ -849,19 +873,28 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
         .await
         .unwrap();
     engine.session.agent().wait_for_idle().await;
+    engine
+        .prompt("second turn", PromptOptions::default())
+        .await
+        .unwrap();
+    engine.session.agent().wait_for_idle().await;
+
+    let written = receipt.lock().unwrap().clone().expect("the edit ran");
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(written["action"], "dropped", "{written}");
 
     let calls = provider.calls();
     assert_eq!(
         calls.len(),
-        2,
-        "the request before the edit and the one after it"
+        3,
+        "the first turn, the request before the edit, and the one after it"
     );
-    let first = user_texts_sent(&calls[0].messages);
+    let first = user_texts_sent(&calls[1].messages);
     assert!(
         first.iter().any(|text| text.len() > 100_000),
         "the drop has a target"
     );
-    let second = user_texts_sent(&calls[1].messages);
+    let second = user_texts_sent(&calls[2].messages);
     assert!(
         second.iter().all(|text| text.len() < 100_000),
         "the request after the edit does not carry the dropped turn"
@@ -872,12 +905,13 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
         &engine.turn_boundary,
         &mut handlers,
     );
-    let index =
-        handlers.get("history.index").unwrap().clone()(crate::kernel::shared::HostRequestPayload {
-            data: serde_json::json!({"limit": 5}),
-        })
-        .await
-        .unwrap();
+    let status = handlers.get("history.status").unwrap().clone()(
+        crate::kernel::shared::HostRequestPayload {
+            data: serde_json::json!({}),
+        },
+    )
+    .await
+    .unwrap();
 
     let state = engine.session.agent().state().await.messages;
     let session_messages: Vec<crate::session_engine::SessionAgentMessage> = state
@@ -890,11 +924,11 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
         "the assistant that answered the edit is the anchor and resets the correction"
     );
     assert_eq!(
-        index["live_tokens"],
+        status["used"],
         crate::session_engine::compaction::estimate_context_tokens(&session_messages).tokens
     );
     assert_eq!(
-        index["live_tokens"], 40_001,
+        status["used"], 40_001,
         "the usage the provider reported after the edit, not the pre-edit 90_001"
     );
 
@@ -912,7 +946,7 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
             0,
             &settings
         ),
-        "the decision follows the same figure index reports"
+        "the decision follows the same figure status reports"
     );
     assert!(
         !crate::session_engine::compaction::threshold_compaction_due_with_drift(
@@ -929,11 +963,11 @@ async fn an_edit_lands_in_the_second_request_and_index_reports_the_post_edit_usa
             pa_agent::types::AgentMessage::Standard(inner) => Some(inner.clone()),
             pa_agent::types::AgentMessage::Custom(_) => None,
         })
-        .take(calls[1].messages.len())
+        .take(calls[2].messages.len())
         .collect();
     assert_eq!(
-        sent_standard, calls[1].messages,
-        "the request that was sent is the transcript index measures"
+        sent_standard, calls[2].messages,
+        "the request that was sent is the transcript status measures"
     );
 }
 
