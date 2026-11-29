@@ -49,7 +49,7 @@ choice.
 The supervisor refreshes the shared on-disk catalog at startup (forced) and
 then once an hour (the `spawn_hourly_refresh` interval, gated by the catalog's
 hourly freshness window). Opening the model picker also triggers a refresh when
-the snapshot is past that window, and `/refresh` or `wv refresh` forces one.
+the snapshot is past that window, and `/refresh` or `wv --refresh` forces one.
 
 Those refreshes update the catalog on disk. A live session keeps serving its
 pinned `Model`, cost included, until a refresh command sets the metadata-pending
@@ -60,7 +60,7 @@ rebuilt session resolves the refreshed catalog when it is built.
 
 So an idle session that sits across 18:00 UTC and takes a turn does not re-price
 by itself. Without a refresh command it keeps the schedule it was built with for
-the life of the session, which can be days. With `/refresh`, `wv refresh`, or a
+the life of the session, which can be days. With `/refresh`, `wv --refresh`, or a
 rebuild, the next turn uses the schedule in effect at the fetch.
 
 While the pinned schedule is wrong, a two-schedule model fetched at peak stays
