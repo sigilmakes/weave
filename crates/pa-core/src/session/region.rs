@@ -251,8 +251,13 @@ fn labels(entries: &[FileEntry]) -> BTreeMap<String, String> {
     map
 }
 
-/// The view position of the compaction summary the walk accepted, if any.
-/// The view position of the summary the walk accepted, if it carries one.
+/// The view position of the summary the request replays, if it carries one.
+///
+/// A portable summary is a real message and rewriting it would drop the archive
+/// it stands for, so it stays out of reach. A native archive's summary is a
+/// view-only entry with no message, and an edit that drops or replaces it
+/// clears the archive, so leaving it addressable is how that archive is
+/// cleared.
 fn summary_position(walk: &HistoryWalk) -> Option<usize> {
     let archive = walk.trace().archive_source?;
     walk.entries
@@ -539,8 +544,8 @@ pub fn read(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
 /// # Errors
 ///
 /// Returns a refusal for a bad selector, an unaddressable turn, a region that
-/// covers the compaction summary, a region that separates a tool call from its
-/// result, a rewrite that does not gain, an empty append, or a boundary row
+/// covers the summary the request replays, a region that separates a tool call
+/// from its result, a rewrite that does not gain, an empty append, or a row
 /// without a record identity.
 pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Result<Plan, Refusal> {
     let text = match selector.get("text") {
