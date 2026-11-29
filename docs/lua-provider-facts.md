@@ -7,8 +7,7 @@ Facts describe a *transport* and optionally a fixed model list; when the model
 list is omitted the registry discovers models from the provider's endpoint.
 
 This document is the authoritative reference for the fact-to-discovery mapping.
-All line numbers refer to the code at the reviewed commit (branch
-`lua/provider-facts`).
+Line numbers refer to `origin/main` at `bbcdb6ad7`.
 
 ## 1. ProviderFact fields
 
@@ -426,13 +425,14 @@ The fact/discovery half is sufficient. A keyless openai fact with
   `compat.sendAuthorization = false`, honored in `build_headers`
   (`crates/pa-ai/src/providers/openai_completions/params.rs:355`).
 
-There is **no Lua API gap**, but there **is one Rust transport gap** in the
-live inference path. The daemon adapter and compaction executor call
+There is **no Lua API gap**. The live inference path needed one small Rust
+transport fix, which is included in this change. The daemon adapter and
+compaction executor call
 `pa_ai::stream_simple` (`crates/pa-core/src/session_engine/provider_adapter.rs:276`,
 `compaction_exec.rs:238`), which for `openai-completions` reaches
 `stream_simple_openai_completions`
 (`crates/pa-ai/src/providers/openai_completions/mod.rs:332`). That entry point
-rejects when `api_key` is `None`:
+rejected when `api_key` is `None` before the fix:
 
 ```rust
 let api_key = options
@@ -454,28 +454,22 @@ already defaults the key to an empty string
 `compat.send_authorization` is false, so the fix is confined to the simple
 entry point.
 
-Minimal Rust change (do not apply in this worktree; it is worker (c)'s/its
-owner's call and is recorded here for the review): in
-`stream_simple_openai_completions`, allow an empty key only when the model's
-compat suppresses authorization, mirroring `run_stream`:
+Applied fix: `stream_simple_openai_completions` resolves its key through
+`simple_api_key`, which allows an empty key only when the model's compat
+suppresses authorization, mirroring `run_stream`:
 
 ```rust
-let api_key = options
-    .and_then(|options| options.base.api_key.clone())
-    .or_else(|| get_env_api_key(&model.provider));
-let api_key = match api_key {
-    Some(api_key) => api_key,
-    None if !get_compat(model).send_authorization => String::new(),
-    None => {
-        // existing error return ...
-    }
-};
-let base = build_base_options(model, options, Some(&api_key));
+fn simple_api_key(model: &Model, options: Option<&SimpleStreamOptions>) -> Option<String> {
+    options
+        .and_then(|options| options.base.api_key.clone())
+        .or_else(|| get_env_api_key(&model.provider))
+        .or_else(|| (!get_compat(model).send_authorization).then(String::new))
+}
 ```
 
-`get_compat` is already in the same module (`mod.rs:199`). With that one change,
-the keyless openai fact routes `/v1/chat/completions` natively with no bearer
-header.
+`get_compat` is already in the same module and `build_headers` still omits the
+bearer header for such models. With the fix, the keyless openai fact routes
+`/v1/chat/completions` natively with no bearer header.
 
 ## 7. Minimal fact + settings + install
 
@@ -492,11 +486,11 @@ return {
       defaults = {
         reasoning = false,
         input = { "text" },
-        contextWindow = 131072,
+        contextWindow = 32768,
         maxTokens = 8192,
       },
       limits = {
-        context = 131072,
+        context = 32768,
         maxTokens = 8192,
       },
     },
@@ -519,11 +513,18 @@ declaration names may not contain hyphens):
 }
 ```
 
+The example plugin reads these `config` keys: `base_url` (default
+`http://127.0.0.1:8080/v1`), `api_key` (empty means keyless), `contextWindow`
+and `maxTokens` for the discovered-model defaults, and
+`limits.contextWindow` / `limits.maxTokens` to cap projected metadata.
+
 Install:
 
 1. Write the Lua chunk to `~/.weave/agent/plugins/llama-swap.lua`.
 2. Add the `plugins` entry above to `~/.weave/agent/settings.json`.
-3. Restart the daemon (or reload), then `wv model list llama-swap`.
+3. Run `wv model list` (it builds a fresh registry and reads the facts), or
+   restart the daemon so its startup refresh reloads the catalog. `/reload`
+   reloads the session host; it does not rebuild the session-free fact catalog.
 
 Relative paths resolve against the agent directory
 (`crates/pa-core/src/plugins/source.rs` `read`), so `plugins/llama-swap.lua`
