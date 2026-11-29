@@ -1003,8 +1003,37 @@ async fn select_model(
     // not inherit an unrelated saved provider.
     if let Some(model_name) = config.model.as_deref() {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
-        let resolved =
+        let mut resolved =
             pa_core::models::resolve_cli_model(config.provider.as_deref(), model_name, &available);
+        let selected_provider = config.provider.as_deref().or_else(|| {
+            let (provider, _) = model_name.split_once('/')?;
+            registry
+                .get_all()
+                .iter()
+                .any(|model| model.provider.eq_ignore_ascii_case(provider))
+                .then_some(provider)
+        });
+        let configured = selected_provider.map_or_else(
+            || !registry.get_available().is_empty(),
+            |provider| registry.get_provider_auth_status(provider).configured,
+        );
+        if resolved.model.is_none() && configured {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(
+                    pa_core::models::SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS,
+                ),
+                registry.wait_for_catalog_publication(),
+            )
+            .await;
+            registry.refresh();
+            registry.load_private_authorization_from_cache();
+            let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
+            resolved = pa_core::models::resolve_cli_model(
+                config.provider.as_deref(),
+                model_name,
+                &available,
+            );
+        }
         if let Some(error) = resolved.error {
             return Err(error);
         }

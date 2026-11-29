@@ -389,6 +389,35 @@ inherits neither headers nor credentials: it must explicitly declare its own
 redirects carrying any credential-bearing header, including API keys and cookies.
 Discovery payloads cannot set routing, credentials, headers, plugins or config.
 
+### Built-in Codex catalog contract
+
+Codex's listing endpoint requires a numeric `client_version` and returns only rows whose
+`minimal_client_version` is no newer than that value. The built-in source sends the reviewed
+ceiling `99.999.0`, rather than a release-version literal that would silently hide every newly
+gated model until the next client update. This is catalog query data, not a claim about the
+installed binary's version.
+
+The response supplies the model ID, display name, context window, input modalities, reasoning
+levels and list visibility. For the built-in `openai-codex` provider only, a non-denied ID absent
+from the curated baseline is projected onto the compiled Codex family template. The API's
+capabilities replace the corresponding template fields; transport, base URL, output-token limit
+and cost remain pinned to that template because the listing supplies none of the latter values.
+Unknown reasoning names such as `ultra` are not admitted to the wire map. Custom providers using
+the Codex format still require complete authored discovery defaults and remain known-only without
+them.
+
+Discovery publication is all-or-nothing. Offline operation, malformed payloads, HTTP 400 and a
+Codex HTTP 401 retain the same-scope last-good snapshot; if none exists, the curated, bundled and
+compiled baselines remain available. No partial response replaces them. Other authenticated
+formats retain their existing authorization-revocation rules.
+
+The ordinary discovery refresh gate is one hour under `IfStale`. Model listing, picker/daemon
+activity and daemon startup perform those refreshes; explicit `wv model refresh` forces one.
+A print whose explicit selector resolves performs no refresh. On an authenticated explicit-selector
+miss, print waits once for the existing catalog publication, for at most the shared five-second
+readiness budget, reloads local snapshots and retries resolution once. It never loops, and a hit
+never pays this wait.
+
 Ollama's accepted sampler keys/types come from
 `models/ollama_cloud_config.rs::NUMERIC_INFERENCE_KEYS` and its sanitizers.
 `modelParams` replaces its old `models` sampler map; caps use model overrides.

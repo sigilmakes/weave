@@ -126,6 +126,10 @@ fn install(path: &Path, server: &Loopback) {
     let urls = ["openrouter", "openai", "anthropic", "google", "default"]
         .into_iter()
         .map(|source| (source.to_string(), format!("{}/{}", server.base, source)))
+        .chain([(
+            "openai-codex".to_string(),
+            format!("{}/codex/models?client_version=99.999.0", server.base),
+        )])
         .collect();
     let catalog = pa_models::ModelCatalog::with_discovery_urls(
         Some(path.parent().unwrap().join("models")),
@@ -614,7 +618,7 @@ async fn codex_refresh_adds_provider_models_and_local_apply_updates_the_picker_r
     let path = dir.path().join("models.json");
     let id = "fixture-codex-discovered-2099";
     let server = Loopback::start(HashMap::from([(
-        "/codex/models?client_version=0.159.0".into(),
+        "/codex/models?client_version=99.999.0".into(),
         Reply::json(json!({"models":[{
             "slug":id, "display_name":"Discovered Codex model",
             "context_window":400_000,
@@ -695,6 +699,223 @@ async fn codex_refresh_adds_provider_models_and_local_apply_updates_the_picker_r
         !other.get_available().iter().any(|model| model.id == id),
         "a different credential scope cannot inherit the discovery snapshot"
     );
+}
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn builtin_codex_projects_discovered_ids_and_custom_codex_remains_known_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.json");
+    let levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+        .into_iter()
+        .map(|effort| json!({"effort": effort}))
+        .collect::<Vec<_>>();
+    let row = |slug: &str, context: u64, visibility: &str| {
+        json!({
+            "slug": slug,
+            "display_name": slug,
+            "context_window": context,
+            "input_modalities": ["text", "image"],
+            "supported_reasoning_levels": levels,
+            "visibility": visibility
+        })
+    };
+    let route = "/codex/models?client_version=99.999.0";
+    let server = Loopback::start(HashMap::from([(
+        route.into(),
+        Reply::json(json!({"models": [
+            row("gpt-6.2-sol", 500_000, "list"),
+            row("gpt-6.2-astra", 272_000, "list"),
+            row("gpt-6.1-terra", 272_000, "list"),
+            row("gpt-reserve", 500_000, "hide"),
+            row("codex-auto-review", 500_000, "hide")
+        ]})),
+    )]))
+    .await;
+    install(&path, &server);
+    write_config(&path, json!({}));
+    let credentials = json!({"openai-codex":{"type":"api_key","key":"fixture-codex-key"}});
+    let mut registry = ModelRegistry::create(auth(credentials), &path);
+    let report = registry
+        .refresh_catalog_sources(Some(&selected("openai-codex")))
+        .await;
+    assert_eq!(report.sources[0].status, ModelRefreshStatus::Updated);
+    let available = registry
+        .get_available()
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let sol = available
+        .iter()
+        .find(|model| model.provider == "openai-codex" && model.id == "gpt-6.2-sol")
+        .unwrap();
+    assert_eq!(sol.context_window, 500_000);
+    assert!(sol.reasoning);
+    assert_eq!(
+        sol.input,
+        vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image
+        ]
+    );
+    assert_eq!(sol.api, "openai-codex-responses");
+    assert_eq!(sol.base_url, "https://chatgpt.com/backend-api");
+    assert_eq!(sol.max_tokens, 128_000);
+    assert_eq!(
+        (
+            sol.cost.input.as_f64(),
+            sol.cost.output.as_f64(),
+            sol.cost.cache_read.as_f64(),
+            sol.cost.cache_write.as_f64(),
+        ),
+        (1.25, 10.0, 0.125, 0.0)
+    );
+    let thinking = sol.thinking_level_map.as_ref().unwrap();
+    for level in [
+        pa_types::ai::ModelThinkingLevel::Low,
+        pa_types::ai::ModelThinkingLevel::Medium,
+        pa_types::ai::ModelThinkingLevel::High,
+        pa_types::ai::ModelThinkingLevel::Xhigh,
+        pa_types::ai::ModelThinkingLevel::Max,
+    ] {
+        assert_eq!(thinking[&level], Some(level.wire_name().to_string()));
+    }
+    assert_eq!(thinking.len(), 7);
+    assert_eq!(
+        available
+            .iter()
+            .find(|model| model.id == "gpt-6.2-astra")
+            .unwrap()
+            .context_window,
+        272_000
+    );
+    assert!(available.iter().any(|model| model.id == "gpt-6.1-terra"));
+    assert!(!available.iter().any(|model| model.id == "gpt-reserve"));
+    assert!(!available
+        .iter()
+        .any(|model| model.id == "codex-auto-review"));
+    assert_eq!(
+        crate::models::resolve_cli_model(None, "gpt-6.2-sol", &available)
+            .model
+            .as_ref(),
+        Some(sol)
+    );
+    assert_eq!(
+        crate::models::resolve_cli_model(None, "openai-codex/gpt-6.2-sol", &available)
+            .model
+            .as_ref(),
+        Some(sol)
+    );
+    let unknown = crate::models::resolve_cli_model(None, "gpt-9-bogus", &available);
+    assert!(unknown.model.is_none());
+    assert_eq!(
+        unknown.error.as_deref(),
+        Some("Model \"gpt-9-bogus\" not found. Use \"wv model list\" to see available models.")
+    );
+
+    let custom_dir = tempfile::tempdir().unwrap();
+    let custom_path = custom_dir.path().join("models.json");
+    install(&custom_path, &server);
+    write_config(
+        &custom_path,
+        json!({"custom-codex":{
+            "baseUrl":server.base,
+            "api":"openai-codex-responses",
+            "apiKey":"fixture-custom-key",
+            "discovery":{"format":"codex"},
+            "models":[{"id":"known-custom"}]
+        }}),
+    );
+    let mut custom = ModelRegistry::create(auth(json!({})), &custom_path);
+    custom
+        .refresh_catalog_sources(Some(&selected("custom-codex")))
+        .await;
+    assert!(custom
+        .get_all()
+        .iter()
+        .any(|model| model.id == "known-custom"));
+    assert!(!custom
+        .get_all()
+        .iter()
+        .any(|model| model.id == "gpt-6.2-sol"));
+}
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn codex_refresh_errors_keep_last_good_and_missing_auth_keeps_compiled_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.json");
+    let route = "/codex/models?client_version=99.999.0";
+    let server = Loopback::start(HashMap::from([(
+        route.into(),
+        Reply::json(json!({"models":[{
+            "slug":"gpt-6.2-sol",
+            "display_name":"GPT-6.2-Sol",
+            "context_window":500_000,
+            "input_modalities":["text","image"],
+            "supported_reasoning_levels":[{"effort":"low"}],
+            "visibility":"list"
+        }]})),
+    )]))
+    .await;
+    install(&path, &server);
+    write_config(&path, json!({}));
+    let credentials = json!({"openai-codex":{"type":"api_key","key":"fixture-codex-key"}});
+    let mut registry = ModelRegistry::create(auth(credentials.clone()), &path);
+    registry
+        .refresh_catalog_sources(Some(&selected("openai-codex")))
+        .await;
+    let retained = |registry: &ModelRegistry| {
+        registry
+            .get_all()
+            .iter()
+            .find(|model| model.provider == "openai-codex" && model.id == "gpt-6.2-sol")
+            .cloned()
+    };
+    let before = retained(&registry).unwrap();
+
+    for (reply, reason) in [
+        (
+            Reply {
+                status: 401,
+                body: json!({"error":{"code":"invalid_jwt"}}),
+                gate: None,
+            },
+            ModelRefreshReason::AuthRejected,
+        ),
+        (
+            Reply::json(json!({"models":"malformed"})),
+            ModelRefreshReason::InvalidCatalog,
+        ),
+        (
+            Reply {
+                status: 400,
+                body: json!({"detail":"Invalid client_version format"}),
+                gate: None,
+            },
+            ModelRefreshReason::Network,
+        ),
+    ] {
+        server.routes.lock().unwrap().insert(route.into(), reply);
+        let report = registry
+            .refresh_catalog_sources(Some(&selected("openai-codex")))
+            .await;
+        assert_eq!(report.sources[0].status, ModelRefreshStatus::Stale);
+        assert_eq!(report.sources[0].reason, Some(reason));
+        assert_eq!(report.sources[0].model_count, Some(1));
+        assert_eq!(retained(&registry), Some(before.clone()));
+    }
+    let fresh = ModelRegistry::create(auth(credentials), &path);
+    assert!(fresh
+        .get_all()
+        .iter()
+        .any(|model| model.provider == "openai-codex" && model.id == "gpt-6.2-sol"));
+    let without_auth = ModelRegistry::create(auth(json!({})), &path);
+    assert!(without_auth
+        .get_all()
+        .iter()
+        .any(|model| model.provider == "openai-codex" && model.id == "gpt-5.1"));
+    assert_eq!(server.requests().len(), 4);
 }
 
 #[tokio::test]

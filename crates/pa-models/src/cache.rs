@@ -252,6 +252,7 @@ pub struct CatalogCache<T> {
     fetcher: Arc<CatalogFetcher>,
     parse: CatalogParse<T>,
     state: Mutex<CacheState<T>>,
+    pub(crate) retain_on_401: bool,
 }
 
 fn now_ms() -> u64 {
@@ -300,6 +301,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             cache_path,
             fetcher,
             parse,
+            retain_on_401: false,
             state: Mutex::new(CacheState {
                 scope: None,
                 snapshot: None,
@@ -731,6 +733,14 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     .status()
                     .filter(|status| scope != PUBLIC_SCOPE && matches!(status, 401 | 403))
                 {
+                    if status == 401 && self.retain_on_401 {
+                        return self.keep_last_good(
+                            scope,
+                            generation,
+                            opts,
+                            CatalogRefreshError::Http { status },
+                        );
+                    }
                     self.revoke(scope);
                     let mut state = self.state.lock().unwrap();
                     // Keep the attempt gate after rejection; non-forced calls

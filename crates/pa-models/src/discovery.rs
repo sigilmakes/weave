@@ -14,6 +14,8 @@ use crate::cache::{CatalogCache, RefreshOptions};
 use crate::fetch::CatalogFetcher;
 use crate::Model;
 
+const CODEX_CLIENT_VERSION: &str = "99.999.0";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CatalogFormat {
     OpenAi,
@@ -57,7 +59,7 @@ impl CatalogFormat {
         match self {
             Self::Codex => {
                 url.query_pairs_mut()
-                    .append_pair("client_version", "0.159.0");
+                    .append_pair("client_version", CODEX_CLIENT_VERSION);
             }
             Self::Google => {
                 url.query_pairs_mut().append_pair("pageSize", "1000");
@@ -210,7 +212,7 @@ impl ProviderCatalog {
         let identity = source.identity();
         let mut caches = self.caches.lock().expect("provider catalog lock");
         Arc::clone(caches.entry(identity.clone()).or_insert_with(|| {
-            Arc::new(CatalogCache::new(
+            let mut cache = CatalogCache::new(
                 &format!("discovery:{identity}"),
                 self.dir
                     .as_ref()
@@ -228,7 +230,9 @@ impl ProviderCatalog {
                     }
                     Ok(rows)
                 }),
-            ))
+            );
+            cache.retain_on_401 = source.format == CatalogFormat::Codex;
+            Arc::new(cache)
         }))
     }
 
@@ -272,6 +276,12 @@ impl ProviderCatalog {
                     }
                 });
                 let Some(template) = template else {
+                    tracing::warn!(
+                        provider = %source.provider,
+                        route = %source.id,
+                        model = %row.id,
+                        "dropping discovered model without complete metadata or defaults"
+                    );
                     continue;
                 };
                 let mut model = project(source, &row, template);

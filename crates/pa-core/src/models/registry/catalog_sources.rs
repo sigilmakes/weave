@@ -565,6 +565,10 @@ impl ModelRegistry {
                 .map_or(UnknownModelPolicy::KnownOnly, |model| {
                     UnknownModelPolicy::ConfiguredDefaults { model }
                 })
+            } else if provider == "openai-codex" && format == CatalogFormat::Codex {
+                template.map_or(UnknownModelPolicy::KnownOnly, |model| {
+                    UnknownModelPolicy::ConfiguredDefaults { model }
+                })
             } else if builtin_format(&provider) == Some(format)
                 && matches!(
                     format,

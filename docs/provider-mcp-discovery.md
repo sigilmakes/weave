@@ -28,7 +28,7 @@ Evidence for the existing seams (quotes are from actual source):
 | `docs/configuration-as-data.md:187-262` | “A provider ID is not a transport API ID.” Keep named routes and derive a model's API/base URL from its binding. |
 | `docs/configuration-as-data.md:321-395` | “No environment-variable name is inferred from an ID.” Keep explicit references and complete unknown-model metadata. |
 | `crates/pa-core/src/models/registry/catalog_sources.rs:16-26,35-44` | `builtin_format` and `protocol_route` currently match provider/protocol strings. Replace provider membership with #65 data, not another match per provider. |
-| `crates/pa-models/src/discovery.rs:29-68` | `discovery_url` builds `/models`, Anthropic `/v1/models`, Codex `/codex/models`; it appends `client_version=0.159.0` or `pageSize=1000`. Extract these choices to reviewed request data. |
+| `crates/pa-models/src/discovery.rs:29-68` | `discovery_url` builds `/models`, Anthropic `/v1/models`, Codex `/codex/models`; it appends the Codex catalog ceiling `client_version=99.999.0` or `pageSize=1000`. Extract these choices to reviewed request data. |
 | `crates/pa-models/src/discovery.rs:85-95,131-158` | `ResolvedSource` holds URL/headers; `Metadata` has no transport URL/auth fields. Preserve that boundary. |
 | `crates/pa-models/src/fetch.rs:85-90,146-158` | `.redirect(reqwest::redirect::Policy::none())` and “Catalog request refused a redirect”. Preserve refusal rather than trusting HTTP-client header stripping. |
 | `crates/pa-models/src/discovery.rs:175-194` | `identity` covers source/provider/format/URL; `scope` also covers normalized request headers. Extend the scope to the resolved #65 route and approval generation. |
@@ -303,7 +303,9 @@ this is a display rule, not an invented capability. Unknown cost is not zero.
 No new 32,768/8,192 or 128,000/16,384 defaults are allowed.
 
 OpenAI/Anthropic/Google/Codex unknown IDs require complete authored discovery
-defaults even if a response supplies some fields. Metadata-rich formats may
+defaults even if a response supplies some fields. The built-in `openai-codex`
+source's compiled family template is its explicit complete default; custom Codex
+providers do not inherit that exception. Metadata-rich formats may
 supply the complete shape, with authored defaults filling missing fields. A
 present invalid field does not become valid by substituting a default: drop
 that unknown row. A known local model keeps its complete local definition when
