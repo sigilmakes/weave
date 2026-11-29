@@ -1,24 +1,91 @@
 //! Read-only session history from validated session-log rows.
-use pa_types::session::FileEntry;
+use pa_types::session::{decode_entry, DecodedEntry, FileEntry};
 use std::io::{self, BufRead};
 use std::path::Path;
 
+/// One row this build models but could not decode: kept verbatim in the entry
+/// list as [`FileEntry::Unknown`] and reported here, never a load failure.
+///
+/// A modelled type with a payload this build cannot hold is often ordinary
+/// data — a provider content block the message model does not know, or a row an
+/// older build wrote under a different schema — so it costs that row's
+/// projection only, and never the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeIssue {
+    /// The row's sequence number in the log.
+    pub seq: u64,
+    /// The row's `type` tag.
+    pub type_tag: String,
+    /// The row's `id`, when it carries one.
+    pub id: Option<String>,
+    /// Why the payload did not decode.
+    pub error: String,
+}
+
+impl std::fmt::Display for DecodeIssue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "session row {} ({}{}) is not decodable by this build: {}",
+            self.seq,
+            self.type_tag,
+            self.id
+                .as_ref()
+                .map_or_else(String::new, |id| format!(" {id}")),
+            self.error
+        )
+    }
+}
+
+/// A validated load: every row in file order, plus the rows this build could
+/// not decode.
+#[derive(Debug, Default)]
+pub struct SessionRows {
+    pub entries: Vec<FileEntry>,
+    pub issues: Vec<DecodeIssue>,
+}
+
 /// Read an entire session without creating, repairing, or modifying any file.
 ///
+/// Undecodable rows are kept verbatim and logged; only a torn tail, a line that
+/// is not a row, a log with no header, or a log a newer build wrote is an error.
+///
 /// # Errors
-/// Rejects a torn tail, a line that is not a row, or a log with no header.
+/// Rejects a torn tail, a line that is not a row, a log with no header, and a
+/// log whose format a newer build wrote.
 pub fn read_entries(path: &Path) -> io::Result<Vec<FileEntry>> {
-    read_entries_from(io::BufReader::new(std::fs::File::open(path)?))
+    let rows = read_entries_reporting(path)?;
+    report_issues(&rows.issues);
+    Ok(rows.entries)
+}
+
+/// [`read_entries`] keeping the undecodable rows' reasons.
+///
+/// # Errors
+/// As [`read_entries`].
+pub fn read_entries_reporting(path: &Path) -> io::Result<SessionRows> {
+    read_entries_reporting_from(io::BufReader::new(std::fs::File::open(path)?))
 }
 
 /// Validate an immutable session-log snapshot without opening or changing files.
 ///
 /// # Errors
-/// Rejects a torn tail, a line that is not a row, or a log with no header.
-pub fn read_entries_from(mut reader: impl BufRead) -> io::Result<Vec<FileEntry>> {
+/// As [`read_entries`].
+pub fn read_entries_from(reader: impl BufRead) -> io::Result<Vec<FileEntry>> {
+    let rows = read_entries_reporting_from(reader)?;
+    report_issues(&rows.issues);
+    Ok(rows.entries)
+}
+
+/// [`read_entries_from`] keeping the undecodable rows' reasons.
+///
+/// # Errors
+/// As [`read_entries`].
+pub fn read_entries_reporting_from(mut reader: impl BufRead) -> io::Result<SessionRows> {
     let mut line = Vec::new();
     let mut seq = 0;
-    let mut entries = Vec::new();
+    let mut rows = SessionRows::default();
+    let mut gated = false;
     while reader.read_until(b'\n', &mut line)? != 0 {
         if line.pop() != Some(b'\n') {
             return Err(io::Error::new(
@@ -29,24 +96,181 @@ pub fn read_entries_from(mut reader: impl BufRead) -> io::Result<Vec<FileEntry>>
         let row = crate::session_log::Row::decode(&line, seq)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         seq = row.seq;
-        entries.push(serde_json::from_value(row.body)?);
+        let entry = match decode_entry(&row.body)? {
+            DecodedEntry::Known(entry) => entry,
+            DecodedEntry::UnknownTag(rest) => FileEntry::Unknown { rest },
+            DecodedEntry::BadPayload {
+                rest,
+                type_tag,
+                id,
+                error,
+            } => {
+                rows.issues.push(DecodeIssue {
+                    seq: row.seq,
+                    type_tag,
+                    id,
+                    error,
+                });
+                FileEntry::Unknown { rest }
+            }
+        };
+        if !gated {
+            let FileEntry::Header { header } = &entry else {
+                return Err(io::Error::other(super::HeaderGateError::NoHeader));
+            };
+            super::check_header(header).map_err(io::Error::other)?;
+            gated = true;
+        }
+        rows.entries.push(entry);
         line.clear();
     }
-    if !matches!(entries.first(), Some(FileEntry::Header { header }) if header.version == Some(super::CURRENT_SESSION_VERSION) && !header.id.is_empty() && header.id != "." && header.id != ".." && !header.id.contains(['/', '\\', '\0']))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session log has no header",
-        ));
+    if !gated {
+        return Err(io::Error::other(super::HeaderGateError::NoHeader));
     }
-    super::apply_child_usage_attributions(&mut entries);
-    Ok(entries)
+    super::apply_child_usage_attributions(&mut rows.entries);
+    Ok(rows)
+}
+
+/// The row kinds the walk interprets: losing one changes what the model sees,
+/// so they are reported as one warning per load. Every other row's payload is
+/// its own projection (a message whose provider block this build does not
+/// model, an older schema), so the detail stays at debug.
+const INTERPRETED_ROWS: [&str; 3] = ["compaction", "context_edit", "context_fork"];
+
+fn report_issues(issues: &[DecodeIssue]) {
+    let mut interpreted = Vec::new();
+    for issue in issues {
+        if INTERPRETED_ROWS.contains(&issue.type_tag.as_str()) {
+            interpreted.push(issue);
+        } else {
+            tracing::debug!("{issue}");
+        }
+    }
+    if interpreted.is_empty() {
+        return;
+    }
+    let detail = interpreted
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::warn!(
+        "{} session row(s) this build cannot decode change what the walk sees: {detail}",
+        interpreted.len()
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_log::{Outcome, SessionLog};
+
+    fn write_fixture(dir: &Path, id: &str, lines: &str) -> std::path::PathBuf {
+        let path = dir.join(format!("{id}.jsonl"));
+        let mut log = SessionLog::open(dir, id, std::time::Instant::now()).unwrap();
+        for line in lines.lines().filter(|line| !line.trim().is_empty()) {
+            let row: serde_json::Value = serde_json::from_str(line).expect("fixture row");
+            assert!(matches!(
+                log.append(&row, std::time::Instant::now()),
+                Outcome::Committed { .. }
+            ));
+        }
+        path
+    }
+
+    const V3: &str = include_str!("../../tests/fixtures/session-format-v3.jsonl");
+    const V4: &str = include_str!("../../tests/fixtures/session-format-v4.jsonl");
+    const MALFORMED: &str =
+        include_str!("../../tests/fixtures/session-format-malformed-known.jsonl");
+    const UNKNOWN: &str = include_str!("../../tests/fixtures/session-format-unknown-type.jsonl");
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_v3_log_loads_and_a_v4_log_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let v3 = write_fixture(dir.path(), "format-v3", V3);
+        let entries = read_entries(&v3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            entries.first(),
+            Some(FileEntry::Header { header }) if header.version == Some(3)
+        ));
+
+        let v4 = write_fixture(dir.path(), "format-v4", V4);
+        let text = read_entries(&v4).unwrap_err().to_string();
+        assert!(text.contains("format v4"), "{text}");
+        assert!(text.contains("reads up to v3"), "{text}");
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_malformed_known_row_is_reported_and_the_rest_of_the_session_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_fixture(dir.path(), "format-malformed", MALFORMED);
+        let rows = read_entries_reporting(&path).unwrap();
+        assert_eq!(rows.entries.len(), 4, "every row is kept, in order");
+        assert_eq!(rows.issues.len(), 1);
+        let issue = &rows.issues[0];
+        assert_eq!(issue.type_tag, "context_edit");
+        assert_eq!(issue.id.as_deref(), Some("e1"));
+        assert_eq!(issue.seq, 3);
+        assert!(issue.to_string().contains("context_edit e1"), "{issue}");
+        assert!(matches!(rows.entries[2], FileEntry::Unknown { .. }));
+        let context = crate::session::build_session_context(&rows.entries, None);
+        let texts: Vec<String> = context
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                pa_types::session::AgentMessage::User(user) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["before", "after"],
+            "rows around the bad one still read"
+        );
+        assert_eq!(
+            read_entries(&path).unwrap().len(),
+            4,
+            "the plain read stays total"
+        );
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn an_unknown_type_degrades_without_a_decode_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_fixture(dir.path(), "format-unknown", UNKNOWN);
+        let rows = read_entries_reporting(&path).unwrap();
+        assert!(rows.issues.is_empty());
+        assert_eq!(rows.entries.len(), 3);
+        assert!(matches!(rows.entries[1], FileEntry::Unknown { .. }));
+        assert_eq!(rows.entries[1].id(), Some("x1"));
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_legacy_header_is_read_without_being_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_fixture(
+            dir.path(),
+            "legacy",
+            r#"{"type":"session","id":"legacy","cwd":"/w","timestamp":"2026-01-01T00:00:00.000Z"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hi","timestamp":0}}
+"#,
+        );
+        let entries = read_entries(&path).unwrap();
+        assert!(
+            matches!(
+                entries.first(),
+                Some(FileEntry::Header { header }) if header.version.is_none()
+            ),
+            "a read never relabels a legacy log: migration is a separate rewrite"
+        );
+        assert_eq!(entries.len(), 2);
+    }
+
     #[pa_test_scratch::pa_test]
     #[test]
     fn reads_plain_rows_and_rejects_corruption_without_repairing_source() {

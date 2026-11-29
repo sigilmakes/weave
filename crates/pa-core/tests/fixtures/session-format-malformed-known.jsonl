@@ -1,0 +1,4 @@
+{"type":"session","version":3,"id":"format-malformed","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/w"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"before"}],"timestamp":0}}
+{"type":"context_edit","id":"e1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z","by":"agent","changes":[{"op":"insert","text":"STATE","after":{"entry":"u1"}}]}
+{"type":"message","id":"u2","parentId":"e1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":[{"type":"text","text":"after"}],"timestamp":0}}

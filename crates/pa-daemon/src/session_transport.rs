@@ -60,6 +60,16 @@ const BUSY_RETRY_STEP: Duration = Duration::from_millis(2);
 pub(crate) enum LogWireError {
     #[error("unsupported legacy session format; the file was not changed")]
     LegacyUnsupported,
+    /// A newer build wrote the log: never repaired, never opened for append.
+    #[error(
+        "session log is format v{version}, written by a newer build; this build reads up to v{supported}. The file was not changed."
+    )]
+    NewerFormat {
+        /// The log's declared session format version.
+        version: u32,
+        /// The newest session format this build reads.
+        supported: u32,
+    },
     /// Another writer holds the log.
     #[error("session log is held by {holder}")]
     Busy {
@@ -571,11 +581,22 @@ pub(crate) fn open_repaired_dir(
         first.pop();
         let row =
             session_log::Row::decode(&first, 0).map_err(|_| LogWireError::LegacyUnsupported)?;
-        if row.seq != 1
-            || row.body.get("type").and_then(Value::as_str) != Some("session")
-            || serde_json::from_value::<pa_types::session::FileEntry>(row.body).is_err()
-        {
+        if row.seq != 1 || row.body.get("type").and_then(Value::as_str) != Some("session") {
             return Err(LogWireError::LegacyUnsupported);
+        }
+        // The format gate precedes the repair: a newer build's log is refused
+        // before anything could truncate its tail or open it for append.
+        let Ok(pa_types::session::FileEntry::Header { header }) =
+            serde_json::from_value::<pa_types::session::FileEntry>(row.body)
+        else {
+            return Err(LogWireError::LegacyUnsupported);
+        };
+        match pa_core::session::check_header(&header) {
+            Ok(_) => {}
+            Err(pa_core::session::HeaderGateError::TooNew {
+                version, supported, ..
+            }) => return Err(LogWireError::NewerFormat { version, supported }),
+            Err(_) => return Err(LogWireError::LegacyUnsupported),
         }
     }
     match SessionLog::open(directory, session_id, deadline()) {

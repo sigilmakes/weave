@@ -148,6 +148,8 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
         }
     }
     let header = header?;
+    let readable = pa_core::session::check_header(&header).is_ok();
+    let resumable = pa_core::session::check_writable_header(&header).is_ok();
     // Mirrors `build_info`: newest message timestamp, then the header's creation
     // timestamp, then the file's mtime - never scan time.
     let modified_ms = last_activity_ms
@@ -185,6 +187,9 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
         all_messages_text,
         usage: usage_scan.summary(),
         deleted_descendant_usage: None,
+        format_version: header.version.unwrap_or(1),
+        readable,
+        resumable,
     })
 }
 

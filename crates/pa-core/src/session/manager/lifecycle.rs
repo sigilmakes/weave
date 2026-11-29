@@ -1,6 +1,7 @@
 //! The lifecycle concern: the constructors, the open/fork/new/materialize/
 //! adopt arm, and the fork's branch-copy helpers.
 
+use super::super::check_writable_header;
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
     resolve_session_rlm_depth, root_rlm_depth_from_env, FileEntry, HashMap, NewSessionOptions,
@@ -241,6 +242,9 @@ impl SessionManager {
                     source_path.display()
                 )
             })?;
+        // A fork copies rows verbatim into a current-format file, so the source
+        // must already be one.
+        check_writable_header(&source_header).map_err(|error| format!("Cannot fork: {error}"))?;
         let rlm_depth = resolve_session_rlm_depth(&source_header, source_path);
 
         let mut forked = Self::persisted(target_cwd, session_dir);
@@ -341,6 +345,10 @@ impl SessionManager {
         let Some(FileEntry::Header { header }) = entries.first() else {
             unreachable!("reader validates header")
         };
+        // Resuming appends current-format rows to this file and compares them
+        // against the file's own on every flush, so only an exact-format log may
+        // be resumed; older logs stay readable everywhere else.
+        check_writable_header(header).map_err(std::io::Error::other)?;
         self.session_id.clone_from(&header.id);
         self.session_file = Some(path);
         self.window = None;

@@ -1023,6 +1023,52 @@ fn append_refuses_a_torn_source_without_repairing_it() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
+/// A newer build's log is never projected, never cached and never served: the
+/// gate runs before the snapshot and before any row fold.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_newer_format_log_is_never_projected_or_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer.jsonl");
+    let body = [
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"from a newer build","timestamp":0}}),
+    ]
+    .into_iter()
+    .map(|row| row.to_string() + "\n")
+    .collect::<String>();
+    write_fixture(&path, &body).unwrap();
+    assert!(
+        WindowedSessionStore::open(&path).unwrap().is_none(),
+        "a newer format is left to the refusing reader"
+    );
+    assert!(
+        !path.with_extension("window-cache.json").exists(),
+        "this build must not project a format it does not read"
+    );
+}
+
+/// The snapshot serves only the format it was built from.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_snapshot_records_the_session_format_it_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed.jsonl");
+    let body = [
+        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"hi","timestamp":0}}),
+    ]
+    .into_iter()
+    .map(|row| row.to_string() + "\n")
+    .collect::<String>();
+    write_fixture(&path, &body).unwrap();
+    assert!(WindowedSessionStore::open(&path).unwrap().is_some());
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.with_extension("window-cache.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["session_version"], json!(3));
+}
+
 fn write_fixture(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut log =

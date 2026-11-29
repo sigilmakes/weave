@@ -914,7 +914,10 @@ impl KnownFileEntry {
     }
 }
 
-/// What one session row decoded as.
+/// What one session row decoded as. One row is decoded at a time and the
+/// result is consumed at once, so `Known` carrying the whole row costs less
+/// than an allocation per row.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedEntry {
     /// A `type` this build models, with a payload that validated.
@@ -942,36 +945,27 @@ pub enum DecodedEntry {
 /// # Errors
 /// Rejects a value that is not a JSON object; every object classifies.
 pub fn decode_entry(value: &Value) -> Result<DecodedEntry, serde_json::Error> {
+    let Value::Object(rest) = value else {
+        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+            "session entry must be a JSON object, got {value}"
+        )));
+    };
+    // A row whose `type` is absent or not a string names no modelled kind, so it
+    // is unmodelled rather than a modelled type with a bad payload.
+    let Some(type_tag) = rest.get("type").and_then(Value::as_str) else {
+        return Ok(DecodedEntry::UnknownTag(rest.clone()));
+    };
     match KnownFileEntry::deserialize(value) {
         Ok(known) => match known.into_modelled_entry() {
             Some(entry) => Ok(DecodedEntry::Known(entry)),
-            None => classify_object(value, |rest| DecodedEntry::UnknownTag(rest.clone())),
+            None => Ok(DecodedEntry::UnknownTag(rest.clone())),
         },
-        Err(error) => {
-            let error = error.to_string();
-            classify_object(value, |rest| DecodedEntry::BadPayload {
-                rest: rest.clone(),
-                type_tag: rest
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                id: rest.get("id").and_then(Value::as_str).map(str::to_string),
-                error,
-            })
-        }
-    }
-}
-
-fn classify_object(
-    value: &Value,
-    classify: impl FnOnce(&JsonMap) -> DecodedEntry,
-) -> Result<DecodedEntry, serde_json::Error> {
-    match value {
-        Value::Object(rest) => Ok(classify(rest)),
-        other => Err(<serde_json::Error as serde::de::Error>::custom(format!(
-            "session entry must be a JSON object, got {other}"
-        ))),
+        Err(error) => Ok(DecodedEntry::BadPayload {
+            rest: rest.clone(),
+            type_tag: type_tag.to_string(),
+            id: rest.get("id").and_then(Value::as_str).map(str::to_string),
+            error: error.to_string(),
+        }),
     }
 }
 
@@ -1349,6 +1343,23 @@ mod tests {
         assert_eq!(id.as_deref(), Some("e1"));
         assert!(error.contains("after"), "{error}");
         assert!(matches!(entry(&row.to_string()), FileEntry::Unknown { .. }));
+    }
+
+    #[test]
+    fn decode_entry_calls_a_row_without_a_type_string_unmodelled() {
+        for row in [
+            serde_json::json!({"id":"a","parentId":null,"timestamp":"t"}),
+            serde_json::json!({"type":3,"id":"a"}),
+            serde_json::json!({"type":null}),
+        ] {
+            let DecodedEntry::UnknownTag(rest) = decode_entry(&row).unwrap() else {
+                panic!("a row with no type string names no modelled kind: {row}");
+            };
+            assert_eq!(
+                rest.get("id").and_then(Value::as_str),
+                row.get("id").and_then(Value::as_str)
+            );
+        }
     }
 
     #[test]

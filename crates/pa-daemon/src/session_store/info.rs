@@ -36,6 +36,14 @@ pub struct SessionInfo {
     /// catalog's listing arm from the spawn ledger. Never set by the file
     /// scan: ledger-derived, not transcript-derived.
     pub deleted_descendant_usage: Option<crate::session_usage::SessionUsageSummary>,
+    /// The session log's declared format version; a v1 log declares none.
+    pub format_version: u32,
+    /// Whether this build can read the log. A log a newer build wrote stays
+    /// listed and is marked here; it is never hidden, rewritten, or repaired.
+    pub readable: bool,
+    /// Whether this build may resume the log for writing: reads accept any
+    /// older format, a resume requires exactly this build's.
+    pub resumable: bool,
 }
 
 pub const SESSION_LIST_SEARCH_TEXT_MAX_CHARS: usize = 64 * 1024;
@@ -590,6 +598,9 @@ impl SessionScanState {
             usage,
             // Ledger-derived, never the file scan's: the listing arm attaches it from the ledger.
             deleted_descendant_usage: None,
+            format_version: header.version.unwrap_or(1),
+            readable: pa_core::session::check_header(header).is_ok(),
+            resumable: pa_core::session::check_writable_header(header).is_ok(),
         })
     }
 }

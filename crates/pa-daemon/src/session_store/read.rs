@@ -7,8 +7,6 @@ use super::{
     SessionEntry, SessionFile, SessionHeader, Value,
 };
 
-const CURRENT_SESSION_VERSION: u32 = 3;
-
 fn new_session_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
@@ -165,6 +163,9 @@ impl SessionFile {
         else {
             anyhow::bail!("session log {session_id} row one is not a session header");
         };
+        // The one format gate, before any row is indexed: a log a newer build
+        // wrote is refused by name instead of read half-way.
+        pa_core::session::check_header(&header).map_err(anyhow::Error::from)?;
         let mut file = SessionFile {
             path: session_path.to_path_buf(),
             header,
@@ -251,7 +252,7 @@ impl SessionFile {
     /// Create a new in-memory session; persisted with the first flush.
     pub fn create(cwd: &str, parent_session: Option<&str>, rlm_depth: u32) -> Self {
         let header = SessionHeader {
-            version: Some(CURRENT_SESSION_VERSION),
+            version: Some(pa_core::session::CURRENT_SESSION_VERSION),
             id: new_session_id(),
             timestamp: crate::util::now_iso(),
             cwd: cwd.to_string(),
