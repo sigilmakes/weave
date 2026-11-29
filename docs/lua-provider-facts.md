@@ -7,7 +7,8 @@ Facts describe a *transport* and optionally a fixed model list; when the model
 list is omitted the registry discovers models from the provider's endpoint.
 
 This document is the authoritative reference for the fact-to-discovery mapping.
-Line numbers refer to `origin/main` at `bbcdb6ad7`.
+Line numbers refer to `origin/main` at `bbcdb6ad7`; the keyless transport fix
+described in section 6 shifts `openai_completions/mod.rs` by a few lines.
 
 ## 1. ProviderFact fields
 
@@ -440,7 +441,7 @@ compaction executor call
 `pa_ai::stream_simple` (`crates/pa-core/src/session_engine/provider_adapter.rs:276`,
 `compaction_exec.rs:238`), which for `openai-completions` reaches
 `stream_simple_openai_completions`
-(`crates/pa-ai/src/providers/openai_completions/mod.rs:332`). That entry point
+(`crates/pa-ai/src/providers/openai_completions/mod.rs`). That entry point
 rejected when `api_key` is `None` before the fix:
 
 ```rust
