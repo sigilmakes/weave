@@ -39,7 +39,7 @@ const SPEC_ROSTER: &str = r#"{
         {
             "session_id": "01a0b4f6-0000-7000-8000-000000000001",
             "active_session_id": "a-1",
-            "session_file": "~/.prime/agent/sessions/01a0b4f6-0000-7000-8000-000000000001.jsonl",
+            "session_file": "~/.weave/agent/sessions/01a0b4f6-0000-7000-8000-000000000001.jsonl",
             "name": "worker-1",
             "kind": "top-level",
             "rlm_depth": 1,
@@ -74,8 +74,8 @@ const SPEC_ROSTER: &str = r#"{
             "name": "api-reviewer",
             "status": "completed",
             "depth": 2,
-            "session_file": "~/.prime/agent/sessions/01a0b4f6-0000-7000-8000-000000000002.jsonl",
-            "display_file": "~/.prime/agent/session-artifacts/01a0b4f6-0000-7000-8000-000000000002/rlm-subagent.json"
+            "session_file": "~/.weave/agent/sessions/01a0b4f6-0000-7000-8000-000000000002.jsonl",
+            "display_file": "~/.weave/agent/session-artifacts/01a0b4f6-0000-7000-8000-000000000002/rlm-subagent.json"
         }
     ],
     "heartbeats": [

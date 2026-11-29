@@ -32,7 +32,7 @@ pub fn kernel_venv_dir() -> PathBuf {
         }
     }
     home_dir()
-        .join(".prime")
+        .join(".weave")
         .join("agent")
         .join("kernel-venv-rust")
 }
@@ -43,7 +43,7 @@ fn xdg_kernel_venv_dir() -> PathBuf {
         _ => home_dir().join(".local").join("share"),
     };
     absolute_path(data_home)
-        .join("prime")
+        .join("weave")
         .join("agent")
         .join("kernel-venv-rust")
 }

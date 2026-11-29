@@ -152,7 +152,7 @@ them on both sides of the wire:
 - Rust crate names and paths prefixed `pa-`
 - environment variables `PRIME_AGENT_*`, `PA_*`, and `PI_*` (for example
   `PI_PACKAGE_DIR` and `PI_SKIP_VERSION_CHECK`)
-- config and state directory `~/.prime/agent`
+- config and state directory `~/.weave/agent`
 - Python package `prime-agent-runtime`
 - values another process or server reads: ACP `prime-agent-bash` IDs, outbound User-Agent values, and the `~/prime-agent` reference-checkout fallback
 - external Herdr agent identity `HERDR_AGENT = "prime-agent"`
@@ -201,5 +201,5 @@ Layering rules:
 
 ## Reliability model
 
-- The daemon is a supervisor: it spawns one worker process per active session instead of hosting sessions in-process. Workers are supervised, restarted with backoff, and sessions persist on disk (append-only JSONL, same layout as `~/.prime/agent/sessions`) so reattach works even if the supervisor restarts.
+- The daemon is a supervisor: it spawns one worker process per active session instead of hosting sessions in-process. Workers are supervised, restarted with backoff, and sessions persist on disk (append-only JSONL, same layout as `~/.weave/agent/sessions`) so reattach works even if the supervisor restarts.
 - No stubs, no `todo!()`, no swallowed errors (`anyhow` bubbling to UI is fine).

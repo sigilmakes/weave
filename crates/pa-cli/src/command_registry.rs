@@ -235,7 +235,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
          fetches the update channel's installer (stable: install.sh from the release \
          download base; nightly: install-beta.sh — never a GitHub raw or workflow URL) \
          and runs it, which uninstalls the TypeScript version and installs the latest \
-         Rust build; your sessions and configuration (~/.prime/agent) are never touched. \
+         Rust build; your sessions and configuration (~/.weave/agent) are never touched. \
          Restart wv after the update to run the new build. This command exists only in \
          the Rust binary — the TypeScript version does not have it; the move happens \
          when you run the installer's curl|sh URL or `wv update` (after the Rust install \

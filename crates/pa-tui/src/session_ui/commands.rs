@@ -479,7 +479,7 @@ impl SessionUi {
             // down; there is no busy guard to keep). The confirm carries
             // the preserve invariant: the update uninstalls the
             // TypeScript version and installs the latest Rust build;
-            // sessions and configuration (~/.prime/agent) are never
+            // sessions and configuration (~/.weave/agent) are never
             // touched.
             "update" => {
                 if !resolved.args.trim().is_empty() {
@@ -500,7 +500,7 @@ impl SessionUi {
                 // confirm renders each line truncated, never wrapped).
                 view.confirm = Some(crate::confirm::ConfirmPanel::yes_no(
                     "Update Weave",
-                    "Update uninstalls the TypeScript version and installs the latest Rust build;\nyour sessions and configuration (~/.prime/agent) are never touched.\n\nThe update runs in the background — restart wv after it\nfinishes to run the new build.",
+                    "Update uninstalls the TypeScript version and installs the latest Rust build;\nyour sessions and configuration (~/.weave/agent) are never touched.\n\nThe update runs in the background — restart wv after it\nfinishes to run the new build.",
                 ));
                 self.pending_confirm = Some(PendingConfirm::Update);
                 self.dirty = true;

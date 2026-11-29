@@ -75,7 +75,7 @@ fn stage_packaged_layout(dir: &Path, with_runtime: bool) {
     std::fs::write(
         dir.join("package.json"),
         format!(
-            r#"{{"name":"wv","version":"{}","piConfig":{{"name":"wv","configDir":".prime/agent"}}}}"#,
+            r#"{{"name":"wv","version":"{}","piConfig":{{"name":"wv","configDir":".weave/agent"}}}}"#,
             env!("CARGO_PKG_VERSION")
         ),
     )
@@ -154,8 +154,8 @@ fn kernel_python() -> Option<PathBuf> {
         "kernel-venv/bin/python"
     };
     let candidate = PathBuf::from(std::env::var("HOME").map_or_else(
-        |_| format!("/home/ubuntu/.prime/agent/{venv_python}"),
-        |home| format!("{home}/.prime/agent/{venv_python}"),
+        |_| format!("/home/ubuntu/.weave/agent/{venv_python}"),
+        |home| format!("{home}/.weave/agent/{venv_python}"),
     ));
     if candidate.exists() {
         return Some(candidate);

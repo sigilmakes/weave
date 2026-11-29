@@ -696,9 +696,9 @@ fn a_fork_launch_never_opens_the_agents_view() {
 fn interactive_resume_restores_saved_cwd_and_project_settings_unless_overridden() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("saved-project");
-    std::fs::create_dir_all(project.join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(project.join(".weave/agent")).unwrap();
     std::fs::write(
-        project.join(".prime/agent/settings.json"),
+        project.join(".weave/agent/settings.json"),
         r#"{"markdown":{"codeBlockIndent":"    "}}"#,
     )
     .unwrap();

@@ -3,7 +3,7 @@
 
 pub use crate::platform::shell::get_shell_config;
 
-/// The agent config directory (`~/.prime/agent` unless overridden).
+/// The agent config directory (`~/.weave/agent` unless overridden).
 pub fn get_agent_dir() -> String {
     if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR") {
         if dir.starts_with('~') {
@@ -13,7 +13,7 @@ pub fn get_agent_dir() -> String {
         }
         return dir;
     }
-    format!("{}/.prime/agent", home_dir())
+    format!("{}/.weave/agent", home_dir())
 }
 
 fn home_dir() -> String {

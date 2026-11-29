@@ -34,11 +34,11 @@ pub fn home_dir() -> Option<PathBuf> {
 /// (byte-compatible with the TS product).
 pub const ENV_AGENT_DIR: &str = "PRIME_AGENT_CODING_AGENT_DIR";
 
-/// The agent state directory name (TS `CONFIG_DIR_NAME`, `.prime/agent`).
-pub const CONFIG_DIR_NAME: &str = ".prime/agent";
+/// The agent state directory name (TS `CONFIG_DIR_NAME`, `.weave/agent`).
+pub const CONFIG_DIR_NAME: &str = ".weave/agent";
 
 /// The agent state directory: the env override with a leading `~`/`~/` expanded, else
-/// `<home>/.prime/agent`; `None` when the home directory does not resolve (each caller owns its
+/// `<home>/.weave/agent`; `None` when the home directory does not resolve (each caller owns its
 /// fallback).
 #[must_use]
 pub fn agent_dir() -> Option<PathBuf> {
@@ -137,7 +137,7 @@ mod tests {
             || {
                 assert_eq!(
                     agent_dir(),
-                    Some(PathBuf::from("/home/tester/.prime/agent"))
+                    Some(PathBuf::from("/home/tester/.weave/agent"))
                 );
             },
         );

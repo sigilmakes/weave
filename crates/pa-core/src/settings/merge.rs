@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::types::{PluginEntry, Settings};
 
 /// Merge project scope onto the global scope. Plugin entries stay global-only:
-/// a cloned repository's `.prime/agent/settings.json` must not execute Lua.
+/// a cloned repository's `.weave/agent/settings.json` must not execute Lua.
 #[must_use]
 pub fn merge_scopes(global: &Settings, project: &Settings) -> Settings {
     let mut merged = deep_merge(global, project);

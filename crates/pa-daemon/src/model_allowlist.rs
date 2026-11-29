@@ -109,7 +109,7 @@ mod tests {
         // A project scope cannot weaken the global pin: the project dir is
         // the temp dir itself.
         write_settings(
-            &dir.path().join(".prime").join("agent"),
+            &dir.path().join(".weave").join("agent"),
             r#"{"allowedModels": []}"#,
         );
         assert_eq!(

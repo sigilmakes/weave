@@ -42,8 +42,8 @@ fn kernel_python() -> Option<PathBuf> {
         return Some(explicit);
     }
     let ts_candidate = PathBuf::from(std::env::var("HOME").map_or_else(
-        |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
-        |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        |_| "/home/ubuntu/.weave/agent/kernel-venv/bin/python".to_string(),
+        |home| format!("{home}/.weave/agent/kernel-venv/bin/python"),
     ));
     for candidate in [
         pa_core::kernel::kernel_venv_python(&pa_core::kernel::kernel_venv_dir()),

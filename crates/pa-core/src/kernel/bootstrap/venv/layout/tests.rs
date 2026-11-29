@@ -15,7 +15,7 @@ fn rust_kernel_namespaces_preserve_legacy_fixtures_and_private_overrides() {
         let sentinel = b"TypeScript runtime: retain for rollback";
         let fallback = case.starts_with("fallback");
         if fallback {
-            std::fs::write(home.join(".prime"), b"block primary parent").unwrap();
+            std::fs::write(home.join(".weave"), b"block primary parent").unwrap();
         } else {
             std::fs::create_dir_all(&legacy_home).unwrap();
             std::fs::write(legacy_home.join("sentinel"), sentinel).unwrap();
@@ -24,8 +24,8 @@ fn rust_kernel_namespaces_preserve_legacy_fixtures_and_private_overrides() {
         std::fs::write(legacy_xdg.join("sentinel"), sentinel).unwrap();
 
         let expected = match case.as_str() {
-            "default" | "xdg-unset" => home.join(".prime/agent/kernel-venv-rust"),
-            "fallback" | "fallback-xdg-unset" => data.join("prime/agent/kernel-venv-rust"),
+            "default" | "xdg-unset" => home.join(".weave/agent/kernel-venv-rust"),
+            "fallback" | "fallback-xdg-unset" => data.join("weave/agent/kernel-venv-rust"),
             "override" => home.join("private-kernel"),
             "legacy-override" => legacy_home.clone(),
             _ => panic!("unknown private fixture case: {case}"),
@@ -36,7 +36,7 @@ fn rust_kernel_namespaces_preserve_legacy_fixtures_and_private_overrides() {
         assert_eq!(resolve_writable_kernel_venv_dir().unwrap(), expected);
         assert_eq!(
             xdg_kernel_venv_dir(),
-            data.join("prime/agent/kernel-venv-rust")
+            data.join("weave/agent/kernel-venv-rust")
         );
         if !fallback {
             assert_eq!(

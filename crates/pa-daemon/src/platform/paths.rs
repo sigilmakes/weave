@@ -1,5 +1,5 @@
 //! Per-OS Rust daemon endpoint naming: Unix socket files under
-//! `<tmpdir>/prime-agent-rust-<uid>/`; a too-deep tmpdir falls back to a
+//! `<tmpdir>/weave-rust-<uid>/`; a too-deep tmpdir falls back to a
 //! hashed name under `/tmp` so it cannot alias the product default. Windows
 //! named pipes live in the `\\.\\pipe\\` namespace. Rust defaults stay
 //! separate from the TypeScript runtime.
@@ -21,7 +21,7 @@ pub fn socket_dir() -> PathBuf {
 /// `bind`/`connect` survives a deep `TMPDIR`, so the directory moves to `/tmp` instead.
 #[cfg(unix)]
 fn socket_dir_for(tmp: &Path, uid: u32) -> PathBuf {
-    let name = format!("prime-agent-rust-{uid}");
+    let name = format!("weave-rust-{uid}");
     let dir = tmp.join(&name);
     // Reserve the longest generated endpoint. The byte cap is the portable
     // non-Linux sun_path ceiling, and the installer and npm bridge use the
@@ -43,7 +43,7 @@ fn socket_dir_for(tmp: &Path, uid: u32) -> PathBuf {
 #[cfg(not(unix))]
 #[must_use]
 pub fn socket_dir() -> PathBuf {
-    std::env::temp_dir().join("prime-agent-rust-user")
+    std::env::temp_dir().join("weave-rust-user")
 }
 
 /// Default supervisor endpoint: `daemon.sock` in the socket dir (Unix) or
@@ -133,13 +133,13 @@ mod tests {
                 assert_eq!(
                     dir,
                     Path::new("/tmp").join(format!(
-                        "prime-agent-rust-501-{}",
+                        "weave-rust-501-{}",
                         hash_key(&tmp.to_string_lossy(), 12)
                     ))
                 );
-                assert_ne!(dir, Path::new("/tmp/prime-agent-rust-501"));
+                assert_ne!(dir, Path::new("/tmp/weave-rust-501"));
             } else {
-                assert_eq!(dir, tmp.join("prime-agent-rust-501"));
+                assert_eq!(dir, tmp.join("weave-rust-501"));
             }
         }
     }
@@ -158,11 +158,11 @@ mod tests {
         assert_eq!(
             dir,
             Path::new("/tmp").join(format!(
-                "prime-agent-rust-501-{}",
+                "weave-rust-501-{}",
                 hash_key(&tmp.to_string_lossy(), 12)
             ))
         );
-        assert_ne!(dir, Path::new("/tmp/prime-agent-rust-501"));
+        assert_ne!(dir, Path::new("/tmp/weave-rust-501"));
         assert!(
             SocketAddr::from_pathname(dir.join("worker-000000000000-000000000000.sock")).is_ok()
         );
@@ -183,7 +183,7 @@ mod tests {
     fn short_tmpdir_keeps_the_rust_socket_directory() {
         assert_eq!(
             socket_dir_for(Path::new("/tmp"), 501),
-            Path::new("/tmp/prime-agent-rust-501")
+            Path::new("/tmp/weave-rust-501")
         );
     }
 
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(
             (socket_dir(), daemon.clone(), worker.clone()),
             (
-                std::env::temp_dir().join("prime-agent-rust-user"),
+                std::env::temp_dir().join("weave-rust-user"),
                 PathBuf::from(r"\\.\pipe\prime-agent-rust-daemon"),
                 PathBuf::from(format!(
                     r"\\.\pipe\prime-agent-rust-worker-{key}-0123456789ab"

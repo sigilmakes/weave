@@ -25,7 +25,7 @@
 //! response byte, an error, or 500 ms):
 //!
 //! ```json
-//! {"id":"herdr:pi:<ms>:<rand>","method":"pane.report_agent","params":{"pane_id":"<HERDR_PANE_ID>","source":"herdr:pi","agent":"prime-agent","state":"working","seq":1780000000000000,"agent_session_path":"/home/me/.prime/agent/sessions/<id>.jsonl"}}
+//! {"id":"herdr:pi:<ms>:<rand>","method":"pane.report_agent","params":{"pane_id":"<HERDR_PANE_ID>","source":"herdr:pi","agent":"prime-agent","state":"working","seq":1780000000000000,"agent_session_path":"/home/me/.weave/agent/sessions/<id>.jsonl"}}
 //! {"id":"herdr:pi:release:<ms>:<rand>","method":"pane.release_agent","params":{"pane_id":"…","source":"herdr:pi","agent":"prime-agent","seq":1780000000000001}}
 //! ```
 //!
@@ -1215,7 +1215,7 @@ mod tests {
         let (requests, server) = fake_herdr(&socket_path);
         let config = HerdrConfig::from_env(&pane_env(&socket_path, "w1:p1")).unwrap();
         let session_ref = HerdrSessionRef::new(
-            Some("/home/me/.prime/agent/sessions/s1.jsonl".to_string()),
+            Some("/home/me/.weave/agent/sessions/s1.jsonl".to_string()),
             Some("s1".to_string()),
         );
         let (reporter, _generation) = start_reporter(config, session_ref.clone());
@@ -1233,11 +1233,11 @@ mod tests {
         assert_eq!(params["state"], "idle");
         assert_eq!(
             params["agent_session_path"],
-            "/home/me/.prime/agent/sessions/s1.jsonl"
+            "/home/me/.weave/agent/sessions/s1.jsonl"
         );
         assert_eq!(
             params["resume_argv"],
-            json!(["wv", "--resume", "/home/me/.prime/agent/sessions/s1.jsonl"])
+            json!(["wv", "--resume", "/home/me/.weave/agent/sessions/s1.jsonl"])
         );
         // The id carries the source prefix; the seq is a number.
         assert!(report["id"].as_str().unwrap().starts_with("herdr:pi:"));

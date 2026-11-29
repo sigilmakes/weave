@@ -297,8 +297,8 @@ fn kernel_python() -> Option<PathBuf> {
     // This fork may keep the runtime in a Rust-specific venv beside the usual
     // one; either is a valid live install for the child's reply cell.
     let candidates = [
-        format!("{home}/.prime/agent/kernel-venv-rust/bin/python"),
-        format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        format!("{home}/.weave/agent/kernel-venv-rust/bin/python"),
+        format!("{home}/.weave/agent/kernel-venv/bin/python"),
     ];
     if let Some(candidate) = candidates.iter().find(|path| Path::new(path).exists()) {
         return Some(PathBuf::from(candidate));

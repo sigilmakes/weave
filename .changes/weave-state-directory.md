@@ -1,0 +1,2 @@
+- The default state directory is now `~/.weave/agent` (sessions, settings, skills, logs, and the kernel venv all move together; the project config directory follows as `.weave/agent`).
+- The old `~/.prime/agent` directory is not read automatically: use `PRIME_AGENT_CODING_AGENT_DIR` to point at it.

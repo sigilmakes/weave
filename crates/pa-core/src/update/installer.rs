@@ -4,7 +4,7 @@
 //! `install-beta.sh` for nightly; never a GitHub raw or workflow URL. The
 //! script is the single source of truth for the whole move — it resolves
 //! and downloads the latest build, uninstalls the TypeScript version,
-//! publishes the payload, and never touches `~/.prime/agent` (the sessions
+//! publishes the payload, and never touches `~/.weave/agent` (the sessions
 //! and configuration the products share). The command's contract is "fetch
 //! from the official source, run it". This module only fetches and execs
 //! the script, then reports what landed; every install/uninstall decision
@@ -203,7 +203,7 @@ pub async fn run_installer(
 /// exec it with the environment passed through (the installer's own
 /// `PRIME_AGENT_RUST_*` knobs ride the process environment; the script
 /// owns download, the TypeScript uninstall, the publish, and the
-/// `~/.prime/agent` preserve). On success the
+/// `~/.weave/agent` preserve). On success the
 /// launcher's `--version` answers the new version; on failure the
 /// previous install is kept (the script's own rollback covers a
 /// mid-publish crash).
@@ -1044,7 +1044,7 @@ mod tests {
         fn new(root: &Path) -> Self {
             let session_file = root
                 .join("home")
-                .join(".prime/agent/sessions/session.jsonl");
+                .join(".weave/agent/sessions/session.jsonl");
             std::fs::create_dir_all(session_file.parent().expect("session dir"))
                 .expect("session dir");
             let bytes =

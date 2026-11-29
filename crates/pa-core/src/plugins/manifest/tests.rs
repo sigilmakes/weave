@@ -334,7 +334,7 @@ fn project_scope_plugin_entries_never_reach_the_fact_pass() {
     );
     write(
         &fixture.cwd,
-        ".prime/agent/global.lua",
+        ".weave/agent/global.lua",
         r#"return {providers = {{name = "project", url = "http://project", protocol = "openai"}}}"#,
     );
     std::fs::write(
@@ -343,7 +343,7 @@ fn project_scope_plugin_entries_never_reach_the_fact_pass() {
     )
     .unwrap();
     std::fs::write(
-        fixture.cwd.join(".prime/agent/settings.json"),
+        fixture.cwd.join(".weave/agent/settings.json"),
         json!({"plugins":{
             "glob_plugin":{"enabled":true,"path":"global.lua"},
             "ignored":{"enabled":true,"path":"ignored.lua"}

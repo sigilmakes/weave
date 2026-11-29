@@ -48,7 +48,7 @@ impl OllamaCloudConfig {
     #[must_use]
     pub fn load(cwd: &Path, agent_dir: &Path) -> Self {
         let mut config = read_config(&agent_dir.join("ollama-cloud.json"));
-        let project = read_config(&cwd.join(".prime/agent/ollama-cloud.json"));
+        let project = read_config(&cwd.join(".weave/agent/ollama-cloud.json"));
         config.inference_params.extend(project.inference_params);
         merge_per_model(&mut config.models, project.models);
         merge_per_model(&mut config.model_overrides, project.model_overrides);
@@ -299,7 +299,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let cwd = root.path().join("project");
             let agent_dir = root.path().join("global");
-            fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+            fs::create_dir_all(cwd.join(".weave/agent")).unwrap();
             fs::create_dir_all(&agent_dir).unwrap();
             Self {
                 _root: root,
@@ -314,7 +314,7 @@ mod tests {
 
         fn project(&self, config: &Value) {
             fs::write(
-                self.cwd.join(".prime/agent/ollama-cloud.json"),
+                self.cwd.join(".weave/agent/ollama-cloud.json"),
                 config.to_string(),
             )
             .unwrap();
