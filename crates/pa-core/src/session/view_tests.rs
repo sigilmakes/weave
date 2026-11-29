@@ -603,6 +603,18 @@ fn the_live_estimate_agrees_with_the_request_after_a_tool_pair_repair() {
     assert_eq!(walk.hidden.len(), 1, "the orphan result is not in the view");
     assert_eq!(view.live.estimate, walk.sent_estimate());
     assert_eq!(view.live.hidden, walk.hidden.len() as u32);
+    assert_eq!(view.live.unpaired_calls, 1);
+    let places: Vec<&Place> = view.rows.iter().map(|row| &row.place).collect();
+    assert_eq!(
+        places,
+        vec![
+            &Place::InView { position: 0 },
+            &Place::InView { position: 1 },
+            &Place::Unpaired,
+            &Place::InView { position: 2 },
+        ],
+        "the orphan is named for what it is, not lumped in with bookkeeping"
+    );
     assert!(
         view.live.estimate
             < view

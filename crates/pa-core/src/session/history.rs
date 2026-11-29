@@ -229,7 +229,7 @@ impl HistoryWalk {
     /// stay in the view while some or all of it is not sent.
     #[must_use]
     pub fn sent_estimate(&self) -> u64 {
-        self.messages().iter().map(estimate_tokens).sum()
+        sent_estimate_of(&self.entries)
     }
 
     /// A tool result whose call is not in the view is an orphan: a provider
@@ -237,7 +237,10 @@ impl HistoryWalk {
     /// imported from another build can lose its call and keep its result. The
     /// result stays in the record and leaves the view.
     fn drop_unpaired_results(&mut self) {
-        let calls = self.call_ids();
+        let calls: HashSet<String> = call_ids(&self.entries)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let mut unpaired = Vec::new();
         self.entries.retain(|entry| {
             let Some(AgentMessage::ToolResult(result)) = entry.message.as_ref() else {
@@ -257,48 +260,12 @@ impl HistoryWalk {
         self.hidden.extend(unpaired);
     }
 
-    /// The ids of the tool calls the view carries.
-    fn call_ids(&self) -> HashSet<String> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry.message.as_ref() {
-                Some(AgentMessage::Assistant(assistant)) => Some(assistant),
-                _ => None,
-            })
-            .flat_map(|assistant| assistant.content.iter())
-            .filter_map(|block| match block {
-                AssistantContentBlock::ToolCall(call) => Some(call.id.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The result ids the view carries.
-    fn result_ids(&self) -> HashSet<&str> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry.message.as_ref() {
-                Some(AgentMessage::ToolResult(result)) => Some(result.tool_call_id.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Assistant tool calls the view carries with no result beside them: a tool
     /// still running, a turn that ended, or a row whose result was lost. One
     /// such call is enough for a provider to refuse every later request.
     #[must_use]
     pub fn unpaired_calls(&self) -> usize {
-        let results = self.result_ids();
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry.message.as_ref() {
-                Some(AgentMessage::Assistant(assistant)) => Some(assistant),
-                _ => None,
-            })
-            .flat_map(|assistant| assistant.content.iter())
-            .filter(|block| unpaired(block, &results))
-            .count()
+        unpaired_calls_of(&self.entries)
     }
 
     /// The messages the request is built from: notes never cross to the
@@ -306,24 +273,7 @@ impl HistoryWalk {
     /// sent alone, which is the one repair a provider cannot refuse.
     #[must_use]
     pub fn messages(&self) -> Vec<AgentMessage> {
-        let results = self.result_ids();
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.message.as_ref())
-            .filter_map(|message| match message {
-                AgentMessage::Assistant(assistant)
-                    if assistant
-                        .content
-                        .iter()
-                        .any(|block| unpaired(block, &results)) =>
-                {
-                    let mut assistant = assistant.clone();
-                    assistant.content.retain(|block| !unpaired(block, &results));
-                    (!assistant.content.is_empty()).then_some(AgentMessage::Assistant(assistant))
-                }
-                _ => Some(message.clone()),
-            })
-            .collect()
+        sent_messages(&self.entries)
     }
 
     /// A record-backed entry by id, live or dropped from the live view.
@@ -894,16 +844,17 @@ impl HistoryWalk {
     }
 }
 
-/// The live view size: entry count and token estimate.
+/// The live view size: entry count and the tokens the request would carry.
 fn view_size(entries: &[HistoryEntry]) -> Size {
     Size {
         entries: u32::try_from(entries.len()).unwrap_or(u32::MAX),
-        estimate: entries
-            .iter()
-            .filter(|entry| entry.message.is_some())
-            .map(|entry| entry.tokens)
-            .sum(),
+        estimate: sent_estimate_of(entries),
     }
+}
+
+/// The tokens a view of these entries would send, after the tool-pair repair.
+fn sent_estimate_of(entries: &[HistoryEntry]) -> u64 {
+    sent_messages(entries).iter().map(estimate_tokens).sum()
 }
 
 /// View-relative turn numbers: start at 1 and advance on each user-role entry.
@@ -1076,6 +1027,70 @@ fn normalize_bound(position: i64, len: usize) -> Option<usize> {
 
 fn unpaired(block: &AssistantContentBlock, results: &HashSet<&str>) -> bool {
     matches!(block, AssistantContentBlock::ToolCall(call) if !results.contains(call.id.as_str()))
+}
+
+/// The ids of the tool calls a view carries.
+fn call_ids(entries: &[HistoryEntry]) -> HashSet<&str> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry.message.as_ref() {
+            Some(AgentMessage::Assistant(assistant)) => Some(assistant),
+            _ => None,
+        })
+        .flat_map(|assistant| assistant.content.iter())
+        .filter_map(|block| match block {
+            AssistantContentBlock::ToolCall(call) => Some(call.id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The result ids a view carries.
+fn result_ids(entries: &[HistoryEntry]) -> HashSet<&str> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry.message.as_ref() {
+            Some(AgentMessage::ToolResult(result)) => Some(result.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tool calls a view carries with no result beside them.
+fn unpaired_calls_of(entries: &[HistoryEntry]) -> usize {
+    let results = result_ids(entries);
+    entries
+        .iter()
+        .filter_map(|entry| match entry.message.as_ref() {
+            Some(AgentMessage::Assistant(assistant)) => Some(assistant),
+            _ => None,
+        })
+        .flat_map(|assistant| assistant.content.iter())
+        .filter(|block| unpaired(block, &results))
+        .count()
+}
+
+/// The messages a view of these entries sends: notes stay behind, and a call
+/// whose result is gone leaves its row rather than going out alone.
+fn sent_messages(entries: &[HistoryEntry]) -> Vec<AgentMessage> {
+    let results = result_ids(entries);
+    entries
+        .iter()
+        .filter_map(|entry| entry.message.as_ref())
+        .filter_map(|message| match message {
+            AgentMessage::Assistant(assistant)
+                if assistant
+                    .content
+                    .iter()
+                    .any(|block| unpaired(block, &results)) =>
+            {
+                let mut assistant = assistant.clone();
+                assistant.content.retain(|block| !unpaired(block, &results));
+                (!assistant.content.is_empty()).then_some(AgentMessage::Assistant(assistant))
+            }
+            _ => Some(message.clone()),
+        })
+        .collect()
 }
 
 fn text_tokens(text: &str) -> u64 {

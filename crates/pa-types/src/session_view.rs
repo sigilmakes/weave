@@ -150,6 +150,9 @@ pub enum Place {
     Dropped { by: String },
     /// A compaction or archive removed it from the view.
     Covered { by: String },
+    /// A tool result whose assistant call left the view; kept in `hidden`,
+    /// never sent.
+    Unpaired,
     /// On the path, bookkeeping: never in the request.
     NotSent,
     /// Not on this leaf's root-to-leaf path.
@@ -170,6 +173,8 @@ pub struct LiveView {
     /// Record-backed entries the walk stopped showing.
     pub hidden: u32,
     pub hidden_estimate: u64,
+    /// Tool calls the request leaves out because no result answers them.
+    pub unpaired_calls: u32,
     /// Edits on the path that no longer resolved.
     pub skipped_edits: u32,
     /// The leaf the view was built for: the caller's leaf when it names a row,
