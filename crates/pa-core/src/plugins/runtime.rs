@@ -153,6 +153,14 @@ impl Generation {
                 continue;
             };
             for entry in dense_array(&entries, field)? {
+                if kind == ContributionKind::Provider
+                    && entry
+                        .get::<Option<Function>>("run")
+                        .map_err(lua_error)?
+                        .is_none()
+                {
+                    continue;
+                }
                 validate_fields(
                     &entry,
                     &["name", "description", "mode", "context_data", "run"],

@@ -329,14 +329,19 @@ pub(crate) fn decode_reasoning_details(signature: Option<&str>) -> Option<Vec<Va
     Some(details.clone())
 }
 
+fn simple_api_key(model: &Model, options: Option<&SimpleStreamOptions>) -> Option<String> {
+    options
+        .and_then(|options| options.base.api_key.clone())
+        .or_else(|| get_env_api_key(&model.provider))
+        .or_else(|| (!get_compat(model).send_authorization).then(String::new))
+}
+
 pub fn stream_simple_openai_completions(
     model: &Model,
     context: &Context,
     options: Option<&SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
-    let api_key = options
-        .and_then(|options| options.base.api_key.clone())
-        .or_else(|| get_env_api_key(&model.provider));
+    let api_key = simple_api_key(model, options);
     let Some(api_key) = api_key else {
         let (writer, reader) = create_assistant_message_event_stream();
         let mut message = AssistantMessage {
@@ -412,5 +417,49 @@ impl Provider for OpenAICompletionsProvider {
         options: Option<&SimpleStreamOptions>,
     ) -> AssistantMessageEventStream {
         stream_simple_openai_completions(model, context, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(send_authorization: bool) -> Model {
+        let mut model: Model = serde_json::from_value(json!({
+            "id": "test-model",
+            "name": "Test Model",
+            "api": "openai-completions",
+            "provider": "test-keyless-gateway",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 1024,
+            "maxTokens": 128
+        }))
+        .expect("model fixture");
+        model.compat = Some(crate::types::ModelCompat::from_kind(
+            crate::types::CompatKind::OpenAiCompletions(Box::new(
+                crate::types::OpenAiCompletionsCompat {
+                    send_authorization: Some(send_authorization),
+                    ..Default::default()
+                },
+            )),
+        ));
+        model
+    }
+
+    #[test]
+    fn keyless_compat_resolves_an_empty_key() {
+        assert_eq!(
+            simple_api_key(&model(false), None),
+            Some(String::new()),
+            "a keyless endpoint must reach the stream core without a credential"
+        );
+    }
+
+    #[test]
+    fn authenticated_compat_still_requires_a_key() {
+        assert_eq!(simple_api_key(&model(true), None), None);
     }
 }
