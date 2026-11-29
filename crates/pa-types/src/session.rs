@@ -654,7 +654,8 @@ pub struct CustomMessageEntry {
 ///
 /// Deserialization is catch-all like the TS loader: an unknown `type`, or a known kind whose
 /// payload fails validation, degrades verbatim to [`FileEntry::Unknown`] instead of failing the
-/// whole session load.
+/// whole session load. [`decode_entry`] tells those two apart and carries the reason a modelled
+/// row did not decode, so a loader can report it without refusing the session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "type",
@@ -750,8 +751,8 @@ pub enum FileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
-    /// An entry this version does not model (unknown `type` tag or failed
-    /// payload); preserved verbatim.
+    /// An entry this version does not model (an unknown `type` tag, or a
+    /// modelled type whose payload failed validation); preserved verbatim.
     Unknown {
         #[serde(flatten)]
         rest: JsonMap,
@@ -759,7 +760,12 @@ pub enum FileEntry {
 }
 
 /// Internally-tagged deserialization form of [`FileEntry`] over the known
-/// types; [`FileEntry`] falls back to [`FileEntry::Unknown`] for the rest.
+/// types; [`decode_entry`] falls back to [`FileEntry::Unknown`] for the rest.
+///
+/// The trailing [`Self::Other`] variant must stay last and unit: `serde(other)`
+/// is the only way a `type` tag this build does not model comes back as a value
+/// rather than an error, which is what keeps it apart from a modelled type
+/// whose payload failed to validate.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(
     tag = "type",
@@ -858,6 +864,8 @@ enum KnownFileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
+    #[serde(other)]
+    Other,
 }
 
 // The two flattened journal fields share serde's buffered map. The payload's
@@ -875,49 +883,100 @@ fn deserialize_journal_custom_message_payload<'de, D: serde::Deserializer<'de>>(
     Ok(payload)
 }
 
-impl From<KnownFileEntry> for FileEntry {
-    fn from(entry: KnownFileEntry) -> Self {
-        match entry {
-            KnownFileEntry::Header { header } => Self::Header { header },
-            KnownFileEntry::Message { message, base } => Self::Message { message, base },
-            KnownFileEntry::ThinkingLevelChange { payload, base } => {
-                Self::ThinkingLevelChange { payload, base }
+impl KnownFileEntry {
+    /// The modelled entry, or `None` for [`Self::Other`] (a `type` this build
+    /// does not model, which the caller keeps verbatim).
+    fn into_modelled_entry(self) -> Option<FileEntry> {
+        Some(match self {
+            Self::Other => return None,
+            Self::Header { header } => FileEntry::Header { header },
+            Self::Message { message, base } => FileEntry::Message { message, base },
+            Self::ThinkingLevelChange { payload, base } => {
+                FileEntry::ThinkingLevelChange { payload, base }
             }
-            KnownFileEntry::ServiceTierChange { payload, base } => {
-                Self::ServiceTierChange { payload, base }
+            Self::ServiceTierChange { payload, base } => {
+                FileEntry::ServiceTierChange { payload, base }
             }
-            KnownFileEntry::ModelChange { payload, base } => Self::ModelChange { payload, base },
-            KnownFileEntry::Compaction { payload, base } => Self::Compaction { payload, base },
-            KnownFileEntry::ContextEdit { payload, base } => Self::ContextEdit { payload, base },
-            KnownFileEntry::BranchSummary { payload, base } => {
-                Self::BranchSummary { payload, base }
+            Self::ModelChange { payload, base } => FileEntry::ModelChange { payload, base },
+            Self::Compaction { payload, base } => FileEntry::Compaction { payload, base },
+            Self::ContextEdit { payload, base } => FileEntry::ContextEdit { payload, base },
+            Self::BranchSummary { payload, base } => FileEntry::BranchSummary { payload, base },
+            Self::Custom { payload, base } => FileEntry::Custom { payload, base },
+            Self::ChildUsageAttributed { payload, base } => {
+                FileEntry::ChildUsageAttributed { payload, base }
             }
-            KnownFileEntry::Custom { payload, base } => Self::Custom { payload, base },
-            KnownFileEntry::ChildUsageAttributed { payload, base } => {
-                Self::ChildUsageAttributed { payload, base }
-            }
-            KnownFileEntry::Label { payload, base } => Self::Label { payload, base },
-            KnownFileEntry::SessionInfo { payload, base } => Self::SessionInfo { payload, base },
-            KnownFileEntry::SessionState { payload, base } => Self::SessionState { payload, base },
-            KnownFileEntry::GitState { payload, base } => Self::GitState { payload, base },
-            KnownFileEntry::CustomMessage { payload, base } => {
-                Self::CustomMessage { payload, base }
-            }
-        }
+            Self::Label { payload, base } => FileEntry::Label { payload, base },
+            Self::SessionInfo { payload, base } => FileEntry::SessionInfo { payload, base },
+            Self::SessionState { payload, base } => FileEntry::SessionState { payload, base },
+            Self::GitState { payload, base } => FileEntry::GitState { payload, base },
+            Self::CustomMessage { payload, base } => FileEntry::CustomMessage { payload, base },
+        })
+    }
+}
+
+/// What one session row decoded as. One row is decoded at a time and the
+/// result is consumed at once, so `Known` carrying the whole row costs less
+/// than an allocation per row.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedEntry {
+    /// A `type` this build models, with a payload that validated.
+    Known(FileEntry),
+    /// A `type` tag this build does not model; kept verbatim.
+    UnknownTag(JsonMap),
+    /// A modelled `type` whose payload failed validation; kept verbatim with
+    /// the reason, so a loader can report the row it could not honour without
+    /// refusing the session.
+    BadPayload {
+        rest: JsonMap,
+        type_tag: String,
+        id: Option<String>,
+        error: String,
+    },
+}
+
+/// Classify one session row: a modelled entry, a `type` tag this build does not
+/// model, or a modelled `type` whose payload this build cannot decode.
+///
+/// This is the honest form of [`FileEntry`]'s catch-all deserializer: a row
+/// that lands in [`FileEntry::Unknown`] is one of the last two classes, and
+/// only this call tells them apart.
+///
+/// # Errors
+/// Rejects a value that is not a JSON object; every object classifies.
+pub fn decode_entry(value: &Value) -> Result<DecodedEntry, serde_json::Error> {
+    let Value::Object(rest) = value else {
+        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+            "session entry must be a JSON object, got {value}"
+        )));
+    };
+    // A row whose `type` is absent or not a string names no modelled kind, so it
+    // is unmodelled rather than a modelled type with a bad payload.
+    let Some(type_tag) = rest.get("type").and_then(Value::as_str) else {
+        return Ok(DecodedEntry::UnknownTag(rest.clone()));
+    };
+    match KnownFileEntry::deserialize(value) {
+        Ok(known) => match known.into_modelled_entry() {
+            Some(entry) => Ok(DecodedEntry::Known(entry)),
+            None => Ok(DecodedEntry::UnknownTag(rest.clone())),
+        },
+        Err(error) => Ok(DecodedEntry::BadPayload {
+            rest: rest.clone(),
+            type_tag: type_tag.to_string(),
+            id: rest.get("id").and_then(Value::as_str).map(str::to_string),
+            error: error.to_string(),
+        }),
     }
 }
 
 impl<'de> Deserialize<'de> for FileEntry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
-        match KnownFileEntry::deserialize(&value) {
-            Ok(entry) => Ok(FileEntry::from(entry)),
-            Err(_) => match value {
-                Value::Object(rest) => Ok(FileEntry::Unknown { rest }),
-                other => Err(<D::Error as serde::de::Error>::custom(format!(
-                    "session entry must be a JSON object, got {other}"
-                ))),
-            },
+        match decode_entry(&value).map_err(<D::Error as serde::de::Error>::custom)? {
+            DecodedEntry::Known(entry) => Ok(entry),
+            DecodedEntry::UnknownTag(rest) | DecodedEntry::BadPayload { rest, .. } => {
+                Ok(FileEntry::Unknown { rest })
+            }
         }
     }
 }
@@ -1227,5 +1286,85 @@ mod tests {
         let raw = r#"{"type":"custom_message","id":37,"parentId":"prior","timestamp":"t","customType":"opaque","content":"body","display":false,"future":{"native":"AAE="}}"#;
         assert!(matches!(entry(raw), FileEntry::Unknown { .. }));
         assert_roundtrips(raw);
+    }
+
+    #[test]
+    fn decode_entry_separates_an_unmodelled_type_from_a_failed_payload() {
+        let unmodelled =
+            serde_json::json!({"type":"request_started","request_id":"r","session_id":"s"});
+        let DecodedEntry::UnknownTag(rest) = decode_entry(&unmodelled).unwrap() else {
+            panic!("an unmodelled type is not a payload failure");
+        };
+        assert_eq!(rest.get("request_id").and_then(Value::as_str), Some("r"));
+
+        let bad =
+            serde_json::json!({"type":"model_change","id":"m1","provider":123,"modelId":null});
+        let DecodedEntry::BadPayload {
+            rest,
+            type_tag,
+            id,
+            error,
+        } = decode_entry(&bad).unwrap()
+        else {
+            panic!("a modelled type with a bad payload is not an unmodelled type");
+        };
+        assert_eq!(type_tag, "model_change");
+        assert_eq!(id.as_deref(), Some("m1"));
+        assert!(!error.is_empty());
+        assert_eq!(rest.get("provider"), Some(&serde_json::json!(123)));
+
+        let known = serde_json::json!({
+            "type":"session_info", "id":"s1", "parentId":null,
+            "timestamp":"2026-01-01T00:00:00.000Z", "name":"n"
+        });
+        assert!(matches!(
+            decode_entry(&known).unwrap(),
+            DecodedEntry::Known(FileEntry::SessionInfo { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_entry_calls_an_unparsable_edit_anchor_a_bad_payload() {
+        let row = serde_json::json!({
+            "type":"context_edit", "id":"e1", "parentId":"p1",
+            "timestamp":"2026-11-21T01:31:02.771Z", "by":"agent",
+            "changes":[{"op":"insert","text":"STATE","after":{"entry":"p1"}}]
+        });
+        let DecodedEntry::BadPayload {
+            type_tag,
+            id,
+            error,
+            ..
+        } = decode_entry(&row).unwrap()
+        else {
+            panic!("an anchor this build cannot parse is a bad payload");
+        };
+        assert_eq!(type_tag, "context_edit");
+        assert_eq!(id.as_deref(), Some("e1"));
+        assert!(error.contains("after"), "{error}");
+        assert!(matches!(entry(&row.to_string()), FileEntry::Unknown { .. }));
+    }
+
+    #[test]
+    fn decode_entry_calls_a_row_without_a_type_string_unmodelled() {
+        for row in [
+            serde_json::json!({"id":"a","parentId":null,"timestamp":"t"}),
+            serde_json::json!({"type":3,"id":"a"}),
+            serde_json::json!({"type":null}),
+        ] {
+            let DecodedEntry::UnknownTag(rest) = decode_entry(&row).unwrap() else {
+                panic!("a row with no type string names no modelled kind: {row}");
+            };
+            assert_eq!(
+                rest.get("id").and_then(Value::as_str),
+                row.get("id").and_then(Value::as_str)
+            );
+        }
+    }
+
+    #[test]
+    fn decode_entry_rejects_only_a_row_that_is_not_an_object() {
+        assert!(decode_entry(&serde_json::json!("not an entry")).is_err());
+        assert!(decode_entry(&serde_json::json!([1, 2])).is_err());
     }
 }

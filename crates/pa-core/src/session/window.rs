@@ -2,7 +2,7 @@
 //! warm reads touch only the canonical header and the retained transcript suffix.
 //! JSONL remains authoritative; historical consumers explicitly hydrate.
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::window_cache::{self, Generation, Snapshot};
@@ -254,6 +254,18 @@ impl WindowedSessionStore {
             return Ok(None);
         }
         let mut file = std::fs::File::open(path)?;
+        // The format gate precedes the snapshot and every fold: a log a newer
+        // build wrote is never projected, cached, or served by this build; the
+        // caller's ordinary reader names the refusal.
+        match read_header(&mut file)? {
+            HeaderRead::Header(header) => {
+                if super::check_header(&header).is_err() {
+                    return Ok(None);
+                }
+            }
+            HeaderRead::NotAHeader => {}
+            HeaderRead::Overlong => return Ok(None),
+        }
         let generation = Generation::of(&file.metadata()?);
         let size = file.metadata()?.len();
         let mut reads = WindowReadStats::default();
@@ -611,8 +623,13 @@ impl WindowedSessionStore {
         let Some(leaf_id) = leaf_id else {
             return Ok(None);
         };
+        let session_version = match &retained[0] {
+            FileEntry::Header { header } => header.version.unwrap_or(1),
+            _ => 1,
+        };
         let snapshot = Snapshot {
             version: window_cache::SNAPSHOT_VERSION,
+            session_version,
             generation: generation.clone(),
             header: serde_json::to_string(&retained[0])?,
             start: retained_start,
@@ -690,6 +707,16 @@ impl WindowedSessionStore {
         let header_row = crate::session_log::Row::decode(&header, 0)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let canonical: FileEntry = serde_json::from_value(header_row.body)?;
+        let FileEntry::Header {
+            header: session_header,
+        } = &canonical
+        else {
+            return Ok(None);
+        };
+        // A snapshot serves only the session format it was built from.
+        if snapshot.session_version != session_header.version.unwrap_or(1) {
+            return Ok(None);
+        }
         let mut seq = header_row.seq;
         if serde_json::to_string(&canonical)? != snapshot.header
             || snapshot.start < header.len() as u64 + 1
@@ -963,6 +990,41 @@ impl WindowedSessionStore {
         self.bodies = BodyState::WholeFile;
         Ok(())
     }
+}
+
+/// What the log's first line says about its format, read for the gate.
+enum HeaderRead {
+    Header(Box<SessionHeader>),
+    /// Not a decodable header: the ordinary reader judges the file in its own
+    /// terms, exactly as it did before the gate existed.
+    NotAHeader,
+    /// No complete first line inside the cap: the format cannot be judged, so
+    /// no projection may be built from it.
+    Overlong,
+}
+
+const HEADER_LINE_CAP: u64 = 64 * 1024;
+
+fn read_header(file: &mut std::fs::File) -> io::Result<HeaderRead> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut line = Vec::new();
+    let read = std::io::BufReader::new(&mut *file)
+        .take(HEADER_LINE_CAP)
+        .read_until(b'\n', &mut line)?;
+    if line.pop() != Some(b'\n') {
+        return Ok(if read as u64 >= HEADER_LINE_CAP {
+            HeaderRead::Overlong
+        } else {
+            HeaderRead::NotAHeader
+        });
+    }
+    let Ok(row) = crate::session_log::Row::decode(&line, 0) else {
+        return Ok(HeaderRead::NotAHeader);
+    };
+    Ok(match serde_json::from_value::<FileEntry>(row.body) {
+        Ok(FileEntry::Header { header }) => HeaderRead::Header(Box::new(header)),
+        _ => HeaderRead::NotAHeader,
+    })
 }
 
 /// Whether `entry` is the session's Anthropic subscription warning shown

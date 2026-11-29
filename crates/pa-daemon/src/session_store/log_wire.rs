@@ -125,6 +125,29 @@ impl SessionFile {
         Ok(entry)
     }
 
+    /// The writer's format gate: a row that needs a newer session format than
+    /// this log's is refused. The refusal costs that one write; the log and the
+    /// session stay usable.
+    ///
+    /// Payload shape is deliberately not judged here: this store keeps rows
+    /// verbatim (a session file's own history, opaque plugin rows, legacy
+    /// shapes), and every typed consumer degrades on its own, so refusing a
+    /// shape would lose data the store exists to preserve.
+    fn require_row_format(&self, row: &Value) -> Result<()> {
+        let Ok(pa_types::session::DecodedEntry::Known(entry)) =
+            pa_types::session::decode_entry(row)
+        else {
+            return Ok(());
+        };
+        if let Err(error) = pa_core::session::check_row_version(&entry, self.header.version) {
+            anyhow::bail!(
+                "refusing to write a {} row: {error}",
+                row.get("type").and_then(Value::as_str).unwrap_or("untyped")
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn pending_log_entry(
         &self,
         entry_type: &str,
@@ -297,6 +320,11 @@ impl SessionFile {
                 .collect::<Result<Vec<_>, _>>()?,
         );
         rows.extend(extra_row.iter().cloned());
+        // The one durable write funnel: a row that needs a newer format than the
+        // log's costs that write alone and never reaches the log.
+        for row in &rows {
+            self.require_row_format(row)?;
+        }
         let cursor = position.cursor.clone();
         wire.flush(
             &session_id,

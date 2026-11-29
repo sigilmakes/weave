@@ -229,6 +229,7 @@ impl SessionFile {
     /// Returns an error when the leaf does not exist, the lease cannot be acquired, or
     /// the forked file cannot be written.
     pub fn create_branched_file(&self, leaf_id: &str, session_dir: &Path) -> Result<SessionFile> {
+        pa_core::session::check_writable_header(&self.header).map_err(anyhow::Error::from)?;
         let path = self
             .branch_path_entries(leaf_id)
             .ok_or_else(|| anyhow!("Entry {leaf_id} not found"))?;

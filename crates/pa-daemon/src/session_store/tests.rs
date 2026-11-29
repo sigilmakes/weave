@@ -1470,3 +1470,257 @@ fn real_reopen_preserves_exact_typed_header_and_unknown_fields_for_live_owner() 
         "header decoding and owner attach never rewrite bytes"
     );
 }
+
+/// The format gate names the file's version and this build's maximum, and a
+/// log a newer build wrote is never read half-way, repaired, or appended to.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_newer_format_log_is_refused_before_it_could_be_repaired() {
+    let dir = temp_dir();
+    let path = dir.join("newer-format.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":4,"id":"newer-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"newer","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let error = SessionFile::open(&path).unwrap_err().to_string();
+    assert!(error.contains("format v4"), "{error}");
+    assert!(error.contains("newer build"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "reads up to v{}",
+            pa_core::session::CURRENT_SESSION_VERSION
+        )),
+        "{error}"
+    );
+
+    // A torn tail on a newer log is left exactly as found: the gate precedes
+    // the repair, so nothing can truncate it.
+    let mut torn = fs::read(&path).unwrap();
+    torn.extend_from_slice(br#"{"seq":3,"row":"#);
+    fs::write(&path, &torn).unwrap();
+    let error = SessionFile::open_owned_log(&path).unwrap_err().to_string();
+    assert!(error.contains("newer build"), "{error}");
+    assert!(error.contains("was not changed"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), torn);
+}
+
+/// An older log is readable but not attachable for append: the attach refuses
+/// it by name, before the open could re-label its rows or repair its tail, and
+/// a read-only open still reads it.
+#[pa_test_scratch::pa_test]
+#[test]
+fn an_older_format_log_reads_but_never_attaches_for_append() {
+    let dir = temp_dir();
+    let path = dir.join("older-format.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":2,"id":"older-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"older","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let before = fs::read(&path).unwrap();
+
+    let error = SessionFile::open_owned_log(&path).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!(
+            "format v2; this build appends v{}",
+            pa_core::session::CURRENT_SESSION_VERSION
+        )),
+        "{error}"
+    );
+    assert!(error.contains("was not changed"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let read_only = SessionFile::open(&path).expect("a read-only open reads an older log");
+    assert_eq!(read_only.header.version, Some(2));
+    assert!(read_only.entry("u1").is_some());
+
+    let info = read_session_info(&path).unwrap();
+    assert_eq!(info.format_version, 2);
+    assert!(info.readable);
+    assert!(!info.resumable);
+}
+
+/// A header that declares no version is format v1, not "no requirement": the
+/// write funnel refuses a row that needs a newer format exactly as it does for
+/// a v2 log, so no write slips into a log the roster calls unresumable.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_versionless_header_writes_nothing() {
+    let dir = temp_dir();
+    let path = dir.join("versionless.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","id":"versionless","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+        ),
+    );
+    let before = fs::read(&path).unwrap();
+    let mut session = SessionFile::open(&path).expect("v1 reads");
+    assert_eq!(session.header.version, None);
+    let error = session
+        .persist_entry(
+            "message",
+            json!({"message": {"role": "user", "content": [{"type": "text", "text": "nope"}], "timestamp": 0}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "needs session format v{}; the session log is v1",
+            pa_core::session::CURRENT_SESSION_VERSION
+        )),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+/// One bad known row costs that row, never the session: later rows still read
+/// and a later edit still writes.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_malformed_row_never_blocks_later_rows_or_a_later_edit() {
+    let dir = temp_dir();
+    let path = dir.join("malformed-row.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":3,"id":"malformed-row","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"before","timestamp":0}}"#,
+            "\n",
+            r#"{"type":"context_edit","id":"e1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z","by":"agent","changes":[{"op":"insert","text":"STATE","after":{"entry":"u1"}}]}"#,
+            "\n",
+            r#"{"type":"message","id":"u2","parentId":"e1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":"after","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let mut session = SessionFile::open(&path).expect("a bad payload never blocks the session");
+    let context =
+        pa_core::session::build_session_context(&session.branch_file_entries(), session.leaf_id());
+    let texts: Vec<String> = context
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            pa_types::session::AgentMessage::User(user) => Some(user.content.text()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["before", "after"]);
+
+    let edit = session
+        .persist_entry(
+            "context_edit",
+            json!({"by": "agent", "changes": [{"op": "insert", "text": "STATE: ok"}]}),
+        )
+        .expect("a later edit still writes");
+    drop(session);
+    let reopened = SessionFile::open(&path).unwrap();
+    assert!(reopened.entry(&edit).is_some());
+    assert_eq!(
+        reopened
+            .entries
+            .iter()
+            .filter(|entry| entry.type_ == "context_edit")
+            .count(),
+        2,
+        "the unreadable edit and the new one are both on disk"
+    );
+}
+
+/// A refused write costs that write alone: the log is untouched and the session
+/// keeps writing. The refusal modelled here is the one a later format creates —
+/// a current-format row against a log this build holds at an older format.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_refused_write_leaves_the_session_usable() {
+    let dir = temp_dir();
+    let mut created = SessionFile::create("/tmp", None, 0);
+    let path = dir.join(session_file_name(created.session_id()));
+    created.set_path(path.clone());
+    super::log_reader_tests::write_log_fixture(&path, &created);
+    let mut session = SessionFile::open(&path).expect("the fixture log opens");
+    let before = fs::read(&path).unwrap();
+
+    session.header.version = Some(2);
+    let error = session
+        .persist_entry("session_info", json!({"name": "too new for this log"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs session format v3"), "{error}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "a refused row is never written"
+    );
+
+    session.header.version = Some(pa_core::session::CURRENT_SESSION_VERSION);
+    let id = session
+        .persist_entry("session_info", json!({"name": "still usable"}))
+        .expect("the next write still lands");
+    let reopened = SessionFile::open(&path).unwrap();
+    assert!(reopened.entry(&id).is_some());
+}
+
+/// A newer build's log stays in the roster and is marked unopenable: never
+/// hidden, never rewritten.
+#[pa_test_scratch::pa_test]
+#[test]
+fn the_roster_lists_a_newer_format_session_as_unopenable() {
+    let dir = temp_dir();
+    let path = dir.join("newer-roster.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":4,"id":"newer-roster","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"newer","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let info = read_session_info(&path).expect("a newer log is still listed");
+    assert_eq!(info.format_version, 4);
+    assert!(!info.readable);
+    assert!(!info.resumable);
+    assert_eq!(list_sessions(&dir).len(), 1);
+
+    // An older log is the other half of the same distinction: it stays listed
+    // and readable, and only its resume is refused.
+    write_jsonl_fixture(
+        &dir.join("older-roster.jsonl"),
+        concat!(
+            r#"{"type":"session","version":2,"id":"older-roster","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+        ),
+    );
+    let older = read_session_info(&dir.join("older-roster.jsonl")).unwrap();
+    assert_eq!(older.format_version, 2);
+    assert!(older.readable);
+    assert!(!older.resumable);
+}
+
+/// One format constant: the daemon's create and the header line it writes agree
+/// with the core manager's.
+#[pa_test_scratch::pa_test]
+#[test]
+fn every_creation_path_writes_the_one_session_format_version() {
+    let created = SessionFile::create("/tmp", None, 0);
+    assert_eq!(
+        created.header.version,
+        Some(pa_core::session::CURRENT_SESSION_VERSION)
+    );
+    let line = session_header_line(&created.header);
+    assert_eq!(
+        line.get("version").and_then(Value::as_u64),
+        Some(u64::from(pa_core::session::CURRENT_SESSION_VERSION))
+    );
+}

@@ -796,6 +796,43 @@ fn saved_session_rows_publish_deleted_descendant_usage() {
     assert!(row.get("deletedDescendantUsage").is_none());
 }
 
+/// A log a newer build wrote stays listed, and the saved row says what this
+/// build can do with it rather than hiding it.
+#[pa_test_scratch::pa_test]
+#[test]
+fn saved_session_rows_publish_the_format_and_what_this_build_can_do_with_it() {
+    let dir = std::env::temp_dir().join(format!("pa-saved-format-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("newer-format.jsonl");
+    crate::session_store::log_reader_tests::write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":4,"id":"newer-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"newer","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let info = crate::session_store::read_session_info(&path).expect("a newer log is still listed");
+    let row = saved_session_row(&info);
+    assert_eq!(row["formatVersion"], json!(4));
+    assert_eq!(row["readable"], json!(false));
+    assert_eq!(row["resumable"], json!(false));
+
+    let mut current = crate::session_store::SessionFile::create("/tmp", None, 0);
+    let current_path = dir.join(format!("{}.jsonl", current.session_id()));
+    current.set_path(current_path.clone());
+    current.rewrite().unwrap();
+    let info = crate::session_store::read_session_info(&current_path).unwrap();
+    let row = saved_session_row(&info);
+    assert_eq!(
+        row["formatVersion"],
+        json!(pa_core::session::CURRENT_SESSION_VERSION)
+    );
+    assert_eq!(row["readable"], json!(true));
+    assert_eq!(row["resumable"], json!(true));
+}
+
 #[pa_test_scratch::pa_test]
 #[test]
 fn saved_session_rows_carry_the_persisted_thinking_level() {

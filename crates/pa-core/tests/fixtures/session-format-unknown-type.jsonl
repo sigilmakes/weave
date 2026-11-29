@@ -1,0 +1,3 @@
+{"type":"session","version":3,"id":"format-unknown","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/w"}
+{"type":"request_started","id":"x1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","request_id":"r","session_id":"format-unknown"}
+{"type":"message","id":"u1","parentId":"x1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"after an unknown row"}],"timestamp":0}}

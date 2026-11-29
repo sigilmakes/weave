@@ -1137,7 +1137,7 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("session log has no header"),
+        stderr.contains("session log has no valid header"),
         "stderr: {stderr}"
     );
     assert_eq!(std::fs::read(&empty).expect("source remains readable"), b"");

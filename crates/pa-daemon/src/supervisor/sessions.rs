@@ -795,6 +795,10 @@ pub(super) fn saved_session_row(info: &crate::session_store::SessionInfo) -> Val
         // agents-view full-transcript search field.
         "allMessagesText": info.all_messages_text,
         "state": info.state.as_ref().map(|state| json!({ "status": state })),
+        // A log a newer build wrote is listed and marked here, never hidden.
+        "formatVersion": info.format_version,
+        "readable": info.readable,
+        "resumable": info.resumable,
     });
     let object = row.as_object_mut().expect("row object");
     if let Some(name) = &info.name {

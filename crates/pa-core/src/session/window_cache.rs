@@ -53,7 +53,7 @@ impl Generation {
 /// version (any other version is rebuilt by the full walk). A served
 /// snapshot's `WindowStats` already folds the child usage attributions,
 /// and unread keys are ignored on load (no `deny_unknown_fields`).
-pub(super) const SNAPSHOT_VERSION: u32 = 8;
+pub(super) const SNAPSHOT_VERSION: u32 = 9;
 // `retained_whole_file` is `#[serde(default)]` false: older sidecars
 // deserialize it as false and skip the full-history fast paths until the
 // next walk rewrites the sidecar (a version bump would force a re-walk).
@@ -64,6 +64,11 @@ pub(super) const SNAPSHOT_VERSION: u32 = 8;
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Snapshot {
     pub version: u32,
+    /// The source log's session format version: a snapshot serves only the
+    /// format it was built from, so a build never trusts a projection of a
+    /// format it does not read.
+    #[serde(default)]
+    pub session_version: u32,
     pub generation: Generation,
     pub header: String,
     pub start: u64,

@@ -312,7 +312,19 @@ impl SessionManager {
         result
     }
 
+    /// Refuse a row this session's log format cannot hold, before anything is
+    /// written: that one write fails and the session stays usable.
+    fn require_format(&self, entry: &FileEntry) -> io::Result<()> {
+        let version = self.file_entries.first().and_then(|first| match first {
+            FileEntry::Header { header } => header.version,
+            _ => None,
+        });
+        super::super::check_row_version(entry, version)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+    }
+
     pub(super) fn persist_entry(&mut self, entry: &mut FileEntry) -> io::Result<()> {
+        self.require_format(entry)?;
         if let Some(writer) = &self.entry_writer {
             return writer.append(entry);
         }

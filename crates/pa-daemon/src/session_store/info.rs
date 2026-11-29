@@ -36,6 +36,14 @@ pub struct SessionInfo {
     /// catalog's listing arm from the spawn ledger. Never set by the file
     /// scan: ledger-derived, not transcript-derived.
     pub deleted_descendant_usage: Option<crate::session_usage::SessionUsageSummary>,
+    /// The session log's declared format version; a v1 log declares none.
+    pub format_version: u32,
+    /// Whether this build can read the log. A log a newer build wrote stays
+    /// listed and is marked here; it is never hidden, rewritten, or repaired.
+    pub readable: bool,
+    /// Whether this build may resume the log for writing: reads accept any
+    /// older format, a resume requires exactly this build's.
+    pub resumable: bool,
 }
 
 pub const SESSION_LIST_SEARCH_TEXT_MAX_CHARS: usize = 64 * 1024;
@@ -508,6 +516,16 @@ pub(crate) fn read_session_info_from(file: &mut fs::File, path: &Path) -> Option
     Some(info)
 }
 
+/// The gates the roster publishes for one header: its declared format (a
+/// header with no version is v1) and what this build may read and append.
+pub(crate) fn header_gates(header: &SessionHeader) -> (u32, bool, bool) {
+    (
+        header.version.unwrap_or(1),
+        pa_core::session::check_header(header).is_ok(),
+        pa_core::session::check_writable_header(header).is_ok(),
+    )
+}
+
 impl SessionScanState {
     /// Fold complete validated log lines. An in-progress trailing append
     /// leaves the cursor unchanged. Invalid complete rows abort the scan.
@@ -568,6 +586,7 @@ impl SessionScanState {
         let modified = modified_ms
             .map(crate::util::iso_from_unix_ms)
             .unwrap_or_default();
+        let gates = header_gates(header);
         Some(SessionInfo {
             path: path.to_path_buf(),
             id: header.id.clone(),
@@ -590,6 +609,9 @@ impl SessionScanState {
             usage,
             // Ledger-derived, never the file scan's: the listing arm attaches it from the ledger.
             deleted_descendant_usage: None,
+            format_version: gates.0,
+            readable: gates.1,
+            resumable: gates.2,
         })
     }
 }

@@ -1134,6 +1134,34 @@ mod tests {
             .contains("needs 'text'"));
     }
 
+    /// A row this build cannot decode is kept, not skipped: skipping it would
+    /// cut the parent chain, and the walk from the leaf would lose every row
+    /// before it as well as the row itself.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_malformed_row_mid_chain_keeps_the_rows_on_both_sides_of_it() {
+        let malformed = r#"{"type":"message","id":"bad","parentId":"u0","timestamp":"2024-01-01T00:00:02.000Z","message":{"role":"assistant"}}"#;
+        let lines = [
+            header(),
+            user_row("u0", "", "one"),
+            malformed.to_string(),
+            user_row("u1", "bad", "three"),
+            assistant_row("a0", "u1", &serde_json::json!([text_block("four")])),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        assert_eq!(entries.len(), 5, "no row is dropped from the file");
+        assert!(matches!(entries[2], FileEntry::Unknown { ref rest }
+            if rest.get("id") == Some(&serde_json::json!("bad"))
+                && rest.get("parentId") == Some(&serde_json::json!("u0"))));
+        let walk = walk_history(&entries, Some("a0"));
+        assert_eq!(
+            walk.path.len(),
+            4,
+            "the walk reaches the root through the undecodable row"
+        );
+        assert_eq!(texts(&walk.messages()), vec!["one", "three", "four"]);
+    }
+
     #[pa_test_scratch::pa_test]
     #[test]
     fn an_unknown_op_row_degrades_and_round_trips_verbatim() {

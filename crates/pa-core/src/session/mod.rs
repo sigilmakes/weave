@@ -17,11 +17,124 @@ use std::collections::HashMap;
 
 use pa_types::session::EntryBase;
 use pa_types::session::{
-    AgentMessage, CompactionEntry, CustomMessage, CustomMessageEntry, FileEntry,
+    decode_entry, AgentMessage, CompactionEntry, CustomMessage, CustomMessageEntry, DecodedEntry,
+    FileEntry, SessionHeader,
 };
 
 /// Current on-disk session format version.
 pub const CURRENT_SESSION_VERSION: u32 = 3;
+
+/// Why this build refuses a session log's declared format.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HeaderGateError {
+    /// The log does not begin with a valid session header.
+    #[error("session log has no valid header")]
+    NoHeader,
+    /// A newer build wrote the log: its rows are not this build's to interpret.
+    #[error(
+        "session log is format v{version}, written by a newer build; this build ({build}) reads up to v{supported}"
+    )]
+    TooNew {
+        version: u32,
+        supported: u32,
+        build: &'static str,
+    },
+    /// An older log is readable but not resumable: a flush compares the
+    /// manager's rows against the file's own rows, so the two formats must be
+    /// the same one.
+    #[error(
+        "session log is format v{version}; this build appends v{supported} and never rewrites an older log"
+    )]
+    NotWritable { version: u32, supported: u32 },
+    /// The row belongs to a newer format than the log it would be written to.
+    #[error("this row needs session format v{required}; the session log is v{version}")]
+    RowNeedsNewer { required: u32, version: u32 },
+}
+
+/// The one read gate: a log at this build's format or older is readable.
+///
+/// # Errors
+/// [`HeaderGateError::TooNew`] when a newer build wrote the log.
+pub fn check_header(header: &SessionHeader) -> Result<u32, HeaderGateError> {
+    let version = header.version.unwrap_or(1);
+    if version > CURRENT_SESSION_VERSION {
+        return Err(HeaderGateError::TooNew {
+            version,
+            supported: CURRENT_SESSION_VERSION,
+            build: env!("CARGO_PKG_VERSION"),
+        });
+    }
+    Ok(version)
+}
+
+/// The writable gate: only a log at exactly this build's format may be
+/// resumed or copied into a new session, because both compare or re-label rows
+/// against a current-format file.
+///
+/// # Errors
+/// [`HeaderGateError::TooNew`] for a newer log, [`HeaderGateError::NotWritable`]
+/// for an older one.
+pub fn check_writable_header(header: &SessionHeader) -> Result<u32, HeaderGateError> {
+    let version = check_header(header)?;
+    if version != CURRENT_SESSION_VERSION {
+        return Err(HeaderGateError::NotWritable {
+            version,
+            supported: CURRENT_SESSION_VERSION,
+        });
+    }
+    Ok(version)
+}
+
+/// The format version a row needs before a log may hold it. The match has no
+/// wildcard on purpose: a new row kind has to state its version when it lands,
+/// which is what keeps a newer row out of an older log.
+///
+/// A kind is not the whole obligation. When a newer format adds a payload shape
+/// to an existing kind, the write site must check it too: a `context_edit` that
+/// carries a span anchor or a note needs v4 even though the kind is v3, so the
+/// version-4 landing has to extend this check at the row it writes and prove a
+/// v3 log refuses it.
+#[must_use]
+pub fn required_version(entry: &FileEntry) -> u32 {
+    match entry {
+        FileEntry::Header { .. }
+        | FileEntry::Message { .. }
+        | FileEntry::ThinkingLevelChange { .. }
+        | FileEntry::ServiceTierChange { .. }
+        | FileEntry::ModelChange { .. }
+        | FileEntry::Compaction { .. }
+        | FileEntry::ContextEdit { .. }
+        | FileEntry::BranchSummary { .. }
+        | FileEntry::Custom { .. }
+        | FileEntry::ChildUsageAttributed { .. }
+        | FileEntry::Label { .. }
+        | FileEntry::SessionInfo { .. }
+        | FileEntry::SessionState { .. }
+        | FileEntry::GitState { .. }
+        | FileEntry::CustomMessage { .. } => CURRENT_SESSION_VERSION,
+        FileEntry::Unknown { .. } => 0,
+    }
+}
+
+/// The write gate for one row: the log must already be at least the format the
+/// row needs. A header that declares no version is format v1, not "no
+/// requirement" — the same reading [`check_header`] uses, so a write never
+/// slips into a log the roster already calls unresumable.
+///
+/// # Errors
+/// [`HeaderGateError::RowNeedsNewer`] when the row's format is newer than the
+/// log's.
+pub fn check_row_version(
+    entry: &FileEntry,
+    log_version: Option<u32>,
+) -> Result<(), HeaderGateError> {
+    let required = required_version(entry);
+    let version = log_version.unwrap_or(1);
+    if required > version {
+        return Err(HeaderGateError::RowNeedsNewer { required, version });
+    }
+    Ok(())
+}
 
 /// `custom` entry `customType` marking that this session has already drawn
 /// the Anthropic subscription ban-risk warning (operator directive
@@ -117,16 +230,27 @@ fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// Parse a session file body into entries; malformed lines are skipped.
+/// Parse a session file body into entries.
+///
+/// Every JSON-object row is kept: one this build models becomes its typed
+/// entry, one it does not, or whose payload will not decode, stays as
+/// [`FileEntry::Unknown`] with its `id` and `parentId` intact. Dropping the
+/// row instead would break the parent chain at that point, and a walk from the
+/// leaf could no longer reach any row before it. A line that is not a JSON
+/// object carries no row and is skipped.
 #[must_use]
 pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
     let mut entries = Vec::new();
     for line in content.trim().lines() {
-        if line.trim().is_empty() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<FileEntry>(line) {
-            entries.push(entry);
+        };
+        match decode_entry(&value) {
+            Ok(DecodedEntry::Known(entry)) => entries.push(entry),
+            Ok(DecodedEntry::UnknownTag(rest) | DecodedEntry::BadPayload { rest, .. }) => {
+                entries.push(FileEntry::Unknown { rest });
+            }
+            Err(_) => {}
         }
     }
     apply_child_usage_attributions(&mut entries);
@@ -374,6 +498,69 @@ mod context_tests {
             }
         })
         .to_string()
+    }
+
+    fn header_with(version: Option<u32>) -> super::SessionHeader {
+        super::SessionHeader {
+            version,
+            id: "s".to_string(),
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            cwd: "/w".to_string(),
+            parent_session: None,
+            rlm_depth: None,
+            git: None,
+            rest: pa_types::JsonMap::new(),
+        }
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn the_read_gate_accepts_older_formats_and_refuses_a_newer_one() {
+        let current = super::CURRENT_SESSION_VERSION;
+        assert_eq!(
+            super::check_header(&header_with(Some(current))).unwrap(),
+            current
+        );
+        assert_eq!(super::check_header(&header_with(Some(1))).unwrap(), 1);
+        assert_eq!(super::check_header(&header_with(Some(2))).unwrap(), 2);
+        assert_eq!(
+            super::check_header(&header_with(None)).unwrap(),
+            1,
+            "a v1 log declares no version"
+        );
+        let error = super::check_header(&header_with(Some(current + 1))).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(&format!("format v{}", current + 1)), "{text}");
+        assert!(text.contains(&format!("reads up to v{current}")), "{text}");
+
+        assert!(super::check_writable_header(&header_with(Some(current))).is_ok());
+        assert!(super::check_writable_header(&header_with(Some(2))).is_err());
+        assert!(super::check_writable_header(&header_with(None)).is_err());
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn every_row_kind_states_the_format_it_needs() {
+        let rows = parse_session_entries(
+            r#"{"type":"session","id":"s","version":3,"cwd":"/w","timestamp":"2024-01-01T00:00:00.000Z"}
+{"type":"session_info","id":"i","parentId":null,"timestamp":"t","name":"n"}
+{"type":"request_started","id":"r","request_id":"x"}
+"#,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            super::required_version(&rows[0]),
+            super::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(
+            super::required_version(&rows[1]),
+            super::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(
+            super::required_version(&rows[2]),
+            0,
+            "an unmodelled row states no requirement this build can know"
+        );
     }
 
     #[pa_test_scratch::pa_test]
