@@ -1,0 +1,560 @@
+# Lua provider facts
+
+Provider facts are the session-free half of the Lua plugin host: a plugin chunk
+returns a `providers` table that is evaluated once, converted to bounded pure
+JSON, and folded into the model registry as `models.json`-shaped providers.
+Facts describe a *transport* and optionally a fixed model list; when the model
+list is omitted the registry discovers models from the provider's endpoint.
+
+This document is the authoritative reference for the fact-to-discovery mapping.
+All line numbers refer to the code at the reviewed commit (branch
+`lua/provider-facts`).
+
+## 1. ProviderFact fields
+
+`ProviderFact` is declared in
+`crates/pa-core/src/plugins/manifest.rs:36`:
+
+```rust
+pub struct ProviderFact {
+    pub plugin: String,
+    pub name: String,
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
+    pub url: Option<String>,
+    pub protocol: Option<String>,
+    pub auth: Option<serde_json::Value>,
+    pub headers: Option<serde_json::Value>,
+    pub defaults: Option<serde_json::Value>,
+    pub limits: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+```
+
+- `plugin` is the settings key (the plugin declaration name), filled by the
+  host, not by Lua.
+- `source_path` is the resolved chunk path for publication guards; it is
+  `#[serde(skip)]`, so it never participates in the revision digest.
+- `name`, `url`, `protocol` are interpreted by the fact layer; `auth`,
+  `headers`, `defaults`, `limits` are carried as owned JSON and parsed later by
+  the provider adapter in `catalog_sources.rs`.
+- `extra` (the `#[serde(flatten)]` catch-all) holds every remaining key. The
+  only key the adapter reads from it is `models`; any other extra key
+  (including `discovery`) is silently ignored. See "Boundaries and non-goals".
+
+The Lua side extracts fields in `ProviderFact::from_fields`
+(`manifest.rs:415`): `name` is required and must be a string; `url` and
+`protocol` are optional strings; `auth`, `headers`, `defaults`, `limits` are
+removed verbatim; everything else lands in `extra`. Only these typed fields are
+taken out of the entry; the rest are pure data, bounded by the fact budget.
+
+### 1.1 name grammar
+
+`name` is validated with
+`validate_contribution_name(ContributionKind::Provider, &name)`
+(`crates/pa-core/src/plugins/names.rs:58`). For providers this is
+`validate_name(&name.replace('-', "_"))` — hyphens are replaced with
+underscores *before* validation, so `llama-swap` is legal and becomes
+`llama_swap` only for the purposes of the check; the stored fact name keeps the
+original hyphenated string.
+
+The post-replacement name must:
+
+- be non-empty and at most 64 bytes,
+- start with an ASCII lowercase letter,
+- contain only ASCII lowercase letters, ASCII digits, or `_`.
+
+Invalid names fail with `plugin <plugin>: providers[i].name is invalid: invalid
+name "..."`.
+
+The plugin *declaration* name in settings (the `plugins` map key) is stricter:
+`validate_plugin_name` (`names.rs`) does **not** replace hyphens, so the
+settings key must already be `[a-z0-9_]+` and must not be a reserved name or a
+Python keyword. Use `llama_swap` (or `llamaswap`) as the settings key even
+though the fact `name` may be `llama-swap`.
+
+### 1.2 url
+
+`url` is the transport base URL. Validation lives in
+`provider_config_from_fact` (`catalog_sources.rs:167`):
+
+- required and non-empty, else
+  `Provider fact "<name>" from plugin "<plugin>": url is required`;
+- must parse as a URL, else `... : invalid url: <parse error>`;
+- scheme must be exactly `http` or `https`,
+- no username, no password, no fragment; else
+  `... : url must be an http(s) base without credentials or a fragment`.
+
+A path such as `/v1` is allowed and preserved; a trailing slash is trimmed
+later only when the discovery endpoint is derived.
+
+### 1.3 protocol
+
+`protocol` is required and is matched case-insensitively by `protocol_route`
+(`catalog_sources.rs:35`). The table:
+
+| protocol (case-insensitive) | api (wire) | DiscoveryFormat |
+| --- | --- | --- |
+| `openai` | `openai-completions` | `Openai` |
+| `openai-completions` | `openai-completions` | `Openai` |
+| `openrouter` | `openai-completions` | `Openrouter` |
+| `anthropic` | `anthropic-messages` | `Anthropic` |
+| `anthropic-messages` | `anthropic-messages` | `Anthropic` |
+| `google` | `google-generative-ai` | `Google` |
+| `google-generative-ai` | `google-generative-ai` | `Google` |
+| `ollama` | `openai-completions` | `Ollama` |
+| `openai-responses` | `openai-responses` | `Openai` |
+
+An unrecognized protocol fails with
+`Provider fact "<name>" from plugin "<plugin>": unsupported protocol "<protocol>"`.
+
+Note `ollama` maps to the `openai-completions` wire API with `Ollama`
+discovery format, and `openai-responses` maps to the Responses wire API with
+OpenAI discovery format (`/models`).
+
+### 1.4 auth
+
+`auth` is matched in `provider_config_from_fact` (`catalog_sources.rs:194`):
+
+| value | result |
+| --- | --- |
+| absent (`None`) | not keyless; `api_key = None` |
+| JSON `null` | keyless; `api_key = None` |
+| string `"none"` (any case) | keyless; `api_key = None` |
+| non-empty string | not keyless; `api_key = Some(<string>)` |
+| empty string | error `... : auth must not be empty` |
+| any other JSON type | error `... : auth must be a string or null` |
+
+A non-empty string is a *config value*, resolved by the same
+`resolve_config_value` used for `models.json` keys
+(`crates/pa-core/src/auth/resolve_config_value.rs:13`):
+
+- `!command` runs the command through `bash -c` (stdin null, stderr dropped) and
+  caches successful results for the process lifetime; a failed command is not
+  cached and is retried on every lookup.
+- otherwise, an environment variable whose name equals the string wins; a
+  set-but-empty env var is treated as missing; an unset env var falls back to
+  the literal string.
+
+Local-only behavior: the discovery-input builder guards command execution with
+`resolve_value` (`catalog_sources.rs:252`), which returns `None` for `!command`
+when `local_only` is true. `local_only` is true for the synchronous
+`load_models()` snapshot path and for `PI_OFFLINE=1/true/yes`
+(`crates/pa-core/src/models/private_auth.rs:13`); the network refresh path
+(`update_catalog`) passes `is_offline_mode_enabled()`. So a `!command` key is
+never executed while building a local-only snapshot. (The request-auth path is
+separate: `get_api_key_and_headers` in `registry.rs:711` resolves the raw
+`api_key` string with `resolve_config_value` at request time.)
+
+### 1.5 headers
+
+`headers` must deserialize as a string-to-string map
+(`fact_headers`, `catalog_sources.rs:71`), else
+`Provider fact "<name>" from plugin "<plugin>": invalid headers: <serde error>`.
+These become the provider's request headers (see section 2).
+
+### 1.6 limits
+
+`limits` must deserialize as `ProviderLimits`
+(`crates/pa-core/src/models/custom.rs:138`), else
+`Provider fact "<name>" from plugin "<plugin>": invalid limits: <serde error>`.
+
+```rust
+pub struct ProviderLimits {
+    #[serde(alias = "contextWindow")]
+    pub context: Option<u64>,
+    #[serde(alias = "max_tokens")]
+    pub max_tokens: Option<u64>,
+}
+```
+
+Wire keys are `context` (alias `contextWindow`) and `maxTokens` (alias
+`max_tokens`). Both are optional; they cap projected catalog metadata (see
+section 3).
+
+### 1.7 defaults
+
+`defaults` must deserialize as `ModelDefinition`
+(`crates/pa-core/src/models/custom.rs:106`), else
+`Provider fact "<name>" from plugin "<plugin>": invalid defaults: <serde error>`.
+
+`ModelDefinition` fields (camelCase wire names):
+`id`, `name`, `api`, `baseUrl`, `reasoning`, `thinkingLevelMap`, `input`,
+`cost` (`input`/`output`/`cacheRead`/`cacheWrite` per-million rates),
+`contextWindow`, `maxTokens`, `headers`, `compat`.
+
+`fact_default_definition` (`catalog_sources.rs:88`) fills a default model shape
+used for discovered (and explicit) models:
+
+- `id` is forced to `""` (the id comes from discovery or the explicit model),
+- `contextWindow` = the fact's `defaults.contextWindow`, else
+  `limits.context`, else `32768`,
+- `maxTokens` = the fact's `defaults.maxTokens`, else `limits.maxTokens`,
+  else `8192`,
+- `input` defaults to `["text"]`,
+- `reasoning` defaults to `false`,
+- `cost` defaults to the all-zero `ModelCostConfig` (per-million rates `0`),
+- `api`, `baseUrl`, `headers` are forced to `None` (discovery defaults describe
+  model limits, never a transport; the transport comes from `url`/`protocol`).
+
+Because `maxTokens` is always filled (`Some(...)`), the projected default model
+is always `max_tokens_explicit = true` — the fact-provided default is treated
+as configuration, not a catalog guess.
+
+### 1.8 models (in extra)
+
+`models` is read from `extra` by `fact_models` (`catalog_sources.rs:129`). It
+must deserialize as `Vec<ModelDefinition>` (else the same "invalid models"
+error shape), and must not be empty (an empty list is treated as absent).
+Every entry must have a non-empty `id`, else
+`Provider fact "<name>" from plugin "<plugin>": a model needs an id`.
+
+Each explicit model inherits the fact defaults where it leaves a field unset:
+`contextWindow`, `maxTokens`, `reasoning`, `input`, `cost` fall back to the
+fact default shape. The transport (`api`, `baseUrl`, `headers`) comes from the
+provider config, not the model.
+
+## 2. Fact -> ProviderConfig mapping
+
+`provider_config_from_fact` (`catalog_sources.rs:167`) produces a
+`ProviderConfig` (`crates/pa-core/src/models/custom.rs:147`):
+
+| ProviderConfig field | from the fact |
+| --- | --- |
+| `name` | `Some(fact.name)` |
+| `base_url` | `Some(url)` (validated) |
+| `api_key` | the resolved auth string, or `None` |
+| `api` | `Some(<wire api>)` from `protocol_route` |
+| `headers` | parsed `headers` map |
+| `compat` | `{"sendAuthorization": false}` when keyless, else `None` |
+| `auth_header` | `None` |
+| `models` | parsed explicit models (filled), or `None` when omitted |
+| `model_overrides` | `None` |
+| `discovery` | `Some(DiscoveryConfig { format, url: None, api_key: None, headers: None, defaults: Some(<default model shape>) })` |
+| `keyless` | `true`/`false` from `auth` |
+| `limits` | parsed `limits` |
+
+`merge_provider_facts` (`catalog_sources.rs:283`) then folds each fact into the
+`CustomModelsResult` that already holds `models.json`:
+
+- A fact named after a builtin provider id is a hard error
+  (`Provider fact "<name>" from plugin "<plugin>" collides with a builtin
+  provider id`) and that fact is skipped. The builtin ids are the seven in
+  `crates/pa-core/src/models/mod.rs:5`:
+  `openai`, `openrouter`, `anthropic`, `google`, `openai-codex`,
+  `ollama-cloud`, `prime-inference`.
+- Otherwise `result.providers.insert(fact.name, config)` **overwrites** any
+  `models.json` provider with the same name: a fact is authoritative for its
+  provider id, and its config replaces the models.json config wholesale.
+- Each explicit fact model is projected with `model_from_definition` and
+  **replaces** any `models.json` model with the same `(provider, id)`, or is
+  appended if new. Precedence: fact models > models.json models; fact provider
+  config > models.json provider config; builtins are never touched.
+- Two plugins declaring the same fact `name` are not rejected here: the fact
+  pass (`ManifestCatalog::load`) appends facts in plugin-name order, and the
+  later plugin's `providers.insert` wins for the provider config while both
+  plugins' explicit models are merged (later model of the same id wins). There
+  is no cross-plugin duplicate-provider error at the fact layer.
+
+`install_provider_request_configs` (`catalog_sources.rs:323`) then installs a
+`ProviderRequestConfig` per provider (`api_key`, `headers`, `auth_header`,
+`keyless`) plus per-model request headers for explicit models.
+
+## 3. Dynamic discovery (models omitted)
+
+When `models` is omitted (or empty), the fact still produces a
+`ProviderConfig.discovery = Some(...)` and therefore a `ResolvedSource` in
+`catalog_inputs` (`catalog_sources.rs:351`). The discovery endpoint is derived
+from the transport base URL by `CatalogFormat::discovery_url`
+(`crates/pa-models/src/discovery.rs:33`):
+
+- the base path is trimmed of trailing `/`,
+- `OpenAi`, `OpenRouter`, `Google`, `PrimeInference`,
+  `PrimeInferencePrivate` append `/models`;
+- `Anthropic` produces `<base>/v1/models` (it appends `/v1/models` when the
+  base does not already end in `/v1`, and `/models` when it does);
+- `Codex` strips a trailing `/responses`, then appends `/codex/models` unless
+  the base already ends in `/codex` (in which case `/models`), and always
+  appends `?client_version=0.159.0`;
+- `Ollama` strips a trailing `/v1` and uses the remainder (no `/models`
+  suffix);
+- `Google` additionally appends `?pageSize=1000`.
+
+For the canonical llama-swap fact
+(`url = "http://127.0.0.1:8080/v1"`, `protocol = "openai"`, `auth = "none"`)
+this yields exactly `http://127.0.0.1:8080/v1/models`, format `OpenAi`.
+
+The source carries `UnknownModelPolicy::ConfiguredDefaults { model }`
+(`catalog_sources.rs` builds it from `discovery.defaults`), where `model` is
+the fact default shape projected by `model_from_definition`:
+
+- `api` = `openai-completions`, `base_url` = the fact url,
+- `context_window` = 32768, `max_tokens` = 8192 (unless the fact's
+  `defaults`/`limits` override them),
+- `input` = `["text"]`, `reasoning` = false, cost all zero,
+- `max_tokens_explicit` = true (the default is configured).
+
+Unknown ids admitted by discovery are projected onto this template
+(`crates/pa-models/src/discovery.rs:836` `project`). For an OpenAI `/v1/models`
+payload `normalize_rows` (`discovery.rs:599`) keeps only the `id` per row (the
+`OpenAi` arm of `normalize_rows` adds nothing), so every discovered id inherits
+the full configured default shape.
+
+### When discovery fetches
+
+- `wv model list [search]` -> `crates/pa-cli/src/list_models.rs:24`
+  `registry.refresh_available_models()`.
+- `refresh_available_models` (`registry.rs:663`) uses
+  `RefreshPolicy::IfStale` -> `update_catalog` ->
+  `pa_models::ModelCatalog::refresh` -> `ProviderCatalog::refresh`
+  (`discovery.rs`).
+- Session startup fires a forced `RefreshPolicy::Force` refresh
+  (`crates/pa-core/src/models/catalog_chain.rs:78` `startup_refresh`), and the
+  daemon schedules an hourly refresh (`spawn_hourly_refresh`,
+  `catalog_chain.rs:100`). Picker-open keeps the stale gate.
+
+`update_catalog` (`crates/pa-core/src/models/registry/catalog_refresh.rs:13`)
+calls `prepare_catalog(is_offline_mode_enabled())`; the synchronous
+`load_models()` path calls `prepare_catalog(true)` and only reads last-good
+caches/bundled/compiled data — never the network.
+
+### Cache location and staleness
+
+The catalog owner is created per models dir by `catalog_for`
+(`crates/pa-core/src/models/catalog_chain.rs`); `models_dir` is
+`<models.json parent>/models` (i.e. `<agent-dir>/models` beside
+`models.json`). Each discovery source gets a per-source file
+`models/discovery-<sha256(url,provider,format,url)>.v1.json` (identity digest in
+`crates/pa-models/src/discovery.rs` `ResolvedSource::identity`), plus a `.lock`
+sidecar.
+
+Staleness is one hour (`CATALOG_REFRESH_INTERVAL_MS = 60 * 60_000` in
+`crates/pa-models/src/lib.rs:34`). `RefreshPolicy::IfStale` skips a source whose
+`checkedAt` is within the hour (`catalog_sources` -> `CatalogCache::refresh_report`,
+`crates/pa-models/src/cache.rs:505`); `Force` (startup, auth change) bypasses
+the gate.
+
+### Limits after projection, and max_tokens_explicit
+
+After the snapshot is accepted, `apply_provider_limits`
+(`crates/pa-core/src/models/registry.rs:524`) walks every model whose provider
+was materialized by a fact and clamps `context_window = min(context, limit)`
+and `max_tokens = min(max_tokens, limit)`, then sets
+`max_tokens_explicit = true`. The flag matters because
+`default_request_max_tokens` (`crates/pa-ai/src/providers/simple_options.rs:22`)
+passes an explicitly-configured ceiling through uncapped, while a catalog value
+is capped at `REQUEST_MAX_TOKENS_CAP` (32000). The fact's limits/defaults are
+configuration, so the flag is set to avoid silently re-capping them.
+
+### Fetch failure
+
+Discovery fetch failures are credential-free `CatalogRefreshError` categories
+(`crates/pa-models/src/cache.rs`): invalid JSON/payload, HTTP status, request
+failure, persistence failure. The cache keeps the last-good snapshot
+(`keep_last_good`), so a failed refresh still serves the previous validated
+metadata; if there was never a good snapshot, the source contributes no models
+(the fact's explicit `models`, if any, remain, and the fact default is used only
+for admitted discovered ids). There is no bundled/compiled fallback specific to
+a fact provider; the failure surfaces as a `ModelRefreshSourceResult` with a
+non-`Updated` status in the `ModelRefreshReport` returned by `update_catalog`,
+and `wv model list` prints nothing extra — a provider whose source has no
+snapshot simply has no discovered models.
+
+## 4. Scope and trust
+
+- Plugin entries are **global-only**. `merge_scopes`
+  (`crates/pa-core/src/settings/merge.rs:12`) copies the *global* `plugins`
+  map over the merged document (`merged.plugins.clone_from(&global.plugins)`),
+  and removes any project-scope `plugins` (typed or malformed) so a cloned
+  repo's `.weave/agent/settings.json` cannot execute Lua. Project `plugins`
+  entries are dropped at merge.
+- The fact pass evaluates each enabled, file-backed, global plugin in a fresh
+  VM with **no host capabilities**: `runtime::evaluate`
+  (`crates/pa-core/src/plugins/runtime.rs:63`) sets only `null` and the owned
+  `config` global, and `ManifestCatalog::extract` (`manifest.rs:198`) never
+  constructs a `CallScope` (the object that exposes `ctx.call`/`emit`). There is
+  no network adapter. There is no host filesystem adapter either, but this is a
+  trust boundary, not a sandbox: the full *safe* Lua standard library is
+  present (`io`, `os`, `load`, `package`, ...) minus `debug` and `ffi`
+  (`vendor/mlua` `StdLib::ALL_SAFE`), so a fact chunk can itself open files or
+  spawn processes (`os.execute`) within the resource limits. Facts are trusted
+  local plugin code.
+- Resource bounds: 16 MiB Lua memory (`runtime.rs:74`), 1 MiB source
+  (`runtime.rs`), 1 000 000-instruction init budget (`runtime.rs`), 1 MiB
+  total fact data budget and depth 32
+  (`manifest.rs:28-30`, `MAX_PROVIDER_FACT_BYTES` / `MAX_PROVIDER_FACT_DEPTH`).
+- The fact cache is keyed by source bytes and config bytes (SHA-256 digests) in
+  `manifest.rs` `FACT_CACHE`; equal content is never re-evaluated. Disabling or
+  removing a plugin entry removes its facts from the catalog.
+
+## 5. Boundaries and non-goals
+
+Provider facts cannot:
+
+- run Lua HTTP during fact evaluation (no network adapter; see section 4),
+- mutate the runtime registry (facts are read-only data folded once at
+  `prepare_catalog`; there is no fact callback),
+- set per-model dynamic base URLs (transport is per-provider from `url`; a
+  `models` entry's own `baseUrl`/`api` are overridden by the provider config in
+  `model_from_definition`),
+- add arbitrary protocol adapters (the protocol table is fixed in
+  `protocol_route`),
+- override the discovery URL from the fact. `provider_config_from_fact` always
+  builds `DiscoveryConfig.url = None`; `extra.discovery` is **not** honored —
+  the only extra key read is `models`. Discovery is always derived from the
+  transport base via `CatalogFormat::discovery_url`, or, for builtins only, the
+  compiled `catalog.discovery_url_override`. There is no fact-level override.
+- rewrite `models.json` (facts merge into the in-memory result; the file is not
+  written).
+
+If a fact must pin discovery to a non-derived URL, that is not currently
+expressible as a fact; it would require a new field read in
+`provider_config_from_fact`.
+
+## 6. Is this enough for llama-swap?
+
+The fact/discovery half is sufficient. A keyless openai fact with
+`url = "http://127.0.0.1:8080/v1"` and no `models`:
+
+- discovers from `http://127.0.0.1:8080/v1/models` (`CatalogFormat::OpenAi`),
+- projects every discovered id with the configured default shape,
+- routes requests through the native `openai-completions` transport, which
+  posts to `<base>/chat/completions`
+  (`crates/pa-ai/src/providers/openai_completions/stream.rs:632`), and
+- omits the `Authorization` header because the fact sets
+  `compat.sendAuthorization = false`, honored in `build_headers`
+  (`crates/pa-ai/src/providers/openai_completions/params.rs:355`).
+
+There is **no Lua API gap**, but there **is one Rust transport gap** in the
+live inference path. The daemon adapter and compaction executor call
+`pa_ai::stream_simple` (`crates/pa-core/src/session_engine/provider_adapter.rs:276`,
+`compaction_exec.rs:238`), which for `openai-completions` reaches
+`stream_simple_openai_completions`
+(`crates/pa-ai/src/providers/openai_completions/mod.rs:332`). That entry point
+rejects when `api_key` is `None`:
+
+```rust
+let api_key = options
+    .and_then(|options| options.base.api_key.clone())
+    .or_else(|| get_env_api_key(&model.provider));
+let Some(api_key) = api_key else {
+    // ... error_message: Some(format!("No API key for provider: {}", model.provider))
+    // mod.rs:340-364
+};
+```
+
+A keyless fact produces `ResolvedRequestAuth.api_key = None`
+(`registry.rs:711`), and `get_env_api_key("llama-swap")` is `None` (no env
+mapping for unknown providers, `crates/pa-ai/src/env_api_keys.rs:65`), so the
+guard fires with `No API key for provider: llama-swap` before the
+`sendAuthorization`-aware `run_stream` path is reached. `run_stream` itself
+already defaults the key to an empty string
+(`stream.rs:590-594`) and `build_headers` already drops the bearer header when
+`compat.send_authorization` is false, so the fix is confined to the simple
+entry point.
+
+Minimal Rust change (do not apply in this worktree; it is worker (c)'s/its
+owner's call and is recorded here for the review): in
+`stream_simple_openai_completions`, allow an empty key only when the model's
+compat suppresses authorization, mirroring `run_stream`:
+
+```rust
+let api_key = options
+    .and_then(|options| options.base.api_key.clone())
+    .or_else(|| get_env_api_key(&model.provider));
+let api_key = match api_key {
+    Some(api_key) => api_key,
+    None if !get_compat(model).send_authorization => String::new(),
+    None => {
+        // existing error return ...
+    }
+};
+let base = build_base_options(model, options, Some(&api_key));
+```
+
+`get_compat` is already in the same module (`mod.rs:199`). With that one change,
+the keyless openai fact routes `/v1/chat/completions` natively with no bearer
+header.
+
+## 7. Minimal fact + settings + install
+
+`~/.weave/agent/plugins/llama-swap.lua`:
+
+```lua
+return {
+  providers = {
+    {
+      name = "llama-swap",
+      url = config.base_url or "http://127.0.0.1:8080/v1",
+      protocol = "openai",
+      auth = "none",
+      defaults = {
+        reasoning = false,
+        input = { "text" },
+        contextWindow = 131072,
+        maxTokens = 8192,
+      },
+      limits = {
+        context = 131072,
+        maxTokens = 8192,
+      },
+    },
+  },
+}
+```
+
+`~/.weave/agent/settings.json` (add or merge the `plugins` key; plugin
+declaration names may not contain hyphens):
+
+```json
+{
+  "plugins": {
+    "llama_swap": {
+      "enabled": true,
+      "path": "plugins/llama-swap.lua",
+      "config": { "base_url": "http://127.0.0.1:8080/v1" }
+    }
+  }
+}
+```
+
+Install:
+
+1. Write the Lua chunk to `~/.weave/agent/plugins/llama-swap.lua`.
+2. Add the `plugins` entry above to `~/.weave/agent/settings.json`.
+3. Restart the daemon (or reload), then `wv model list llama-swap`.
+
+Relative paths resolve against the agent directory
+(`crates/pa-core/src/plugins/source.rs` `read`), so `plugins/llama-swap.lua`
+resolves to `~/.weave/agent/plugins/llama-swap.lua`. `config.base_url` is the
+plugin entry's `config` object (default `{}`), so the fact degrades to the
+`127.0.0.1:8080` default when the key is absent.
+
+## 8. Field reference table
+
+| fact field | JSON type | required | interpreted by | notes |
+| --- | --- | --- | --- | --- |
+| `name` | string | yes | `ProviderFact::from_fields` | provider id; hyphens allowed via replacement |
+| `url` | string | yes (adapter) | `provider_config_from_fact` | http(s), no creds/fragment |
+| `protocol` | string | yes (adapter) | `protocol_route` | fixed table in section 1.3 |
+| `auth` | string or null | no | `provider_config_from_fact` | `"none"`/null = keyless; empty string rejected |
+| `headers` | string->string object | no | `fact_headers` | provider request headers |
+| `defaults` | ModelDefinition object | no | `fact_default_definition` | default model shape |
+| `limits` | `{context, maxTokens}` | no | `fact_limits` | caps projected metadata |
+| `models` (extra) | ModelDefinition[] | no | `fact_models` | explicit model list; omit to discover |
+
+## 9. Protocol table
+
+See section 1.3; it is the single source of truth for `protocol_route`.
+
+## 10. Deterministic test
+
+`crates/pa-core/src/models/registry/provider_facts_tests.rs` adds
+`a_fact_without_models_yields_an_openai_discovery_source_with_configured_defaults`,
+which builds an agent dir with a model-less keyless openai fact, runs
+`ModelRegistry::create_for_agent_dir` with the in-memory auth helper, calls the
+private `prepare_catalog(true)` path, and asserts the `llama-swap`
+`ResolvedSource` has url `http://127.0.0.1:8080/v1/models`, format `OpenAi`, and
+`UnknownModelPolicy::ConfiguredDefaults` carrying the 32768/8192 text-only
+non-reasoning default. No network.

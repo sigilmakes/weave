@@ -161,3 +161,34 @@ fn a_fact_named_after_a_builtin_provider_is_rejected() {
         "a rejected fact must not mark the builtin provider's models"
     );
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fact_without_models_yields_an_openai_discovery_source_with_configured_defaults() {
+    let dir = agent_dir(
+        r#"return {providers = {
+          {name = "llama-swap", url = "http://127.0.0.1:8080/v1", protocol = "openai",
+           auth = "none", defaults = {reasoning = false}}
+        }}"#,
+    );
+    let mut registry = ModelRegistry::create_for_agent_dir(auth(), dir.path());
+    let (_custom, inputs) = registry.prepare_catalog(true);
+    let source = inputs
+        .sources
+        .iter()
+        .find(|source| source.id == "llama-swap")
+        .expect("the model-less fact produces a discovery source");
+    assert_eq!(source.url, "http://127.0.0.1:8080/v1/models");
+    assert_eq!(source.format, pa_models::CatalogFormat::OpenAi);
+    let pa_models::UnknownModelPolicy::ConfiguredDefaults { model } = &source.unknown_models else {
+        panic!("the source admits unknown ids through configured defaults");
+    };
+    assert_eq!(model.context_window, 32_768);
+    assert_eq!(model.max_tokens, 8_192);
+    assert!(model.max_tokens_explicit);
+    assert_eq!(model.input, vec![pa_types::ai::ModelInput::Text]);
+    assert!(!model.reasoning);
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(model.base_url, "http://127.0.0.1:8080/v1");
+    assert_eq!(model.cost.input.as_f64(), 0.0);
+}
