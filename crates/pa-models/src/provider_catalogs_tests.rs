@@ -443,6 +443,14 @@ async fn ollama_anonymous_fallback_live_multiendpoint_persistence_and_revocation
     let revoked = Arc::new(AtomicBool::new(false));
     let denial = Arc::clone(&revoked);
     let server=Server::start(move |request| {
+        if let Some(path) = request.path.strip_prefix("/library/") {
+            assert_eq!(request.authorization,None,"public rate pages receive no credentials");
+            assert!(
+                matches!(path,"cloud%2fprivate"|"cloud%2fprivate-cloud"),
+                "the id stays one encoded path segment, with its cloud alias: {path}"
+            );
+            return Response::status(404);
+        }
         assert_eq!(request.authorization.as_deref(),Some("bearer ollama-test-key"));
         match request.path.as_str() {
             "/v1/models" if denial.load(Ordering::SeqCst)=>Response::status(403),
@@ -489,7 +497,7 @@ async fn ollama_anonymous_fallback_live_multiendpoint_persistence_and_revocation
     let fresh = server.catalog(dir.path());
     adopt(&fresh, &auth, None);
     assert_eq!(live(&fresh, &auth), expected);
-    assert_eq!(server.count(), 2);
+    assert_eq!(server.count(), 4, "listing, detail, and both rate aliases");
     assert_eq!(
         live(
             &catalog,
@@ -509,7 +517,7 @@ async fn ollama_anonymous_fallback_live_multiendpoint_persistence_and_revocation
     );
     assert_eq!(live(&catalog, &auth), fallback);
     assert_eq!(live(&server.catalog(dir.path()), &auth), fallback);
-    assert_eq!(server.count(), 3);
+    assert_eq!(server.count(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

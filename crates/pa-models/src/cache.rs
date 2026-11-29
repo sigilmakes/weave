@@ -255,7 +255,7 @@ pub struct CatalogCache<T> {
     pub(crate) retain_on_401: bool,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -987,7 +987,7 @@ async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> CatalogRefreshR
 /// is unique per writer (`pid` + an in-process counter): one agent dir is
 /// shared by many processes, and a shared temp path would let concurrent
 /// refreshes truncate each other's temp file and publish a malformed snapshot.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

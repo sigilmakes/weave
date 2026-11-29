@@ -1,0 +1,55 @@
+{
+ "schema": 1,
+ "fetched_at": "2026-11-29T00:00:00Z",
+ "peak_rule": {
+  "timezone": "UTC",
+  "weekdays": [
+   "Mon",
+   "Tue",
+   "Wed",
+   "Thu",
+   "Fri"
+  ],
+  "peak_start_hour": 12,
+  "peak_end_hour": 18,
+  "off_peak": "all other hours on weekdays, and all day on weekends"
+ },
+ "models": {
+  "deepseek-v4.1-flash": {
+   "peak": {
+    "input_usd_per_mtok": 0.3,
+    "cached_input_usd_per_mtok": 0.006,
+    "output_usd_per_mtok": 1.2
+   },
+   "off_peak": {
+    "input_usd_per_mtok": 0.15,
+    "cached_input_usd_per_mtok": 0.003,
+    "output_usd_per_mtok": 0.6
+   }
+  },
+  "deepseek-v4.1-flash:1017": {
+   "peak": {
+    "input_usd_per_mtok": 0.3,
+    "cached_input_usd_per_mtok": 0.006,
+    "output_usd_per_mtok": 1.2
+   },
+   "off_peak": {
+    "input_usd_per_mtok": 0.15,
+    "cached_input_usd_per_mtok": 0.003,
+    "output_usd_per_mtok": 0.6
+   }
+  },
+  "deepseek-v4-flash:0731": {
+   "peak": {
+    "input_usd_per_mtok": 0.44,
+    "cached_input_usd_per_mtok": 0.014,
+    "output_usd_per_mtok": 1.32
+   },
+   "off_peak": {
+    "input_usd_per_mtok": 0.22,
+    "cached_input_usd_per_mtok": 0.007,
+    "output_usd_per_mtok": 0.66
+   }
+  }
+ }
+}

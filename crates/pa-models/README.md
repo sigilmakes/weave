@@ -28,6 +28,13 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 - Refresh: hourly + startup + picker open + auth change; fire-and-forget;
   coalesced per source; a mid-session refresh never retargets the active
   model.
+- Ollama Cloud pricing: published per-model rates from
+  `ollama.com/library/<slug>` and its `-cloud` alias, fetched during catalog
+  refresh, cached per model for 24 hours, and persisted in the discovery
+  metadata so an offline start keeps its costs. Pages with a second schedule
+  provide off-peak as the default; refresh selects the schedule in effect.
+  A model whose page publishes no complete rate triple keeps zero cost and is
+  logged; there is no other cost source.
 
 ## Non-goals
 
@@ -88,7 +95,9 @@ in `pa-core`). The plugins lane must not place its catalog code in `pa-ai`
 Unknown IDs require either explicit configured full defaults or complete provider
 metadata, including input, output, cache-read, and cache-write prices. Missing
 rates do not mean zero. This conservative limit may exclude models whose API
-omits cache prices. Known IDs still accept partial metadata updates.
+omits cache prices. Known IDs still accept partial metadata updates. Ollama
+Cloud is the exception: its published rate page is the only cost source, so a
+model without one is admitted at zero cost rather than dropped.
 
 Discovery snapshots and revocations store only an opaque endpoint identity.
 The actual endpoint, including its query, is used only by the fetch closure.

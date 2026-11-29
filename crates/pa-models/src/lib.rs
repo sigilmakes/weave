@@ -12,6 +12,7 @@ pub mod compat;
 pub mod fetch;
 pub mod offline;
 pub mod ollama_cloud;
+mod ollama_cloud_pricing;
 pub mod pinning;
 pub mod prime_inference;
 mod provider_catalogs;
