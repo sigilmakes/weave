@@ -219,10 +219,10 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(
         &["update"],
         "update [--check] [--nightly|--stable]",
-        "Update to the latest Rust build (uninstalls the TypeScript version)",
+        "Update Weave (a managed install reports its package owner)",
     )
     .options(&[
-        "--check  Print the update channel's latest release vs the running version, without installing",
+        "--check  Report the running version and the update channel, without installing",
         "--force     Reinstall the latest build of the channel",
         "--rollback  Restore the previous version the last update kept",
         "--nightly   Switch updates to the nightly channel (the latest main build)",
@@ -231,15 +231,12 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "--source <url>     The https:// origin recorded as the release's install source (managed installs; required there with --archive)",
     ])
     .description(
-        "Move from the TypeScript version to the Rust port in one step: `wv update` \
-         fetches the update channel's installer (stable: install.sh from the release \
-         download base; nightly: install-beta.sh — never a GitHub raw or workflow URL) \
-         and runs it, which uninstalls the TypeScript version and installs the latest \
-         Rust build; your sessions and configuration (~/.weave/agent) are never touched. \
-         Restart wv after the update to run the new build. This command exists only in \
-         the Rust binary — the TypeScript version does not have it; the move happens \
-         when you run the installer's curl|sh URL or `wv update` (after the Rust install \
-         exists).",
+        "Update Weave from its release channel. Weave ships through Nix: on a \
+         Nix-managed install every form — `--check`, `--nightly`, `--stable`, \
+         `--rollback`, `--archive` — prints the package owner's instruction and \
+         changes nothing (on this fleet: `cd /config && just update-weave`). A \
+         release install keeps updating from the source recorded at install time. \
+         Your sessions and configuration (~/.weave/agent) are never touched.",
     ),
     CommandSpec::new(&["model"], "model list [search]", "Inspect available models"),
     CommandSpec::new(&["model", "list"], "model list [search]", "List available models"),

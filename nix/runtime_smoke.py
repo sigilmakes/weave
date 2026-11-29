@@ -32,8 +32,6 @@ def smoke(binary: Path, version: str) -> None:
             "PRIME_AGENT_KERNEL_VENV": str(home / "kernel"),
             "RLM_SESSION_DIR": str(home / "artifacts"),
             "DO_NOT_TRACK": "1", "PRIME_AGENT_TELEMETRY": "0", "PI_SKIP_VERSION_CHECK": "1",
-            "PRIME_AGENT_RUST_INSTALLER_URL": "http://127.0.0.1:9/installer",
-            "PRIME_AGENT_DOWNLOAD_BASE_URL": "http://127.0.0.1:9/releases",
         }
 
         def run(args: list[str]) -> str:
@@ -51,7 +49,7 @@ def smoke(binary: Path, version: str) -> None:
             [str(binary), "update", "--check"], cwd=home, env=env,
             text=True, capture_output=True, timeout=15, check=False,
         )
-        assert refusal.returncode == 75 and "just update-prime" in refusal.stdout, (
+        assert refusal.returncode == 75 and "just update-weave" in refusal.stdout, (
             "Nix installation must refuse self-update before any upstream access", refusal
         )
         run(["mcp", "add", "offline", "--", "fixture-command"])

@@ -64,7 +64,7 @@ Commands:
   shutdown  Stop every agent and background service
   mcp       Manage user MCP servers
   package   Manage capability packages
-  update    Update to the latest Rust build (uninstalls the TypeScript version)
+  update    Update Weave (a managed install reports its package owner)
   model     Inspect available models
   session   Manage saved sessions
   config    Configure package resources

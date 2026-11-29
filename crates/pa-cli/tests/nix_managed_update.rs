@@ -1,9 +1,8 @@
-//! Nix owns installation and rollback. Refuse before any installer I/O.
+//! Nix owns installation and rollback. Every update form refuses before any
+//! I/O.
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
 use pa_test_scratch::Command;
-
-use pa_core::update::installer::{run_bundled_installer, run_installer_from, InstallerOutput};
 
 struct RestoreOwner(Option<std::ffi::OsString>);
 
@@ -19,35 +18,13 @@ impl Drop for RestoreOwner {
 
 // This integration test executable has one test: its process-local ownership
 // marker cannot race another test. Subprocesses receive an environment allowlist.
-#[tokio::test]
 #[pa_test_scratch::pa_test]
-async fn nix_ownership_blocks_cli_and_both_direct_installer_boundaries() {
+#[test]
+fn nix_ownership_refuses_every_update_form_without_side_effects() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let restore = RestoreOwner(std::env::var_os("PRIME_AGENT_INSTALL_MANAGED_BY"));
     std::env::set_var("PRIME_AGENT_INSTALL_MANAGED_BY", "nix");
-    let error = run_installer_from(
-        "http://127.0.0.1:9/not-an-installer",
-        &root.join("prefix"),
-        None,
-        InstallerOutput::Capture,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        error.message.contains("cd /config && just update-prime"),
-        "{error:?}"
-    );
-    let error = run_bundled_installer(&root.join("prefix"), &["--rollback".as_ref()])
-        .await
-        .unwrap_err();
-    assert!(error.message.contains("managed by Nix"), "{error:?}");
-    assert!(
-        !root.join("prefix").exists(),
-        "installer wrote before refusal"
-    );
-    drop(restore);
-
     for arguments in [
         vec!["update"],
         vec!["update", "--check"],
@@ -75,14 +52,6 @@ async fn nix_ownership_blocks_cli_and_both_direct_installer_boundaries() {
             .env("PRIME_AGENT_KERNEL_VENV", root.join("kernel"))
             .env("RLM_SESSION_DIR", root.join("artifacts"))
             .env("PRIME_AGENT_INSTALL_MANAGED_BY", "nix")
-            .env(
-                "PRIME_AGENT_RUST_INSTALLER_URL",
-                "http://127.0.0.1:9/installer",
-            )
-            .env(
-                "PRIME_AGENT_DOWNLOAD_BASE_URL",
-                "http://127.0.0.1:9/releases",
-            )
             .env("PRIME_AGENT_RUST_PREFIX", root.join("prefix"))
             .env("DO_NOT_TRACK", "1")
             .env("PI_SKIP_VERSION_CHECK", "1")
@@ -90,8 +59,9 @@ async fn nix_ownership_blocks_cli_and_both_direct_installer_boundaries() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(75), "{arguments:?}: {output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("just update-prime"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("just update-weave"));
     }
+    drop(restore);
     for path in ["prefix", "kernel", "sessions", "artifacts"] {
         assert!(!root.join(path).exists(), "unexpected side effects: {path}");
     }

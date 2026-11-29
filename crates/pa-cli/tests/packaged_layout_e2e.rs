@@ -330,63 +330,6 @@ fn packaged_binary_reports_manifest_version() {
     );
 }
 
-/// A missing sidecar (broken install) surfaces the actionable failure, not a raw uv/pip error.
-#[pa_test_scratch::pa_test]
-#[test]
-fn missing_sidecar_reports_actionable_bootstrap_error() {
-    let _guard = serial_lock();
-    let dir = tempfile::TempDir::new().expect("stage dir");
-    let staged = dir.path();
-    stage_packaged_layout(staged, false);
-    let box_ = sandbox();
-    let output = box_
-        .command(staged)
-        .arg("--prime-agent-bootstrap")
-        // No uv anywhere the bootstrap looks (PATH and ~/.local/bin under
-        // the sandboxed HOME): the failure is the resolution error.
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .expect("run packaged binary");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Failed to set up the Python kernel runtime"),
-        "TS bootstrap failure text missing: {stderr}"
-    );
-    assert!(
-        stderr.contains("prime-agent-runtime directory was not found"),
-        "missing-sidecar hint missing: {stderr}"
-    );
-    assert!(
-        stderr.contains(staged.to_string_lossy().as_ref()),
-        "the hint must name the executable directory: {stderr}"
-    );
-}
-
-/// A `PRIME_AGENT_KERNEL_PYTHON` that lacks the runtime reports the TS override error.
-#[pa_test_scratch::pa_test]
-#[test]
-fn invalid_kernel_python_override_reports_ts_error() {
-    let _guard = serial_lock();
-    let dir = tempfile::TempDir::new().expect("stage dir");
-    let staged = dir.path();
-    stage_packaged_layout(staged, false);
-    let box_ = sandbox();
-    let bogus = box_.home.path().join("not-a-kernel-python");
-    let output = box_
-        .command(staged)
-        .arg("--prime-agent-bootstrap")
-        .env("PRIME_AGENT_KERNEL_PYTHON", &bogus)
-        .output()
-        .expect("run packaged binary");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("PRIME_AGENT_KERNEL_PYTHON points to a Python missing"),
-        "TS override error missing: {stderr}"
-    );
-}
-
 /// The staged manifest version the hostile-env regression pins (the decoy can never win).
 const HOSTILE_STAGED_VERSION: &str = "9.8.7-hostile";
 
@@ -405,37 +348,13 @@ fn hostile_child_assertions(staged: &Path) {
         .output()
         .expect("run packaged binary");
     assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         HOSTILE_STAGED_VERSION,
-        "the hostile PI_PACKAGE_DIR must not win: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "the hostile PI_PACKAGE_DIR must not win: {stderr}"
     );
 
-    let output = box_
-        .command(staged)
-        .arg("--prime-agent-bootstrap")
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .expect("run packaged binary");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Failed to set up the Python kernel runtime"),
-        "TS bootstrap failure text missing: {stderr}"
-    );
-    assert!(
-        stderr.contains("prime-agent-runtime directory was not found"),
-        "missing-sidecar hint missing: {stderr}"
-    );
-    assert!(
-        stderr.contains(staged.to_string_lossy().as_ref()),
-        "the hint must name the staged dir: {stderr}"
-    );
-    assert!(
-        !stderr.contains("PRIME_AGENT_KERNEL_PYTHON points to"),
-        "the hostile kernel-python override leaked into the packaged layout: {stderr}"
-    );
     if let Some(package_decoy) = std::env::var_os("PI_PACKAGE_DIR") {
         assert!(
             !stderr.contains(Path::new(&package_decoy).to_string_lossy().as_ref()),
@@ -956,44 +875,18 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// Heavy (network + uv): the packaged sidecar bootstraps a fresh kernel
-/// venv and boots a session: `cargo test -p pa-cli --test packaged_layout_e2e -- --ignored`
+/// Heavy (network + uv): a session on the packaged layout bootstraps a fresh
+/// kernel venv from the exe-adjacent sidecar and boots it.
+/// `cargo test -p pa-cli --test packaged_layout_e2e -- --ignored`
 #[pa_test_scratch::pa_test]
 #[test]
 #[ignore = "network + uv bootstrap (~minutes); the lane verifier runs it explicitly"]
-fn bootstrap_kernel_venv_from_packaged_sidecar() {
+fn packaged_sidecar_bootstraps_a_fresh_kernel_venv() {
     let dir = tempfile::TempDir::new().expect("stage dir");
     let staged = dir.path();
     stage_packaged_layout(staged, true);
     let box_ = sandbox();
     let venv = box_.home.path().join("kernel-venv");
-
-    // --prime-agent-bootstrap builds the venv from the exe-adjacent sidecar.
-    let output = box_
-        .command(staged)
-        .arg("--prime-agent-bootstrap")
-        .env("PRIME_AGENT_KERNEL_VENV", &venv)
-        .output()
-        .expect("run packaged binary");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "bootstrap failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("kernel python:"),
-        "bootstrap stdout: {stdout}"
-    );
-    // The venv layout the product's bootstrap creates: `bin/python` on
-    // unix, `Scripts\python.exe` on Windows.
-    let venv_python = if cfg!(windows) {
-        venv.join("Scripts").join("python.exe")
-    } else {
-        venv.join("bin").join("python")
-    };
-    assert!(venv_python.exists(), "kernel venv python missing");
 
     // A session boots on the fresh venv, without any kernel override.
     let receipt = box_.home.path().join("kernel-receipt.json");
@@ -1014,4 +907,12 @@ fn bootstrap_kernel_venv_from_packaged_sidecar() {
         serde_json::Value::Bool(true),
         "receipt: {payload}"
     );
+    // The venv layout the product's bootstrap creates beside the sidecar:
+    // `bin/python` on unix, `Scripts\python.exe` on Windows.
+    let venv_python = if cfg!(windows) {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    };
+    assert!(venv_python.exists(), "kernel venv python missing");
 }

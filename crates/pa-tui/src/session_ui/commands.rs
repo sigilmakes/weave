@@ -471,16 +471,13 @@ impl SessionUi {
                     view,
                 );
             }
-            // `/update` (the TS->Rust migration path): the confirm, then
-            // the download+install runs OUT-OF-BAND (a background task —
-            // the TUI stays mounted, the daemon keeps running, and the
-            // update replaces only the on-disk binary, so the new build
-            // takes effect on restart and nothing here blocks or tears
-            // down; there is no busy guard to keep). The confirm carries
-            // the preserve invariant: the update uninstalls the
-            // TypeScript version and installs the latest Rust build;
-            // sessions and configuration (~/.weave/agent) are never
-            // touched.
+            // `/update`: the confirm, then the run OUT-OF-BAND (a
+            // background task — the TUI stays mounted, the daemon keeps
+            // running, and a completed update replaces only the on-disk
+            // binary, so the new build takes effect on restart and nothing
+            // here blocks or tears down; there is no busy guard to keep).
+            // The confirm carries the preserve invariant: sessions and
+            // configuration (~/.weave/agent) are never touched.
             "update" => {
                 if !resolved.args.trim().is_empty() {
                     view.editor.set_text(text);
@@ -500,7 +497,7 @@ impl SessionUi {
                 // confirm renders each line truncated, never wrapped).
                 view.confirm = Some(crate::confirm::ConfirmPanel::yes_no(
                     "Update Weave",
-                    "Update uninstalls the TypeScript version and installs the latest Rust build;\nyour sessions and configuration (~/.weave/agent) are never touched.\n\nThe update runs in the background — restart wv after it\nfinishes to run the new build.",
+                    "A Nix-managed install reports its package owner instead of updating;\nyour sessions and configuration (~/.weave/agent) are never touched.\n\nThe update runs in the background — restart wv after it\nfinishes to run the new build.",
                 ));
                 self.pending_confirm = Some(PendingConfirm::Update);
                 self.dirty = true;

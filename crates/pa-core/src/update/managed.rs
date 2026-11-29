@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-const NIX_INSTRUCTION: &str = "Weave is managed by Nix. Run `cd /config && just update-prime`, then review and deploy the source pin through /config. Self-update and rollback are disabled.";
+const NIX_INSTRUCTION: &str = "Weave is managed by Nix. Run `cd /config && just update-weave`, then review and deploy the source pin through /config. Self-update and rollback are disabled.";
 
-/// Explain why mutation through the upstream installer is forbidden.
-/// Both client surfaces and installer boundaries consult this before any I/O.
+/// Explain why self-update is forbidden on a package-managed install.
+/// Both client surfaces consult this before any I/O.
 #[must_use]
 pub fn self_update_refusal() -> Option<&'static str> {
     refusal(

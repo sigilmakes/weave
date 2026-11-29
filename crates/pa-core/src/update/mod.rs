@@ -3,13 +3,10 @@
 //! managed install-root layout, and candidate staging. The coordinator
 //! driver lives in pa-cli; everything here is the mechanism it drives, kept
 //! daemon-free so pa-core stays the shared client/service layer. The
-//! `installer` module is the other update body: the installer-takeover
-//! funnel `wv update` and the TUI's `/update` run — the update
-//! channel's installer (never a GitHub raw or workflow URL) owns the whole
-//! move, exec'd through the trusted absolute `/bin/sh` (never a
-//! `PATH`-resolved interpreter), kept beside the staged flow the
-//! `package update` self target still serves. The `homebrew` detector
-//! lets CLI and TUI refuse package-manager installs before that funnel.
+//! `installer` module answers only where a portable install lives: the
+//! payload path and its `share/weave/.weave-install` marker, so the update
+//! surfaces can name the install's owner. The `homebrew` detector lets the
+//! CLI and TUI refuse a package-manager install before any planning.
 
 pub mod download;
 pub mod homebrew;
