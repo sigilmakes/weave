@@ -438,6 +438,55 @@ async fn source_filtering_default_status_and_local_apply_are_credential_free_and
     assert_eq!(server.count(), 2);
 }
 
+/// The shipped snapshot is the source: the aggregate sources a released
+/// build has no endpoint for report as unconfigured instead of fetching.
+#[tokio::test]
+async fn the_bundled_snapshot_is_the_source_and_aggregate_refresh_is_a_no_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = crate::transports::compiled_models()
+        .iter()
+        .find(|model| model.provider == "anthropic")
+        .cloned()
+        .unwrap();
+    std::fs::write(
+        dir.path().join(crate::bundled::PACKAGED_MODEL_CATALOG_FILE),
+        json!({"schemaVersion": 1, "models": [{
+            "id": "bundled-a", "name": "bundled-a",
+            "api": template.api, "provider": template.provider,
+            "baseUrl": template.base_url, "reasoning": false, "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 128_000, "maxTokens": 4_096,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let catalog = ModelCatalog::with_bundled_dir(Some(dir.path().into()), Some(dir.path().into()));
+    let publication = catalog
+        .refresh(
+            &CatalogInputs::default(),
+            &RefreshRequest {
+                policy: RefreshPolicy::Force,
+                sources: Some(vec!["curated".into(), "default".into()]),
+            },
+        )
+        .await;
+    assert_eq!(
+        publication.sources,
+        vec![
+            result("curated", Status::Skipped, Some(Reason::Unconfigured), None),
+            result("default", Status::Skipped, Some(Reason::Unconfigured), None)
+        ]
+    );
+    assert!(
+        publication
+            .snapshot
+            .models
+            .iter()
+            .any(|model| model.id == "bundled-a"),
+        "the shipped snapshot stays the baseline"
+    );
+}
+
 #[tokio::test]
 async fn ollama_anonymous_fallback_live_multiendpoint_persistence_and_revocation() {
     let revoked = Arc::new(AtomicBool::new(false));

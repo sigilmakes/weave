@@ -326,7 +326,7 @@ Projection order is **per field**, not another configuration precedence layer:
 Within the explicit override tier #65's distribution/user/project precedence
 remains unchanged. Trusted seeds overlay the baseline; the table then governs
 discovery projection and reapplies explicit field choices. Baseline fallback is
-validated curated cache, bundled snapshot, shipped offline data, as #65 states.
+the bundled snapshot, then shipped offline data, as #65 states.
 Keep each field's source and whether it was explicitly authored. Do not write
 the effective object back into any config file. Cache stores normalized remote
 metadata and provenance, never a fully resolved route/model that can become an
@@ -419,9 +419,10 @@ or mcpCatalogSources surfaces. Neither MCP discovery nor configuration activates
 a plugin or registers an inference provider. No remote row starts a process or
 creates a connection automatically.
 
-`MCP_SERVICE_CATALOG_URL` still exists in `crates/pa-models/src/fetch.rs:12-14`,
-but it is not authority to restore the retired service directory. Do not add a
-catalogs.mcpServices setting, fetch that URL, or create a service-directory cache.
+The bundled `mcp-services.bundled.json` snapshot still ships, but it is not
+authority to restore the retired service directory. Do not add a
+catalogs.mcpServices setting, fetch a service-directory URL, or create a
+service-directory cache.
 A future service directory needs a separate product decision and migration.
 
 Current MCP evidence: `crates/pa-core/src/mcp/mod.rs:649-749` builds the

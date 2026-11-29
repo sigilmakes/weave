@@ -250,7 +250,7 @@ async fn live_scope_keyed_cache_merges_over_the_compiled_prime_inference_models(
         Arc::new(pa_models::ModelCatalog::with_discovery_urls(
             Some(dir.path().join("models")),
             None,
-            pa_models::fetch::MODEL_CATALOG_URL,
+            "http://127.0.0.1:1/catalog",
             super::super::prime_inference::PRIME_INFERENCE_BASE_URL,
             &std::collections::HashMap::from([("prime-inference".to_string(), url.clone())]),
             pa_models::ollama_cloud::BASE_URL,

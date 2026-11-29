@@ -311,8 +311,8 @@ choices explicit removes the hidden dependence on a representative model.
 Do not claim that a successful request is retried today in this order.
 
 The independent catalog-source fallback in `pa-models/src/chain.rs::baseline`
-also remains explicit: validated last-good curated cache, then packaged bundled
-snapshot, then the shipped offline definitions replacing compiled Rust. Trusted
+also remains explicit: the packaged bundled snapshot, then the shipped offline
+definitions replacing compiled Rust. Trusted
 local seeds overlay that baseline, then scoped discovery metadata is projected.
 An unavailable remote route never deletes an offline model's local binding.
 Generated data must reproduce all current `(provider, model ID, api, baseUrl)`
@@ -407,7 +407,7 @@ the Codex format still require complete authored discovery defaults and remain k
 them.
 
 Discovery publication is all-or-nothing. Offline operation, malformed payloads, HTTP 400 and a
-Codex HTTP 401 retain the same-scope last-good snapshot; if none exists, the curated, bundled and
+Codex HTTP 401 retain the same-scope last-good snapshot; if none exists, the bundled and
 compiled baselines remain available. No partial response replaces them. Other authenticated
 formats retain their existing authorization-revocation rules.
 
@@ -477,10 +477,11 @@ that data shape; its existing code constants remain authoritative for now.
 
 `catalogs` exists only in distribution and user layers. Strict readers reject it
 in projects and extension records, including disabled ones.
-`catalogs.models.url` comes from `pa-models/src/fetch.rs::MODEL_CATALOG_URL`;
-`catalogs.defaultModel.url` comes from
-`provider_catalogs.rs::DEFAULT_MODEL_CATALOG_URL`. Both require HTTPS URL and
-explicit enabled boolean in distribution data; neither carries provider secrets.
+`catalogs.models.url` and `catalogs.defaultModel.url` have no built-in
+endpoint: the shipped `catalog/` snapshots are the source, so an aggregate
+refresh without an explicit distribution URL reports as unconfigured. Both
+require HTTPS URL and explicit enabled boolean in distribution data; neither
+carries provider secrets.
 Keep the existing `CATALOG_REFRESH_INTERVAL_MS`. Plugin/MCP catalog URLs remain
 with their tool-integration owner, not this inference configuration schema.
 
@@ -845,7 +846,7 @@ refer to inspected code, not proposed interfaces.
 | `pa-core/src/models/mod.rs::BUILTIN_PROVIDER_IDS`; `models/registry/catalog_sources.rs::builtin_format`, `source_template` | Derive provider membership and discovery selections from validated provider data. Retain format parsers and credential-scope checks. A new ID must not require editing a Rust match or allowlist. |
 | `pa-core/src/models/resolver.rs::default_model_per_provider`, `PRIME_INFERENCE_DEFAULT_MODEL_ID` | Move named provider defaults into provider data; retain selection logic. |
 | `pa-core/src/models/registry.rs::xai_subscription_model`, `xai_subscription_thinking_map` | Keep the subscription endpoint constant, named thinking maps, conditional transformation and all-null unknown-model fallback in Rust in version 1. A later ticket must design a data representation before moving them. |
-| `pa-models/src/fetch.rs::MODEL_CATALOG_URL`; `provider_catalogs.rs::DEFAULT_MODEL_CATALOG_URL`; `ollama_cloud.rs::BASE_URL`; `prime_inference.rs::PRIME_INFERENCE_BASE_URL` | Move distribution endpoints into configuration. Keep payload validators, URL derivation, pagination, native detail fetching, and refresh orchestration. |
+| `pa-models/src/ollama_cloud.rs::BASE_URL`; `prime_inference.rs::PRIME_INFERENCE_BASE_URL` | Move distribution endpoints into configuration. Keep payload validators, URL derivation, pagination, native detail fetching, and refresh orchestration. |
 | `pa-core/src/settings/manager.rs` getters and default constants; `settings/interactive_settings.rs` | Move policy defaults into `config/defaults.json`; retain validation, setters, locking, and decisions driven by those values. |
 | `pa-core/src/models/custom.rs::model_from_definition`; `models/registry/catalog_sources.rs::fact_default_definition` | Remove hidden provider/model default numbers from materialization. Require explicit data defaults or complete model metadata. |
 | `pa-models/src/chain.rs::with_bundled_dir` reads `OLLAMA_API_BASE`; `pa-core/src/auth/prime_inference.rs::resolve_prime_inference_auth_config` reads `PRIME_AGENT_INFERENCE_API_BASE_URL` and `PRIME_AGENT_INFERENCE_FRONTEND_URL` | Stop reading endpoint overrides here. Put inference endpoint in the provider route and public login/API/frontend endpoints in a user-only provider login profile. Refuse the obsolete env overrides with a variable-name-only diagnostic. |

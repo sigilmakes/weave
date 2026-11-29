@@ -367,21 +367,6 @@ def run_lifecycle(binary, timeout=60):
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }],
         }}}))
-        # RPC warms its catalog in the background. Seed the public, validated
-        # last-good cache so this test needs no catalog network and does not use
-        # PI_OFFLINE (which would also disable the reporters under test).
-        models_cache = agent / "models"
-        models_cache.mkdir(mode=0o700)
-        (models_cache / "provider-model-catalog.v1.json").write_text(json.dumps({
-            "url": "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json",
-            "scope": "public", "fetchedAt": int(time.time() * 1000),
-            "payload": {"schemaVersion": 1, "models": [{
-                "id": "gpt-4", "name": "Cache fixture", "provider": "openai",
-                "api": "openai-responses", "baseUrl": "https://api.openai.com/v1",
-                "reasoning": False, "input": ["text"], "contextWindow": 8192, "maxTokens": 8192,
-                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            }]},
-        }))
         outbox = agent / "agent-traces-outbox"
         outbox.mkdir(mode=0o700)
         (outbox / "sentinel.json").write_text(json.dumps({

@@ -463,7 +463,7 @@ mod tests {
             std::sync::Arc::new(pa_models::ModelCatalog::with_discovery_urls(
                 Some(dir.path().join("models")),
                 None,
-                pa_models::fetch::MODEL_CATALOG_URL,
+                "http://127.0.0.1:1/catalog",
                 pa_models::prime_inference::PRIME_INFERENCE_BASE_URL,
                 &std::collections::HashMap::from([("prime-inference".to_string(), url.clone())]),
                 pa_models::ollama_cloud::BASE_URL,
@@ -523,11 +523,12 @@ mod tests {
         .unwrap();
     }
 
-    /// The catalog-repo child-resolution regression: a fetched entry the compiled fallback lacks
-    /// resolves through the on-disk provider catalog, once its provider is auth-configured.
+    /// The shipped-snapshot child-resolution regression: an entry the compiled
+    /// fallback lacks resolves through the packaged catalog, once its provider
+    /// is auth-configured.
     #[pa_test_scratch::pa_test]
     #[test]
-    fn a_spawned_child_resolves_a_catalog_repo_entry_the_compiled_fallback_lacks() {
+    fn a_spawned_child_resolves_a_bundled_entry_the_compiled_fallback_lacks() {
         const PROBE_ID: &str = "gpt-6-probe";
         assert!(
             !pa_ai::models_generated::get_models("openai-codex")
@@ -553,33 +554,34 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        // The layer-A disk cache the startup refresh writes beside
-        // models.json: one catalog-repo entry riding the compiled
-        // openai-codex transport tuple (the pinning invariant).
+        // The shipped snapshot beside the executable: one entry riding the
+        // compiled openai-codex transport tuple (the pinning invariant).
+        let bundled = dir.path().join("bundled");
+        std::fs::create_dir_all(&bundled).unwrap();
         std::fs::write(
-            dir.path()
-                .join("models")
-                .join("provider-model-catalog.v1.json"),
-            json!({
-                "url": pa_models::fetch::MODEL_CATALOG_URL,
-                "scope": pa_models::cache::PUBLIC_SCOPE,
-                "fetchedAt": 1,
-                "payload": { "schemaVersion": 1, "models": [
-                    {
-                        "id": PROBE_ID, "name": "GPT-6 Probe",
-                        "api": "openai-codex-responses", "provider": "openai-codex",
-                        "baseUrl": "https://chatgpt.com/backend-api",
-                        "reasoning": true,
-                        "thinkingLevelMap": { "minimal": null, "xhigh": "xhigh", "max": "max" },
-                        "input": ["text"],
-                        "cost": { "input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 2.5 },
-                        "contextWindow": 272_000, "maxTokens": 128_000,
-                    }
-                ]}
-            })
+            bundled.join(pa_models::bundled::PACKAGED_MODEL_CATALOG_FILE),
+            json!({ "schemaVersion": 1, "models": [
+                {
+                    "id": PROBE_ID, "name": "GPT-6 Probe",
+                    "api": "openai-codex-responses", "provider": "openai-codex",
+                    "baseUrl": "https://chatgpt.com/backend-api",
+                    "reasoning": true,
+                    "thinkingLevelMap": { "minimal": null, "xhigh": "xhigh", "max": "max" },
+                    "input": ["text"],
+                    "cost": { "input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 2.5 },
+                    "contextWindow": 272_000, "maxTokens": 128_000,
+                }
+            ]})
             .to_string(),
         )
         .unwrap();
+        pa_core::models::install_catalog(
+            &dir.path().join("models.json"),
+            std::sync::Arc::new(pa_models::ModelCatalog::with_bundled_dir(
+                Some(dir.path().join("models")),
+                Some(bundled),
+            )),
+        );
         let selector = format!("openai-codex/{PROBE_ID}");
         let catalog = catalog_models(dir.path());
         let probe = catalog
