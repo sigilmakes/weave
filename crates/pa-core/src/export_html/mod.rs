@@ -202,7 +202,7 @@ mod tests {
             crate::session_log::SessionLog::open(dir, "fixture-session", std::time::Instant::now())
                 .expect("create fixture log");
         for row in [
-            serde_json::json!({"type":"session","id":"sess-1","version":3,"timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}),
+            serde_json::json!({"type":"session","id":"sess-1","version":4,"timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}),
             serde_json::json!({"type":"message","id":"e1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello"}}),
             serde_json::json!({"type":"message","id":"e2","parentId":"e1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi there"}]}}),
         ] {

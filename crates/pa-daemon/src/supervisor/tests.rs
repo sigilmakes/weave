@@ -807,7 +807,7 @@ fn saved_session_rows_publish_the_format_and_what_this_build_can_do_with_it() {
     crate::session_store::log_reader_tests::write_jsonl_fixture(
         &path,
         concat!(
-            r#"{"type":"session","version":4,"id":"newer-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            r#"{"type":"session","version":5,"id":"newer-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
             "\n",
             r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"newer","timestamp":0}}"#,
             "\n",
@@ -815,7 +815,7 @@ fn saved_session_rows_publish_the_format_and_what_this_build_can_do_with_it() {
     );
     let info = crate::session_store::read_session_info(&path).expect("a newer log is still listed");
     let row = saved_session_row(&info);
-    assert_eq!(row["formatVersion"], json!(4));
+    assert_eq!(row["formatVersion"], json!(5));
     assert_eq!(row["readable"], json!(false));
     assert_eq!(row["resumable"], json!(false));
 

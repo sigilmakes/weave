@@ -133,6 +133,18 @@ pub struct RlmChildResult {
 
 // Requests into the host
 
+/// The parent-context shorthand on `rlm.spawn`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpawnContext {
+    /// Today's child: no borrowed prefix.
+    #[default]
+    None,
+    /// The parent's whole current view.
+    Parent,
+    /// The parent's last two turns.
+    Recent,
+}
+
 /// Validated `rlm.spawn` request handed to the child-session host.
 #[derive(Debug, Clone)]
 pub struct RlmSpawnRequest {
@@ -146,6 +158,9 @@ pub struct RlmSpawnRequest {
     /// The parent's in-flight turn request the spawn anchors to (TS
     /// `spawnedByRequestId`): `None` for a spawn outside an active run.
     pub spawned_by_request_id: Option<String>,
+    pub context: SpawnContext,
+    /// The child's first `context_edit` changes, in order.
+    pub overlay: Vec<pa_types::session::ContextChange>,
 }
 
 /// Validated `rlm.create_session` request handed to the host.
@@ -630,7 +645,11 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
 fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmSpawnRequest> {
     const OPERATION: &str = "rlm.spawn";
     let kwargs = kwargs_from_payload(data);
-    reject_unsupported_kwargs(&kwargs, OPERATION, &["name", "model", "thinking"])?;
+    reject_unsupported_kwargs(
+        &kwargs,
+        OPERATION,
+        &["name", "model", "thinking", "context", "overlay"],
+    )?;
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
     let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
     if let Some(name) = &name {
@@ -641,12 +660,21 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
+    let context = parse_spawn_context(&kwargs, OPERATION)?;
+    let overlay = parse_overlay(&kwargs, OPERATION)?;
+    if context == SpawnContext::None && !overlay.is_empty() {
+        anyhow::bail!(
+            "rlm.spawn overlay needs context parent or recent (a child with no borrowed context has nothing to edit)"
+        );
+    }
     Ok(RlmSpawnRequest {
         prompt: prompt.to_string(),
         name,
         model,
         thinking,
         spawned_by_request_id: None,
+        context,
+        overlay,
     })
 }
 
@@ -669,8 +697,13 @@ fn register_create_session(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
                 reject_unsupported_kwargs(
                     &kwargs,
                     OPERATION,
-                    &["name", "model", "thinking", "cwd"],
+                    &["name", "model", "thinking", "cwd", "context", "overlay"],
                 )?;
+                if kwargs.contains_key("context") || kwargs.contains_key("overlay") {
+                    anyhow::bail!(
+                        "rlm.create_session context and overlay are not supported yet; use rlm.spawn"
+                    );
+                }
                 let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
                 let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
                 if let Some(name) = &name {
@@ -827,6 +860,41 @@ fn register_rename(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridg
             })
         }),
     );
+}
+
+fn parse_spawn_context(
+    kwargs: &Map<String, Value>,
+    operation: &str,
+) -> anyhow::Result<SpawnContext> {
+    match kwargs.get("context") {
+        None | Some(Value::Null) => Ok(SpawnContext::None),
+        Some(Value::String(value)) => match value.as_str() {
+            "none" => Ok(SpawnContext::None),
+            "parent" => Ok(SpawnContext::Parent),
+            "recent" => Ok(SpawnContext::Recent),
+            other => {
+                anyhow::bail!("{operation} context must be none, parent, or recent, not {other:?}")
+            }
+        },
+        Some(_) => anyhow::bail!("{operation} context must be a string"),
+    }
+}
+
+fn parse_overlay(
+    kwargs: &Map<String, Value>,
+    operation: &str,
+) -> anyhow::Result<Vec<pa_types::session::ContextChange>> {
+    match kwargs.get("overlay") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(changes)) => changes
+            .iter()
+            .map(|change| {
+                pa_types::session::ContextChange::parse(change)
+                    .map_err(|reason| anyhow::anyhow!("{operation} overlay: {reason}"))
+            })
+            .collect(),
+        Some(_) => anyhow::bail!("{operation} overlay must be a list of context changes"),
+    }
 }
 
 /// Present-but-non-string kwargs fail like the TS normalizers do.
@@ -1370,6 +1438,50 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "rlm.spawn name must be a string");
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn spawn_context_and_overlay_round_trip_and_validate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let wiring = wired(dir.path(), Some(host));
+        call(
+            &wiring,
+            "rlm.run",
+            json!({
+                "type": "rlm.run",
+                "prompt": "inherit",
+                "kwargs": {
+                    "name": "worker",
+                    "context": "recent",
+                    "overlay": [{"op": "insert", "text": "note"}]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests[0].context, SpawnContext::Recent);
+        assert_eq!(requests[0].overlay.len(), 1);
+
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({"prompt": "p", "kwargs": {"overlay": [{"op": "insert", "text": "x"}]}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("needs context"));
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({"prompt": "p", "kwargs": {"context": "all"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("none, parent, or recent"));
     }
 
     #[tokio::test]

@@ -154,7 +154,7 @@ fn in_memory_from_header_keeps_metadata_after_verified_window_adoption() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("canonical.jsonl");
     let mut header = canonical_in_memory_header_fixture();
-    header.version = Some(3);
+    header.version = Some(4);
     let expected = serde_json::to_value(&header).unwrap();
     let bytes = format!(
         "  {}\n{}\n",
@@ -480,7 +480,7 @@ fn fork_from_terminates_on_cyclic_git_state_parents() {
     // A hand-written source: a valid header, two git_state rows that
     // parent at each other, and a surviving custom row under one of them.
     let file = dir.join("cyclic.jsonl");
-    let header = "{\"type\":\"session\",\"version\":3,\"id\":\"cyc-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}";
+    let header = "{\"type\":\"session\",\"version\":4,\"id\":\"cyc-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}";
     let git_a = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc01\",\"parentId\":\"cyc02\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
     let git_b = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc02\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
     let custom = "{\"type\":\"custom\",\"customType\":\"survivor\",\"data\":{},\"id\":\"cyc03\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
@@ -568,7 +568,7 @@ fn replay_admitted_user_rows_stays_windowed_and_reuses_only_registered_ids() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let mut rows = vec![serde_json::json!({
-        "type":"session", "id":"session", "version":3, "cwd":"/tmp",
+        "type":"session", "id":"session", "version":4, "cwd":"/tmp",
         "timestamp":"2026-01-01T00:00:00Z",
     })];
     let mut parent = None;
@@ -946,7 +946,7 @@ fn fork_parent_fixture() -> String {
 fn fork_child_fixture(parent: &Path) -> String {
     format!(
         "{}\n{}\n{}\n",
-        r#"{"type":"session","id":"c","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"session","id":"c","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
         serde_json::json!({
             "type": "context_fork",
             "id": "f1",
@@ -1040,7 +1040,7 @@ fn a_malformed_fork_row_is_unresolved_and_the_session_still_opens() {
     std::fs::create_dir_all(&sessions).unwrap();
     let child = dir.path().join("c.jsonl");
     let content = [
-        r#"{"type":"session","id":"c","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"session","id":"c","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
         r#"{"type":"context_fork","id":"f1","parentId":null,"parentSessionId":"p"}"#,
         r#"{"type":"message","id":"own","parentId":"f1","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"child turn","timestamp":0}}"#,
     ]
@@ -1078,30 +1078,6 @@ fn a_resumed_fork_reserves_borrowed_ids_before_minting() {
 
 #[pa_test_scratch::pa_test]
 #[test]
-fn a_v3_session_refuses_a_start_edit_and_stays_usable() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut manager = SessionManager::persisted(dir.path(), dir.path());
-    manager.new_session(&NewSessionOptions::default());
-    let edit = pa_types::session::ContextEditEntry {
-        by: "agent".to_string(),
-        changes: vec![pa_types::session::ContextChange::Insert {
-            text: "prepend".to_string(),
-            role: pa_types::session::ContextRole::User,
-            after: pa_types::session::ContextAnchor::Start,
-        }],
-        note: None,
-    };
-    let error = manager.append_context_edit(edit).unwrap_err();
-    assert!(error.to_string().contains("requires v4"), "{error}");
-    manager
-        .append_message(user_message("still writable"))
-        .unwrap();
-    manager.flush_now().unwrap();
-    assert_eq!(manager.active_context().messages.len(), 1);
-}
-
-#[pa_test_scratch::pa_test]
-#[test]
 fn seed_fork_mints_the_row_identity_then_reopens_with_the_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
@@ -1116,7 +1092,10 @@ fn seed_fork_mints_the_row_identity_then_reopens_with_the_prefix() {
     .plan(&rows, Some("a1"))
     .expect("plan");
 
-    let mut manager = SessionManager::in_memory(dir.path());
+    let mut manager = SessionManager::persisted(dir.path(), &sessions);
+    let child = manager
+        .new_session(&NewSessionOptions::default())
+        .expect("session path");
     manager.seed_fork(&plan, &[]).unwrap();
     let fork = manager
         .retained_entries()
@@ -1129,27 +1108,10 @@ fn seed_fork_mints_the_row_identity_then_reopens_with_the_prefix() {
     assert!(fork.id.as_deref().is_some_and(|id| !id.is_empty()));
     assert!(fork.timestamp.as_deref().is_some_and(|ts| !ts.is_empty()));
     assert_eq!(fork.parent_id, None);
-    let fork_id = fork.id.clone().expect("fork id");
     manager.append_message(user_message("kickoff")).unwrap();
+    manager.flush_now().unwrap();
+    assert!(crate::session::read::read_entries(&child).is_ok());
 
-    let child = dir.path().join("c.jsonl");
-    let content = format!(
-        "{}\n{}\n{}\n",
-        r#"{"type":"session","id":"c","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
-        serde_json::to_string(&FileEntry::ContextFork {
-            payload: plan.payload.clone(),
-            base: fork,
-        })
-        .unwrap(),
-        serde_json::json!({
-            "type": "message",
-            "id": "own",
-            "parentId": fork_id,
-            "timestamp": "2026-01-01T00:00:04Z",
-            "message": {"role": "user", "content": "child turn", "timestamp": 0},
-        }),
-    );
-    write_log_fixture(&child, content).unwrap();
     let reopen = SessionManager::open(dir.path(), &sessions, &child).unwrap();
     assert_eq!(reopen.borrowed_rows().len(), 2);
     assert!(reopen

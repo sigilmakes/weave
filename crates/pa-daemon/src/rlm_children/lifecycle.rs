@@ -78,6 +78,7 @@ impl SupervisorChildSessionsInner {
         // `spawnedByRequestId` rides the child's session options, never
         // the runtime metadata).
         spawned_by_request_id: Option<&str>,
+        fork: Option<&pa_types::session::ContextForkConfig>,
         runtime_metadata: Option<Value>,
         identity: &ParentIdentity,
         launch_env: Option<std::collections::BTreeMap<String, String>>,
@@ -102,6 +103,9 @@ impl SupervisorChildSessionsInner {
         }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
+        }
+        if let Some(fork) = fork {
+            config["fork"] = serde_json::to_value(fork)?;
         }
         if let Some(script) = &identity.child_script {
             config["script"] = json!(script);
@@ -179,6 +183,7 @@ impl SupervisorChildSessionsInner {
                 cwd,
                 session_dir,
                 /*spawned_by_request_id*/ None,
+                None,
                 runtime_metadata,
                 identity,
                 launch_env,

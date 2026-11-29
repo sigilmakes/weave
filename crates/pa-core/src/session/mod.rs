@@ -25,7 +25,11 @@ use pa_types::session::{
 };
 
 /// Current on-disk session format version.
-pub const CURRENT_SESSION_VERSION: u32 = 3;
+pub const CURRENT_SESSION_VERSION: u32 = 4;
+
+/// The newest format every ordinary row fits. A row that only a later format
+/// can hold names that version explicitly.
+pub const BASE_SESSION_VERSION: u32 = 3;
 
 /// Why this build refuses a session log's declared format.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -100,13 +104,14 @@ pub fn check_writable_header(header: &SessionHeader) -> Result<u32, HeaderGateEr
 #[must_use]
 pub fn required_version(entry: &FileEntry) -> u32 {
     match entry {
+        FileEntry::ContextFork { .. } => 4,
+        FileEntry::ContextEdit { payload, .. } if edit_requires_v4(payload) => 4,
         FileEntry::Header { .. }
         | FileEntry::Message { .. }
         | FileEntry::ThinkingLevelChange { .. }
         | FileEntry::ServiceTierChange { .. }
         | FileEntry::ModelChange { .. }
         | FileEntry::Compaction { .. }
-        | FileEntry::ContextEdit { .. }
         | FileEntry::BranchSummary { .. }
         | FileEntry::Custom { .. }
         | FileEntry::ChildUsageAttributed { .. }
@@ -114,7 +119,8 @@ pub fn required_version(entry: &FileEntry) -> u32 {
         | FileEntry::SessionInfo { .. }
         | FileEntry::SessionState { .. }
         | FileEntry::GitState { .. }
-        | FileEntry::CustomMessage { .. } => CURRENT_SESSION_VERSION,
+        | FileEntry::CustomMessage { .. } => BASE_SESSION_VERSION,
+        FileEntry::ContextEdit { .. } => BASE_SESSION_VERSION,
         FileEntry::Unknown { .. } => 0,
     }
 }
@@ -137,6 +143,20 @@ pub fn check_row_version(
         return Err(HeaderGateError::RowNeedsNewer { required, version });
     }
     Ok(())
+
+/// Whether a context edit uses a v4-only form: the start anchor or the note.
+#[must_use]
+pub fn edit_requires_v4(payload: &pa_types::session::ContextEditEntry) -> bool {
+    payload.note.is_some()
+        || payload.changes.iter().any(|change| {
+            matches!(
+                change,
+                pa_types::session::ContextChange::Insert {
+                    after: pa_types::session::ContextAnchor::Start,
+                    ..
+                }
+            )
+        })
 }
 
 /// `custom` entry `customType` marking that this session has already drawn
@@ -560,11 +580,11 @@ mod context_tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(
             super::required_version(&rows[0]),
-            super::CURRENT_SESSION_VERSION
+            super::BASE_SESSION_VERSION
         );
         assert_eq!(
             super::required_version(&rows[1]),
-            super::CURRENT_SESSION_VERSION
+            super::BASE_SESSION_VERSION
         );
         assert_eq!(
             super::required_version(&rows[2]),
@@ -690,5 +710,38 @@ mod context_tests {
         } else {
             panic!("assistant entry missing");
         }
+    }
+
+    #[test]
+    fn required_version_marks_v4_only_shapes() {
+        let parse = |value: serde_json::Value| -> pa_types::session::FileEntry {
+            serde_json::from_value(value).expect("entry")
+        };
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_fork", "id": "f1", "parentSessionId": "p", "parentEntryId": "a1"
+            }))),
+            4
+        );
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_edit", "id": "e1", "by": "agent",
+                "changes": [{"op": "insert", "text": "x", "after": "start"}]
+            }))),
+            4
+        );
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_edit", "id": "e1", "by": "agent", "changes": [], "note": "why"
+            }))),
+            4
+        );
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_edit", "id": "e1", "by": "agent",
+                "changes": [{"op": "insert", "text": "x"}]
+            }))),
+            3
+        );
     }
 }

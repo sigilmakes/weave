@@ -1191,6 +1191,9 @@ mod tests {
             model: None,
             thinking: None,
             spawned_by_request_id: None,
+
+            context: Default::default(),
+            overlay: Vec::new(),
         });
         std::future::poll_fn(|context| {
             assert!(spawn.as_mut().poll(context).is_pending());

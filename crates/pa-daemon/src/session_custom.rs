@@ -925,4 +925,69 @@ mod tests {
         assert!(response.success, "failed: {response:?}");
         assert!(response.data.is_none());
     }
+
+    #[tokio::test]
+    async fn create_writes_the_fork_row_before_the_prefix_and_overlay_after() {
+        let dir = std::env::temp_dir().join(format!("pa-worker-fork-{}", uuid::Uuid::new_v4()));
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let config = crate::worker::WorkerConfig {
+            socket_path: dir.join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "fork-session".to_string(),
+            agent_dir: dir.join("agent"),
+            recovery_journal_path: dir.join("recovery.jsonl"),
+            script: Some(json!({ "responses": ["ack"] })),
+        };
+        let worker = Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({
+                    "cwd": dir,
+                    "sessionDir": sessions,
+                    "fork": {
+                        "parentSessionId": "parent",
+                        "parentEntryId": "a1",
+                        "firstKeptEntryId": "u1",
+                        "retention": "shared",
+                        "by": "agent",
+                        "reservedIds": ["u1", "a1"],
+                        "overlay": [{"op": "insert", "text": "hello"}],
+                    },
+                }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let core = worker.core.lock().unwrap();
+        let store = core.store.as_ref().expect("file-backed store");
+        assert_eq!(
+            store.header.version,
+            Some(pa_core::session::CURRENT_SESSION_VERSION)
+        );
+        let kinds: Vec<&str> = store
+            .entries()
+            .iter()
+            .map(|entry| entry.type_.as_str())
+            .collect();
+        let fork_at = kinds
+            .iter()
+            .position(|kind| *kind == "context_fork")
+            .expect("fork row");
+        let overlay_at = kinds
+            .iter()
+            .position(|kind| *kind == "context_edit")
+            .expect("overlay row");
+        assert_eq!(fork_at, 0, "the fork row leads the creation prefix");
+        assert!(overlay_at > fork_at + 1, "the overlay follows the prefix");
+        assert!(!kinds.iter().any(|kind| *kind == "message"));
+        let fork = store.entries()[fork_at].clone();
+        assert!(!fork.id.is_empty());
+        assert_eq!(
+            fork.fields.get("parentSessionId").and_then(Value::as_str),
+            Some("parent")
+        );
+    }
 }

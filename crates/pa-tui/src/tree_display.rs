@@ -247,6 +247,13 @@ pub fn entry_display_text<S: std::hash::BuildHasher + Default>(
             ThemeColor::BorderAccent,
             format!("[context edit: {} changes]", payload.changes.len()),
         )],
+        FileEntry::ContextFork { payload, .. } => vec![color(
+            ThemeColor::BorderAccent,
+            format!(
+                "[context fork: {} at {}]",
+                payload.parent_session_id, payload.parent_entry_id
+            ),
+        )],
         FileEntry::BranchSummary { payload, .. } => vec![
             color(ThemeColor::Warning, "[branch summary]: ".to_string()),
             plain(normalize(&payload.summary)),
@@ -351,6 +358,11 @@ pub fn searchable_text(node: &TreeNodeData) -> String {
             parts.push(extract_content(&payload.content));
         }
         FileEntry::Compaction { .. } => parts.push("compaction".to_string()),
+        FileEntry::ContextFork { payload, .. } => {
+            parts.push("context fork".to_string());
+            parts.push(payload.parent_session_id.clone());
+            parts.push(payload.parent_entry_id.clone());
+        }
         FileEntry::ContextEdit { payload, .. } => {
             parts.push("context edit".to_string());
             parts.extend(

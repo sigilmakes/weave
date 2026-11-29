@@ -3,7 +3,7 @@ use serde_json::json;
 
 fn fixture() -> String {
     let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"thinking_level_change","id":"settings","parentId":null,"thinkingLevel":"high"}),
     ];
     let mut parent = "settings".to_owned();
@@ -26,7 +26,7 @@ fn older_path_stats_fold_child_usage_attributions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("older-attribution.jsonl");
     let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"message","id":"old-a","parentId":null,"message":{"role":"assistant","provider":"p","model":"m",
             "content":[{"type":"text","text":"old"}],"timestamp":0,
             "usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
@@ -79,7 +79,7 @@ fn older_path_stats_keep_a_targets_last_aggregate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("older-attribution-batches.jsonl");
     let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"message","id":"old-a","parentId":null,"message":{"role":"assistant","provider":"p","model":"m",
             "content":[{"type":"text","text":"old"}],"timestamp":0,
             "usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
@@ -118,7 +118,7 @@ fn older_path_stats_skip_malformed_aggregates() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("older-attribution-malformed.jsonl");
     let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"message","id":"old-a","parentId":null,"message":{"role":"assistant","provider":"p","model":"m",
             "content":[{"type":"text","text":"old"}],"timestamp":0,
             "usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
@@ -152,7 +152,7 @@ fn boundary_model_is_the_prefixs_newest_model_change_not_the_leafs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boundary-model.jsonl");
     let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"model_change","id":"m-a","parentId":null,"provider":"openai","modelId":"gpt-a"}),
     ];
     let mut parent = "m-a".to_owned();
@@ -220,7 +220,7 @@ fn warm_cache_reads_only_header_and_suffix_and_append_stays_warm() {
 #[test]
 fn blank_rows_and_uncompacted_context_are_warm() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, body) in [("blank", fixture().replace('\n', "\n\n")), ("plain", r#"{"type":"session","version":3,"id":"s","cwd":"/tmp","timestamp":"now"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"hi","timestamp":0}}\n"#.replace("\\n", "\n"))] {
+    for (name, body) in [("blank", fixture().replace('\n', "\n\n")), ("plain", r#"{"type":"session","version":4,"id":"s","cwd":"/tmp","timestamp":"now"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"hi","timestamp":0}}\n"#.replace("\\n", "\n"))] {
         let path = dir.path().join(name);
         write_fixture(&path, &body).unwrap();
         WindowedSessionStore::open(&path).unwrap().unwrap();
@@ -802,7 +802,7 @@ async fn adopted_manager_live_appends_match_full_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("adopt-append.jsonl");
     let mut rows: Vec<serde_json::Value> = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"thinking_level_change","id":"settings","parentId":null,"thinkingLevel":"high"}),
     ];
     let mut parent = "settings".to_owned();
@@ -896,7 +896,7 @@ async fn adopted_manager_live_appends_match_full_reopen() {
 /// A no-compaction fixture: the walk retains every row (`retained_whole_file`).
 fn full_history_fixture() -> String {
     let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
     ];
     let mut parent: Option<String> = None;
     for i in 0..5 {
@@ -1031,7 +1031,7 @@ fn a_newer_format_log_is_never_projected_or_cached() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("newer.jsonl");
     let body = [
-        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":5,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"from a newer build","timestamp":0}}),
     ]
     .into_iter()
@@ -1055,7 +1055,7 @@ fn a_snapshot_records_the_session_format_it_projects() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keyed.jsonl");
     let body = [
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"session","id":"s","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
         json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"hi","timestamp":0}}),
     ]
     .into_iter()
@@ -1066,7 +1066,7 @@ fn a_snapshot_records_the_session_format_it_projects() {
     let sidecar: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.with_extension("window-cache.json")).unwrap())
             .unwrap();
-    assert_eq!(sidecar["session_version"], json!(3));
+    assert_eq!(sidecar["session_version"], json!(4));
 }
 
 fn write_fixture(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {

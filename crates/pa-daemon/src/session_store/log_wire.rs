@@ -98,37 +98,7 @@ impl SessionFile {
         Ok(())
     }
 
-    fn check_row_version(&self, entry: &SessionEntry) -> Result<()> {
-        let required = match entry.type_.as_str() {
-            "context_fork" => {
-                serde_json::from_value::<pa_types::session::ContextForkEntry>(entry.fields.clone())
-                    .with_context(|| format!("context_fork row {} is malformed", entry.id))?;
-                4
-            }
-            "context_edit" => {
-                let payload: pa_types::session::ContextEditEntry =
-                    serde_json::from_value(entry.fields.clone())
-                        .with_context(|| format!("context_edit row {} is malformed", entry.id))?;
-                if pa_types::session::edit_requires_v4(&payload) {
-                    4
-                } else {
-                    3
-                }
-            }
-            _ => 3,
-        };
-        let version = self.header.version.unwrap_or(1);
-        anyhow::ensure!(
-            required <= version,
-            "session format v{version} cannot hold {} row {} (requires v{required})",
-            entry.type_,
-            entry.id
-        );
-        Ok(())
-    }
-
     fn commit_log_entry(&mut self, entry: SessionEntry) -> Result<SessionEntry> {
-        self.check_row_version(&entry)?;
         // An undecided caller intent retains its full original envelope even if
         // the public retry rebuilt its ID and timestamp.
         let entry = self

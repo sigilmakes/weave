@@ -424,6 +424,9 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
             model: None,
             thinking: None,
             spawned_by_request_id: None,
+
+            context: Default::default(),
+            overlay: Vec::new(),
         })
         .await
         .expect("spawn child");

@@ -184,6 +184,19 @@ impl Worker {
             .get("childScript")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let fork = match payload.get("fork") {
+            Some(value) => {
+                match serde_json::from_value::<pa_types::session::ContextForkConfig>(value.clone())
+                {
+                    Ok(fork) => Some(fork),
+                    Err(error) => {
+                        eprintln!("create: ignoring malformed fork config: {error}");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
 
         // Set by the fresh-path arm when the name landed in its single rewrite:
         // the shared name persist must not append a second `session_info` line.
@@ -195,6 +208,7 @@ impl Worker {
         // The fresh arms defer their creation prefix to after the startup scope
         // registers, so a fresh `--models` session persists the scoped startup pick.
         let mut fresh_prefix = FreshPrefixPlan::None;
+        let mut fresh_fork = None;
         let settings = pa_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
         let mut store = match (&session_path, no_session) {
             (Some(path), false) if path.exists() => {
@@ -311,6 +325,7 @@ impl Worker {
                     return response_failure(None, "create", &error.to_string(), None);
                 }
                 fresh_prefix = FreshPrefixPlan::PathBacked { fold_name: false };
+                fresh_fork = fork.clone();
                 created
             }
             // In-memory session: no file, like the TS `noSession` create.
@@ -321,6 +336,7 @@ impl Worker {
                     rlm_depth.unwrap_or(0),
                 );
                 fresh_prefix = FreshPrefixPlan::InMemory;
+                fresh_fork = fork.clone();
                 created
             }
             (None, false) => {
@@ -348,6 +364,7 @@ impl Worker {
                 // and the session name land in a single rewrite; the create stays
                 // pathless until it succeeds, so no reader reads the file mid-create.
                 fresh_prefix = FreshPrefixPlan::PathBacked { fold_name: true };
+                fresh_fork = fork.clone();
                 created
             }
             (Some(_), true) => {
@@ -391,6 +408,7 @@ impl Worker {
         match fresh_prefix {
             FreshPrefixPlan::None => {}
             FreshPrefixPlan::InMemory => {
+                append_fork_row(&mut store, fresh_fork.as_ref());
                 append_creation_prefix(
                     &mut store,
                     self.engine.as_ref(),
@@ -400,6 +418,7 @@ impl Worker {
                 );
             }
             FreshPrefixPlan::PathBacked { fold_name } => {
+                append_fork_row(&mut store, fresh_fork.as_ref());
                 append_creation_prefix(
                     &mut store,
                     self.engine.as_ref(),
@@ -408,6 +427,7 @@ impl Worker {
                     true,
                 );
                 let _ = store.append_session_state("active");
+                append_fork_overlay(&mut store, fresh_fork.as_ref());
                 if fold_name {
                     if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
                         store.append_session_info(name);
@@ -770,6 +790,30 @@ enum FreshPrefixPlan {
     /// A file-backed fresh session: prefix, `active` state, the optional
     /// single-write name fold, then one rewrite.
     PathBacked { fold_name: bool },
+}
+
+fn append_fork_row(store: &mut SessionFile, fork: Option<&pa_types::session::ContextForkConfig>) {
+    let Some(fork) = fork else {
+        return;
+    };
+    if let Ok(payload) = serde_json::to_value(&fork.payload) {
+        store.append_entry("context_fork", payload);
+    }
+}
+
+fn append_fork_overlay(
+    store: &mut SessionFile,
+    fork: Option<&pa_types::session::ContextForkConfig>,
+) {
+    let Some(fork) = fork else {
+        return;
+    };
+    if fork.overlay.is_empty() {
+        return;
+    }
+    if let Ok(changes) = serde_json::to_value(&fork.overlay) {
+        store.append_entry("context_edit", json!({"by": "agent", "changes": changes}));
+    }
 }
 
 fn append_creation_prefix(

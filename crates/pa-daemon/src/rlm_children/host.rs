@@ -5,12 +5,66 @@
 use super::{
     assert_thinking_supported, bail, create_default_rlm_subagent_session_name, json, now_ms,
     resolve_child_model, rlm_child_label, rlm_depth_limit_error, spawn_name_unavailable_error, Arc,
-    ChildCloseReason, ChildRecord, Context, DaemonCommand, Duration, Instant, Mutex, Path, PathBuf,
-    Result, RlmChildResult, RlmCreateSessionHandle, RlmCreateSessionRequest,
-    RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle, RlmSpawnRequest, RlmSubagentEntry,
-    RlmSubagentHost, SpawnNameReservationGuard, SupervisorChildSessions,
-    SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS, RENAME_TIMEOUT_MS,
+    ChildCloseReason, ChildRecord, Context, DaemonCommand, Duration, Instant, Mutex,
+    ParentIdentity, Path, PathBuf, Result, RlmChildResult, RlmCreateSessionHandle,
+    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle,
+    RlmSpawnRequest, RlmSubagentEntry, RlmSubagentHost, SpawnNameReservationGuard,
+    SupervisorChildSessions, SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS,
+    RENAME_TIMEOUT_MS,
 };
+
+async fn plan_spawn_fork(
+    request: &RlmSpawnRequest,
+    identity: &ParentIdentity,
+) -> Result<Option<pa_types::session::ContextForkConfig>> {
+    if request.context == pa_core::session_engine::rlm_host::SpawnContext::None {
+        return Ok(None);
+    }
+    let parent_file = identity
+        .session_file
+        .clone()
+        .context("rlm.spawn context needs the parent session file")?;
+    let parent_id = identity
+        .session_id
+        .clone()
+        .context("rlm.spawn context needs the parent session id")?;
+    let load_path = PathBuf::from(&parent_file);
+    let rows =
+        tokio::task::spawn_blocking(move || pa_core::session::read::read_entries(&load_path))
+            .await
+            .context("the parent session read task join failed")?
+            .context("cannot read the parent session for rlm.spawn context")?;
+    let leaf = pa_core::session::fork::active_leaf(&rows);
+    let span = match request.context {
+        pa_core::session_engine::rlm_host::SpawnContext::None => {
+            unreachable!("the early return covers none")
+        }
+        pa_core::session_engine::rlm_host::SpawnContext::Parent => {
+            pa_core::session::fork::ForkSpan::Whole
+        }
+        pa_core::session_engine::rlm_host::SpawnContext::Recent => {
+            pa_core::session::fork::ForkSpan::TailTurns(2)
+        }
+    };
+    let fork = pa_core::session::fork::ContextFork {
+        parent: pa_core::session::fork::SessionRef::new(
+            parent_id,
+            Some(PathBuf::from(&parent_file)),
+        ),
+        at: pa_core::session::fork::ForkPoint::Leaf,
+        span,
+        retention: pa_types::session::ForkRetention::Shared,
+        by: pa_types::session::ForkAuthor::Agent,
+    };
+    let plan = fork
+        .plan(&rows, leaf.as_deref())
+        .map_err(|error| anyhow::anyhow!("rlm.spawn context: {error}"))?;
+    Ok(Some(pa_types::session::ContextForkConfig {
+        payload: plan.payload,
+        reserved_ids: plan.reserved_ids,
+        overlay: request.overlay.clone(),
+    }))
+}
 
 /// Resolve the child model with the daemon `allowedModels` allowlist enforced, refusing loudly with
 /// the typed error; the settings read runs on the blocking pool.
@@ -111,6 +165,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     "rlmDepth": identity.rlm_depth + 1,
                     "createdAt": now_ms(),
                 });
+                let fork = plan_spawn_fork(&request, &identity).await?;
                 let created = this
                     .create_child(
                         &child_id,
@@ -122,6 +177,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         &cwd,
                         &child_dir,
                         request.spawned_by_request_id.as_deref(),
+                        fork.as_ref(),
                         Some(runtime_metadata),
                         &identity,
                         // TS runs `rlm.spawn` children in-process
