@@ -1,0 +1,2 @@
+- Sessions gain a typed `context_fork` row that pins a parent entry and records the borrowed window, plus `ContextAnchor::Start` and the optional `ContextEditEntry.note`.
+- The fork module plans a borrowed prefix purely and composes parent, grandparent, and own rows without copying; a missing hop or malformed row degrades to `unresolved`, never a failed session.

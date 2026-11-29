@@ -821,6 +821,7 @@ impl HistoryWalk {
         anchor: &ContextAnchor,
     ) -> Result<Option<usize>, String> {
         match anchor {
+            ContextAnchor::Start => Ok(None),
             ContextAnchor::Position(position) => {
                 if snapshot.is_empty() {
                     return Ok(None);
@@ -1338,6 +1339,7 @@ mod tests {
         ContextEditEntry {
             by: "agent".to_string(),
             changes,
+            note: None,
         }
     }
 

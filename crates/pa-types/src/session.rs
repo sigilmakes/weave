@@ -309,9 +309,11 @@ pub enum ContextTarget {
     Range(ContextRange),
 }
 
-/// Where an inserted entry lands: after a view position or an entry id.
+/// Where an inserted entry lands: after a view position, after an entry id,
+/// or at the start of the view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextAnchor {
+    Start,
     Position(i64),
     EntryId(String),
 }
@@ -459,6 +461,7 @@ fn target_value(target: &ContextTarget) -> serde_json::Value {
 
 fn anchor_value(anchor: &ContextAnchor) -> serde_json::Value {
     match anchor {
+        ContextAnchor::Start => "start".into(),
         ContextAnchor::Position(position) => (*position).into(),
         ContextAnchor::EntryId(id) => id.as_str().into(),
     }
@@ -481,13 +484,16 @@ fn parse_selector(value: &serde_json::Value) -> Result<ContextSelector, String> 
 }
 
 fn parse_anchor(value: &serde_json::Value) -> Result<ContextAnchor, String> {
+    if value.as_str() == Some("start") {
+        return Ok(ContextAnchor::Start);
+    }
     if let Some(position) = value.as_i64() {
         return Ok(ContextAnchor::Position(position));
     }
     if let Some(id) = value.as_str() {
         return Ok(ContextAnchor::EntryId(id.to_string()));
     }
-    Err("context_edit insert 'after' must be a position or an entry id".to_string())
+    Err("context_edit insert 'after' must be a position, an entry id, or \"start\"".to_string())
 }
 
 fn parse_target(value: &serde_json::Value) -> Result<ContextTarget, String> {
@@ -538,6 +544,46 @@ impl<'de> Deserialize<'de> for ContextChange {
 pub struct ContextEditEntry {
     pub by: String,
     pub changes: Vec<ContextChange>,
+    /// Why the edit exists. Additive: a reader without this field applies the
+    /// changes and drops only the rationale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Who authored a context fork.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkAuthor {
+    #[default]
+    Agent,
+    User,
+}
+
+/// How a child retains its borrowed prefix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkRetention {
+    /// The child's rows borrow the parent path by id; nothing is copied.
+    #[default]
+    Shared,
+}
+
+/// `type: "context_fork"`: the child's borrowed-prefix link. The row carries the
+/// resolved window, not the request's span vocabulary: `parentEntryId` pins the
+/// parent path's end, and `firstKeptEntryId` names the first kept row on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextForkEntry {
+    pub parent_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_path: Option<String>,
+    pub parent_entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_kept_entry_id: Option<String>,
+    #[serde(default)]
+    pub retention: ForkRetention,
+    #[serde(default)]
+    pub by: ForkAuthor,
 }
 
 /// `type: "branch_summary"`.
@@ -703,6 +749,12 @@ pub enum FileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
+    ContextFork {
+        #[serde(flatten)]
+        payload: ContextForkEntry,
+        #[serde(flatten)]
+        base: EntryBase,
+    },
     BranchSummary {
         #[serde(flatten)]
         payload: BranchSummaryEntry,
@@ -813,6 +865,12 @@ enum KnownFileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
+    ContextFork {
+        #[serde(flatten)]
+        payload: ContextForkEntry,
+        #[serde(flatten)]
+        base: EntryBase,
+    },
     BranchSummary {
         #[serde(flatten)]
         payload: BranchSummaryEntry,
@@ -900,6 +958,7 @@ impl KnownFileEntry {
             Self::ModelChange { payload, base } => FileEntry::ModelChange { payload, base },
             Self::Compaction { payload, base } => FileEntry::Compaction { payload, base },
             Self::ContextEdit { payload, base } => FileEntry::ContextEdit { payload, base },
+            Self::ContextFork { payload, base } => FileEntry::ContextFork { payload, base },
             Self::BranchSummary { payload, base } => FileEntry::BranchSummary { payload, base },
             Self::Custom { payload, base } => FileEntry::Custom { payload, base },
             Self::ChildUsageAttributed { payload, base } => {
@@ -995,6 +1054,7 @@ impl FileEntry {
             | FileEntry::ModelChange { base, .. }
             | FileEntry::Compaction { base, .. }
             | FileEntry::ContextEdit { base, .. }
+            | FileEntry::ContextFork { base, .. }
             | FileEntry::BranchSummary { base, .. }
             | FileEntry::Custom { base, .. }
             | FileEntry::ChildUsageAttributed { base, .. }
@@ -1021,6 +1081,7 @@ impl FileEntry {
             | FileEntry::ModelChange { base, .. }
             | FileEntry::Compaction { base, .. }
             | FileEntry::ContextEdit { base, .. }
+            | FileEntry::ContextFork { base, .. }
             | FileEntry::BranchSummary { base, .. }
             | FileEntry::Custom { base, .. }
             | FileEntry::ChildUsageAttributed { base, .. }
@@ -1050,6 +1111,7 @@ impl FileEntry {
             | FileEntry::ModelChange { base, .. }
             | FileEntry::Compaction { base, .. }
             | FileEntry::ContextEdit { base, .. }
+            | FileEntry::ContextFork { base, .. }
             | FileEntry::BranchSummary { base, .. }
             | FileEntry::Custom { base, .. }
             | FileEntry::ChildUsageAttributed { base, .. }
@@ -1256,6 +1318,65 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn insert_at_start_round_trips_as_a_string_anchor() {
+        let json = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[{"op":"insert","text":"before everything","role":"user","after":"start"}]}"#;
+        assert_roundtrips(json);
+        let FileEntry::ContextEdit { payload, .. } = entry(json) else {
+            panic!("expected a context edit entry");
+        };
+        assert_eq!(
+            payload.changes,
+            vec![ContextChange::Insert {
+                text: "before everything".to_string(),
+                role: ContextRole::User,
+                after: ContextAnchor::Start,
+            }]
+        );
+    }
+
+    #[test]
+    fn edit_note_is_additive_and_omitted_when_absent() {
+        let without = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[]}"#;
+        let FileEntry::ContextEdit { payload, .. } = entry(without) else {
+            panic!("expected a context edit entry");
+        };
+        assert_eq!(payload.note, None);
+        let out = serde_json::to_string(&entry(without)).unwrap();
+        assert!(!out.contains("note"), "{out}");
+        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[],"note":"why"}"#;
+        let FileEntry::ContextEdit { payload, .. } = entry(with) else {
+            panic!("expected a context edit entry");
+        };
+        assert_eq!(payload.note.as_deref(), Some("why"));
+        assert_roundtrips(with);
+    }
+
+    #[test]
+    fn context_fork_row_round_trips_its_resolved_window() {
+        let json = r#"{"type":"context_fork","id":"f1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","parentSessionId":"p1","parentSessionPath":"/sessions/p1.jsonl","parentEntryId":"a2","firstKeptEntryId":"u1","retention":"shared","by":"agent"}"#;
+        assert_roundtrips(json);
+        let FileEntry::ContextFork { payload, base } = entry(json) else {
+            panic!("expected a context fork entry");
+        };
+        assert_eq!(base.id.as_deref(), Some("f1"));
+        assert_eq!(payload.parent_session_id, "p1");
+        assert_eq!(payload.parent_entry_id, "a2");
+        assert_eq!(payload.first_kept_entry_id.as_deref(), Some("u1"));
+        assert_eq!(payload.retention, ForkRetention::Shared);
+        assert_eq!(payload.by, ForkAuthor::Agent);
+    }
+
+    #[test]
+    fn malformed_context_fork_payload_stays_an_unknown_row() {
+        let json = r#"{"type":"context_fork","id":"f1","parentSessionId":"p1"}"#;
+        let FileEntry::Unknown { rest } = entry(json) else {
+            panic!("expected the permissive unknown row");
+        };
+        assert_eq!(rest.get("type").and_then(Value::as_str), Some("context_fork"));
+        assert_eq!(rest.get("id").and_then(Value::as_str), Some("f1"));
     }
 
     #[test]

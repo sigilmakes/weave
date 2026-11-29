@@ -1,6 +1,7 @@
 //! Session entry parsing, migration, context reconstruction, and tree.
 pub mod artifacts;
 pub mod discovery;
+pub mod fork;
 mod history;
 pub mod region;
 pub(crate) use history::{walk_history, HistoryWalk};
@@ -361,6 +362,7 @@ fn entry_base_mut(entry: &mut FileEntry) -> Option<&mut EntryBase> {
         | FileEntry::ModelChange { base, .. }
         | FileEntry::Compaction { base, .. }
         | FileEntry::ContextEdit { base, .. }
+        | FileEntry::ContextFork { base, .. }
         | FileEntry::BranchSummary { base, .. }
         | FileEntry::Custom { base, .. }
         | FileEntry::ChildUsageAttributed { base, .. }
