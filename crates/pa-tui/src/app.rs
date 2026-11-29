@@ -28,7 +28,7 @@ pub struct AppOptions {
 impl Default for AppOptions {
     fn default() -> Self {
         Self {
-            theme: "prime".to_string(),
+            theme: pa_types::themes::DEFAULT_THEME_NAME.to_string(),
             replay_delay_ms: 0,
             auto_exit_ms: None,
             panic_after_frame: false,
@@ -42,8 +42,11 @@ pub fn load_theme(name: &str) -> Theme {
     match crate::theme::load_named_theme(name, mode) {
         Ok(theme) => theme,
         Err(error) => {
-            eprintln!("Weave: {error:#}; using prime theme.");
-            Theme::builtin("prime", mode)
+            eprintln!(
+                "Weave: {error:#}; using {} theme.",
+                pa_types::themes::DEFAULT_THEME_NAME
+            );
+            Theme::builtin(pa_types::themes::DEFAULT_THEME_NAME, mode)
         }
     }
 }

@@ -30,7 +30,7 @@ pub(crate) const STARTUP_THEME_WAIT: Duration = Duration::from_millis(250);
 /// of the detached read the caller armed.
 ///
 /// A read that misses the bound keeps its arm, so the loop still applies it when it lands; a
-/// read that fails reports a warning over the prime fallback. Neither path can hold the
+/// read that fails reports a warning over the default fallback. Neither path can hold the
 /// surface or stop it — a misconfigured theme is a diagnostic row, never a stuck TUI.
 pub(crate) async fn resolve_startup_theme(
     load: &mut Option<tokio::sync::oneshot::Receiver<anyhow::Result<crate::theme::Theme>>>,
@@ -44,17 +44,20 @@ pub(crate) async fn resolve_startup_theme(
     match tokio::time::timeout(STARTUP_THEME_WAIT, &mut receiver).await {
         Ok(Ok(Ok(theme))) => (theme, None),
         Ok(Ok(Err(error))) => (
-            crate::theme::Theme::builtin("prime", mode),
+            crate::theme::Theme::builtin(pa_types::themes::DEFAULT_THEME_NAME, mode),
             Some(format!("{error:#}")),
         ),
         // The reader thread died before publishing; nothing will land later.
         Ok(Err(error)) => (
-            crate::theme::Theme::builtin("prime", mode),
+            crate::theme::Theme::builtin(pa_types::themes::DEFAULT_THEME_NAME, mode),
             Some(error.to_string()),
         ),
         Err(_) => {
             *load = Some(receiver);
-            (crate::theme::Theme::builtin("prime", mode), None)
+            (
+                crate::theme::Theme::builtin(pa_types::themes::DEFAULT_THEME_NAME, mode),
+                None,
+            )
         }
     }
 }
@@ -249,7 +252,7 @@ async fn run_interactive_surface(
     // startup chrome immediately, and the transcript renders when the snapshot lands.
     let color_mode = crate::theme::detect_color_mode();
     let theme_name = if options.theme.is_empty() {
-        "prime"
+        pa_types::themes::DEFAULT_THEME_NAME
     } else {
         &options.theme
     };
@@ -742,7 +745,10 @@ async fn run_interactive_surface(
     // after the attach's rebuild, which replaces the transcript a resumed open starts with.
     if let Some(error) = startup_theme_warning {
         view.push_entry(crate::chat::ChatEntry::Status {
-            text: format!("\u{26a0} {error}; using prime theme."),
+            text: format!(
+                "\u{26a0} {error}; using {} theme.",
+                pa_types::themes::DEFAULT_THEME_NAME
+            ),
             kind: crate::chat::StatusKind::Warning,
         });
         session.dirty = true;
@@ -1383,8 +1389,8 @@ async fn run_interactive_surface(
                         }
                     }
                     Err(error) => {
-                        let fallback = if view.theme.name == "prime" {
-                            "using prime theme".to_string()
+                        let fallback = if view.theme.name == pa_types::themes::DEFAULT_THEME_NAME {
+                            format!("using {} theme", pa_types::themes::DEFAULT_THEME_NAME)
                         } else {
                             format!("keeping {} theme", view.theme.name)
                         };
