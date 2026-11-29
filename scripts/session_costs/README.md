@@ -19,8 +19,16 @@ Rates are never hardcoded. `--prices` takes a `prices.json` with
 `models.<model_id>.{input, cached_input, output, cache_write}` in USD per million
 tokens. Where a `prices.periods.json` sidecar exists beside it (or `--periods`
 names one) it is authoritative: each row's `message.timestamp` picks `peak` or
-`off_peak`, and the peak window comes from the sidecar's `peak_rule`. Both files'
-sha256 are printed in the report, because the rates are baked into history.
+`off_peak`. The schedule comes from the sidecar's `peak_rule`: `peak_windows_utc`
+windows on the weekdays `weekdays_only` selects, with `pricing.DEFAULT_RULE`
+(12:00-18:00 UTC, Monday to Friday) applying only to a field the sidecar omits.
+Both files' sha256 are printed in the report, because the rates are baked into
+history.
+
+Every total this tool prints is a **list-rate estimate from the local session
+logs**, not account spend and not an invoice: other clients and hosts on the same
+account are not in these logs, and included allowance is not billed per token. The
+rewrite changes recorded cost for estimation; it cannot reconstruct the account bill.
 
 Each value is `(usd_per_mtok / 1_000_000) * tokens` in f64 and
 `total = input + output + cacheRead + cacheWrite`, the same arithmetic

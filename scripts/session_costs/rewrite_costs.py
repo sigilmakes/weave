@@ -31,13 +31,27 @@ import pricing
 WEAVE = os.path.expanduser("~/.weave/agent")
 UUID_JSONL = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$"
 DEFAULT_ROOTS = [
-    (os.path.join(WEAVE, "sessions"), r"^.+\.jsonl$"),
-    (os.path.join(WEAVE, "sessions-archive"), r"^.+\.jsonl$"),
-    (os.path.join(WEAVE, "session-artifacts"), UUID_JSONL),
+    (os.path.join(WEAVE, "sessions"), r"^.+\.jsonl$", False),
+    (os.path.join(WEAVE, "sessions-archive"), r"^.+\.jsonl$", False),
+    (os.path.join(WEAVE, "session-artifacts"), UUID_JSONL, True),
 ]
-PRE_BARE_ROOT = (os.path.join(WEAVE, "sessions.pre-bare"), r"^.+\.jsonl$")
+PRE_BARE_ROOT = (os.path.join(WEAVE, "sessions.pre-bare"), r"^.+\.jsonl$", False)
 DEFAULT_OUT = os.path.join(HERE, "out")
 PROVIDER = "ollama-cloud"
+ESTIMATE_LABEL = ("Willow-local logs only, list-rate estimate: not account spend and "
+                  "not an invoice.")
+ESTIMATE_NOTE = ("The rewrite changes recorded cost for estimation; it cannot "
+                 "reconstruct the account bill.")
+ESTIMATE_DETAIL = (
+    "These totals come from the session logs on this machine. Other clients and hosts "
+    "on the same Max account are not in these logs (about 60% of the account's 30-day "
+    "requests have no local transcript), and included allowance is not billed per "
+    "token.")
+USAGE_UNAVAILABLE = (
+    "On 2026-11-29 the credential's /api/usage returned request_count only and "
+    "/api/balance returned included-quota percentages; the reason is not documented; "
+    "the stored credential now returns 401, so account-level usage is unavailable "
+    "until the key is refreshed.")
 
 KIND_REWRITTEN = "rewritten"
 KIND_CORRECT = "already_correct"
@@ -72,18 +86,19 @@ SKIP_LIVE_RECENT = "skipped_live_recent"
 
 
 class Root:
-    __slots__ = ("path", "pattern", "regex")
+    __slots__ = ("path", "pattern", "regex", "recursive")
 
-    def __init__(self, path, pattern=r"^.+\.jsonl$"):
+    def __init__(self, path, pattern=r"^.+\.jsonl$", recursive=True):
         self.path = path
         self.pattern = pattern
         self.regex = re.compile(pattern)
+        self.recursive = recursive
 
     def matches(self, name):
         return self.regex.match(name) is not None
 
     def __repr__(self):
-        return "Root(%r, %r)" % (self.path, self.pattern)
+        return "Root(%r, %r, recursive=%r)" % (self.path, self.pattern, self.recursive)
 
 
 class Config:
@@ -864,9 +879,31 @@ def _apply_file(path, original, new_data, before_stat, cfg, report):
 def collect_files(roots):
     jobs = []
     skipped = 0
+    nested = {}
     for root in roots:
         if not os.path.isdir(root.path):
             raise SystemExit("root is not a directory: %s" % root.path)
+        if not root.recursive:
+            excluded = []
+            for name in sorted(os.listdir(root.path)):
+                path = os.path.join(root.path, name)
+                if os.path.isdir(path):
+                    if name.startswith("."):
+                        continue
+                    count = 0
+                    for _, dirnames, filenames in os.walk(path):
+                        dirnames.sort()
+                        count += sum(1 for entry in filenames
+                                     if not entry.startswith(".") and root.matches(entry))
+                    if count:
+                        excluded.append({"dir": path, "files": count})
+                    continue
+                if not root.matches(name):
+                    skipped += 1
+                    continue
+                jobs.append((path, root.path))
+            nested[root.path] = excluded
+            continue
         for dirpath, dirnames, filenames in os.walk(root.path):
             dirnames.sort()
             for name in sorted(filenames):
@@ -875,14 +912,15 @@ def collect_files(roots):
                     continue
                 jobs.append((os.path.join(dirpath, name), root.path))
     jobs.sort()
-    return jobs, skipped
+    return jobs, skipped, nested
 
 
-def aggregate(reports, roots):
+def aggregate(reports, roots, nested=None):
     per_root = {}
     for root in roots:
         per_root[root.path] = {
-            "root": root.path, "pattern": root.pattern, "files": 0, "files_changed": 0,
+            "root": root.path, "pattern": root.pattern, "recursive": root.recursive,
+            "files": 0, "files_changed": 0,
             "files_written": 0, "files_skipped_live": 0, "files_aborted": 0,
             "files_unreadable": 0, "files_verify_failed": 0, "files_pending": 0,
             "lines": 0, "assistant_messages": 0, "rows": 0, "rows_written": 0,
@@ -891,6 +929,8 @@ def aggregate(reports, roots):
             "preexisting_bad_lines": 0, "preexisting_bad_envelopes": 0,
             "crc_fields_changed": 0, "envelope_lines": 0, "skipped_live": [],
         }
+    for path, excluded in (nested or {}).items():
+        per_root[path]["nested_excluded"] = excluded
     models = {}
     anomalies = []
     dedup = {}
@@ -1018,7 +1058,7 @@ def _dedup_block(dedup):
 
 
 def build_report(args, prices, per_root, models, anomalies, reports, skipped, elapsed,
-                 dedup=None):
+                 dedup=None, nested=None):
     def root_json(bucket):
         return {
             "root": bucket["root"],
@@ -1047,6 +1087,8 @@ def build_report(args, prices, per_root, models, anomalies, reports, skipped, el
             "crc_fields_changed": bucket["crc_fields_changed"],
             "kinds": dict(sorted(bucket["kinds"].items())),
             "skipped_live": bucket["skipped_live"],
+            "recursive": bucket["recursive"],
+            "nested_excluded": bucket.get("nested_excluded", []),
         }
 
     model_json = []
@@ -1097,6 +1139,12 @@ def build_report(args, prices, per_root, models, anomalies, reports, skipped, el
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "mode": "apply" if args.apply else "dry-run",
+        "estimate": {
+            "label": ESTIMATE_LABEL,
+            "detail": ESTIMATE_DETAIL,
+            "note": ESTIMATE_NOTE,
+            "account_usage": USAGE_UNAVAILABLE,
+        },
         "envelope_crc_rewrite": args.envelope_crc,
         "roots": [root.path for root in args.roots],
         "prices": prices.describe(),
@@ -1188,9 +1236,7 @@ def _merge_kinds(per_root):
 
 def _peak_rule_text(report):
     rule = (report.get("prices") or {}).get("peak_rule") or {}
-    days = ", ".join(rule.get("weekdays") or [])
-    return "weekdays %s %02d:00-%02d:00 UTC, off-peak otherwise" % (
-        days, int(rule.get("peak_start_hour", 12)), int(rule.get("peak_end_hour", 18)))
+    return pricing.rule_text(rule)
 
 
 def render_markdown(report):
@@ -1199,6 +1245,12 @@ def render_markdown(report):
     add("# Weave session cost rewrite — %s" % report["mode"])
     add("")
     add("Generated %s" % report["generated_at"])
+    add("")
+    add("> **%s**" % ESTIMATE_LABEL)
+    add(">")
+    add("> %s" % ESTIMATE_DETAIL)
+    add(">")
+    add("> %s" % ESTIMATE_NOTE)
     add("")
     prices = report["prices"]
     add("Prices: `%s` (schema %s, source %s, fetched %s, rate basis %s)" % (
@@ -1229,13 +1281,30 @@ def render_markdown(report):
     add("One row per unique (row id, message timestamp). Forked or copied sessions hold "
         "the same message twice; every occurrence is still rewritten on disk.")
     add("")
+    add("*%s*" % ESTIMATE_LABEL)
+    add("")
     add("| rows | rows rewritten | USD before | USD after |")
     add("| ---: | ---: | ---: | ---: |")
     add("| %d | %d | %s | %s |" % (
         dedup["rows_unique"], grand["rows_written"], dedup["usd_before"],
         dedup["usd_after"]))
     add("")
+    add("## Scan scope")
+    add("")
+    add("`sessions` and `sessions-archive` are read flat: top-level `*.jsonl` only. "
+        "`session-artifacts` descends into its `sub-<id>/` directories.")
+    excluded = [(bucket, entry) for bucket in report["per_root"]
+                for entry in bucket.get("nested_excluded") or []]
+    if excluded:
+        add("")
+        add("Nested directories excluded from the scan: " + ", ".join(
+            "`%s/%s` (%d files)" % (os.path.basename(bucket["root"]),
+                                    os.path.basename(entry["dir"]), entry["files"])
+            for bucket, entry in excluded) + ".")
+    add("")
     add("## Per file (every occurrence counted)")
+    add("")
+    add("*%s*" % ESTIMATE_LABEL)
     add("")
     add("| root | files | changed | pending live | lines | assistant msgs | rows in scope | "
         "rows written | USD before | USD after |")
@@ -1262,9 +1331,13 @@ def render_markdown(report):
         add("")
         add(pp["rule_source"])
         add("")
-        add("Every row is priced from its own UTC message timestamp: peak = weekdays "
-            "12:00-18:00 UTC, off-peak everywhere else at half price. The rule is read from "
+        add("Every row is priced from its own UTC message timestamp: peak inside the "
+            "sidecar's `peak_windows_utc` windows on the weekdays its rule selects, "
+            "off-peak everywhere else at half price. The rule is read from "
             "`prices.periods.json`, not hardcoded.")
+        add("")
+        add("The default window, used only for a field the sidecar omits, is 12:00-18:00 "
+            "UTC Monday to Friday (`pricing.DEFAULT_RULE`).")
         add("")
         add(pp["effective_date_note"])
         add("")
@@ -1279,6 +1352,8 @@ def render_markdown(report):
         add("")
         add("Rates are chosen per row from that row's UTC message timestamp "
             "(peak = %s)." % _peak_rule_text(report))
+        add("")
+        add("*%s*" % ESTIMATE_LABEL)
         add("")
         add("| period | rows | USD before | USD after |")
         add("| --- | ---: | ---: | ---: |")
@@ -1405,7 +1480,7 @@ def load_roots(args):
         else:
             roots.append(Root(entry, r"^.+\.jsonl$"))
     if not roots:
-        roots = [Root(path, pattern) for path, pattern in DEFAULT_ROOTS]
+        roots = [Root(*spec) for spec in DEFAULT_ROOTS]
         if args.include_pre_bare:
             roots.append(Root(*PRE_BARE_ROOT))
     seen = set()
@@ -1490,7 +1565,7 @@ def main(argv=None):
         if os.path.exists(os.path.join(args.backup_dir, "MANIFEST.json")) and not args.force:
             parser.error("backup dir already holds a MANIFEST.json; pass --force to append")
 
-    jobs, skipped = collect_files(args.roots)
+    jobs, skipped, nested = collect_files(args.roots)
     if args.limit:
         jobs = jobs[:args.limit]
     if not args.quiet:
@@ -1512,9 +1587,9 @@ def main(argv=None):
                     print("  %d/%d files" % (len(reports), len(jobs)), file=sys.stderr)
     elapsed = time.time() - started
 
-    per_root, models, anomalies, dedup = aggregate(reports, args.roots)
+    per_root, models, anomalies, dedup = aggregate(reports, args.roots, nested)
     report = build_report(args, prices, per_root, models, anomalies, reports, skipped,
-                          elapsed, dedup)
+                          elapsed, dedup, nested)
 
     os.makedirs(os.path.dirname(os.path.abspath(report_json)), exist_ok=True)
     with open(report_json, "w") as handle:

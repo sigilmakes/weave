@@ -29,11 +29,13 @@ NON_TOKEN_MODELS = ("web_search", "web_fetch")
 
 DEFAULT_RULE = {
     "timezone": "UTC",
-    "weekdays": ["Mon", "Tue", "Wed", "Thu", "Fri"],
-    "peak_start_hour": 12,
-    "peak_end_hour": 18,
+    "peak_windows_utc": [["12:00", "18:00"]],
+    "weekdays_only": True,
 }
 _WEEKDAY_INDEX = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+_WEEKDAYS = frozenset(range(5))
+_ALL_DAYS = frozenset(range(7))
+MINUTES_PER_DAY = 24 * 60
 
 
 class PriceError(ValueError):
@@ -186,9 +188,9 @@ def load_prices(path, periods_path=None, period_source="auto", discover=True):
             "path": str(sidecar),
             "sha256": hashlib.sha256(sidecar_bytes).hexdigest(),
             "fetched_at": periods_raw.get("fetched_at"),
-            "peak_rule": dict(DEFAULT_RULE, **(periods_raw.get("peak_rule") or {})),
+            "peak_rule": dict(periods_raw.get("peak_rule") or {}),
         }
-    period_rule = (periods_meta or {}).get("peak_rule", DEFAULT_RULE)
+    period_rule = (periods_meta or {}).get("peak_rule") or DEFAULT_RULE
 
     period_models = (periods_raw or {}).get("models") or {}
     models = {}
@@ -251,16 +253,95 @@ def load_prices(path, periods_path=None, period_source="auto", discover=True):
     return PriceMap(models, unpriced, meta, periods_meta, period_source)
 
 
+def _minutes(value, context):
+    '''Clock text ("HH:MM") or an hour number, as minutes after midnight.'''
+    if isinstance(value, bool):
+        raise PriceError("bad time %r for %s" % (value, context))
+    if isinstance(value, int):
+        return value * 60
+    if not isinstance(value, str) or ":" not in value:
+        raise PriceError("bad time %r for %s" % (value, context))
+    hours, _, minutes = value.partition(":")
+    try:
+        hours = int(hours)
+        minutes = int(minutes)
+    except ValueError:
+        raise PriceError("bad time %r for %s" % (value, context))
+    if not 0 <= hours <= 24 or not 0 <= minutes < 60:
+        raise PriceError("bad time %r for %s" % (value, context))
+    if hours == 24 and minutes:
+        raise PriceError("bad time %r for %s" % (value, context))
+    return hours * 60 + minutes
+
+
+def parse_schedule(rule):
+    '''(peak weekdays, [(start, end)] in minutes) from a peak_rule object.
+
+    peak_windows_utc, when present, is the schedule: a list of ["HH:MM", "HH:MM"]
+    pairs, where "24:00" is the end of the day and a window whose end is before
+    its start wraps past midnight. weekdays_only picks Monday to Friday or every
+    day. Without peak_windows_utc a single legacy peak_start_hour/peak_end_hour
+    window is used. Anything absent falls back to DEFAULT_RULE: 12:00-18:00 UTC,
+    Monday to Friday.
+    '''
+    rule = rule or {}
+    raw_windows = rule.get("peak_windows_utc")
+    if raw_windows is None:
+        start = int(rule.get("peak_start_hour", 12)) * 60
+        end = int(rule.get("peak_end_hour", 18)) * 60
+        windows = [(start, end)]
+    else:
+        if not isinstance(raw_windows, list) or not raw_windows:
+            raise PriceError("peak_windows_utc must be a non-empty list")
+        windows = []
+        for pair in raw_windows:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise PriceError("peak window %r is not a [start, end] pair" % (pair,))
+            start = _minutes(pair[0], "peak window start")
+            end = _minutes(pair[1], "peak window end")
+            if start >= MINUTES_PER_DAY:
+                raise PriceError("peak window start %r is not a time of day" % (pair[0],))
+            windows.append((start, min(end, MINUTES_PER_DAY)))
+    days = rule.get("weekdays")
+    if days:
+        weekdays = frozenset(_WEEKDAY_INDEX[str(day).lower()[:3]] for day in days)
+    elif rule.get("weekdays_only") is False:
+        weekdays = _ALL_DAYS
+    else:
+        weekdays = _WEEKDAYS
+    return weekdays, windows
+
+
+def rule_text(rule=None):
+    '''The schedule as one clause, for reports.'''
+    weekdays, windows = parse_schedule(rule)
+    if weekdays == _WEEKDAYS:
+        days = "Mon-Fri"
+    elif weekdays == _ALL_DAYS:
+        days = "every day"
+    else:
+        days = ", ".join(name.title() for name, index in sorted(_WEEKDAY_INDEX.items(),
+                                                                key=lambda pair: pair[1])
+                         if index in weekdays)
+    spans = []
+    for start, end in windows:
+        if start == 0 and end == MINUTES_PER_DAY:
+            return "all day, %s, UTC" % days
+        spans.append("%02d:%02d-%02d:%02d" % (start // 60, start % 60, end // 60, end % 60))
+    return "%s %s UTC, off-peak otherwise" % (days, ", ".join(spans))
+
+
 def period_for(epoch_ms, rule=None):
-    """peak inside the rule's window on weekdays, off_peak everywhere else."""
-    rule = dict(DEFAULT_RULE, **(rule or {}))
-    days = {_WEEKDAY_INDEX[d.lower()[:3]] for d in rule.get("weekdays") or []}
+    '''peak inside the rule's windows on its weekdays, off_peak everywhere else.'''
+    weekdays, windows = parse_schedule(rule)
     moment = datetime.fromtimestamp(epoch_ms / 1000.0, tz=timezone.utc)
-    if moment.weekday() in days:
-        start = int(rule.get("peak_start_hour", 12))
-        end = int(rule.get("peak_end_hour", 18))
-        if start <= moment.hour < end:
-            return PERIOD_PEAK
+    if moment.weekday() in weekdays:
+        minute = moment.hour * 60 + moment.minute
+        for start, end in windows:
+            if start <= end and start <= minute < end:
+                return PERIOD_PEAK
+            if start > end and (minute >= start or minute < end):
+                return PERIOD_PEAK
     return PERIOD_OFF_PEAK
 
 
@@ -361,7 +442,11 @@ second run finds every row already correct and changes nothing.
 
 Period pricing
   A row's rates are chosen from that row's own UTC message timestamp:
-  peak = peak_start_hour <= hour < peak_end_hour on a weekday listed in the
-  rule; off_peak = every other moment, including all weekend. The rule is read
-  from prices.periods.json; the default is 12:00-18:00 UTC Mon-Fri.
+  peak = a moment inside a peak_windows_utc window on a weekday the rule
+  selects (weekdays_only: Monday to Friday, or every day when false); off_peak =
+  every other moment, including all weekend. Windows come from the rule as
+  ["HH:MM", "HH:MM"] pairs, "24:00" being the end of the day and an end before
+  its start wrapping past midnight. The rule is read from prices.periods.json;
+  DEFAULT_RULE (12:00-18:00 UTC, Monday to Friday) applies only for a field the
+  sidecar omits, and a legacy peak_start_hour/peak_end_hour pair is still read.
 """

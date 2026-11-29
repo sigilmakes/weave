@@ -270,6 +270,69 @@ def test_period_boundaries():
     assert p(utc_ms("2026-11-30T13:00:00")) == pricing.PERIOD_PEAK
 
 
+def test_peak_window_comes_from_the_rule():
+    p = pricing.period_for
+    all_day = {"peak_windows_utc": [["00:00", "24:00"]], "weekdays_only": False}
+    assert p(utc_ms("2026-11-28T03:00:00"), all_day) == pricing.PERIOD_PEAK
+    assert p(utc_ms("2026-11-27T23:59:59"), all_day) == pricing.PERIOD_PEAK
+
+    morning = {"peak_windows_utc": [["06:00", "09:00"]], "weekdays_only": True}
+    assert p(utc_ms("2026-11-27T07:00:00"), morning) == pricing.PERIOD_PEAK
+    assert p(utc_ms("2026-11-27T12:00:00"), morning) == pricing.PERIOD_OFF_PEAK
+    assert p(utc_ms("2026-11-27T09:00:00"), morning) == pricing.PERIOD_OFF_PEAK
+    assert p(utc_ms("2026-11-28T07:00:00"), morning) == pricing.PERIOD_OFF_PEAK
+
+
+def test_weekdays_only_false_includes_the_weekend():
+    rule = {"peak_windows_utc": [["12:00", "18:00"]], "weekdays_only": False}
+    assert pricing.period_for(utc_ms("2026-11-28T13:00:00"), rule) == pricing.PERIOD_PEAK
+    assert pricing.period_for(utc_ms("2026-11-28T13:00:00")) == pricing.PERIOD_OFF_PEAK
+
+
+def test_several_windows_and_one_that_wraps_midnight():
+    rule = {"peak_windows_utc": [["06:00", "09:00"], ["22:00", "02:00"]],
+            "weekdays_only": True}
+    p = pricing.period_for
+    assert p(utc_ms("2026-11-27T07:00:00"), rule) == pricing.PERIOD_PEAK
+    assert p(utc_ms("2026-11-27T23:00:00"), rule) == pricing.PERIOD_PEAK
+    assert p(utc_ms("2026-11-27T01:00:00"), rule) == pricing.PERIOD_PEAK
+    assert p(utc_ms("2026-11-27T12:00:00"), rule) == pricing.PERIOD_OFF_PEAK
+
+
+def test_rule_text_reports_the_schedule_it_will_use():
+    assert pricing.rule_text({}) == "Mon-Fri 12:00-18:00 UTC, off-peak otherwise"
+    assert pricing.rule_text({"peak_windows_utc": [["00:00", "24:00"]],
+                              "weekdays_only": False}) == "all day, every day, UTC"
+    assert pricing.rule_text({"peak_windows_utc": [["06:00", "09:00"]]}) == (
+        "Mon-Fri 06:00-09:00 UTC, off-peak otherwise")
+
+
+def test_bad_windows_are_refused():
+    for bad in ([["25:00", "26:00"]], [["12:00"]], "12:00-18:00", []):
+        with pytest.raises(pricing.PriceError):
+            pricing.parse_schedule({"peak_windows_utc": bad})
+
+
+def test_sidecar_window_change_changes_the_written_costs(tmp_path):
+    sidecar = json.loads(open(os.path.join(FIXTURES, "prices.periods.json")).read())
+    sidecar["peak_rule"]["peak_windows_utc"] = [["00:00", "24:00"]]
+    sidecar["peak_rule"]["weekdays_only"] = False
+    for key in ("weekdays", "peak_start_hour", "peak_end_hour"):
+        sidecar["peak_rule"].pop(key, None)
+    mutated = tmp_path / "prices.periods.json"
+    mutated.write_text(json.dumps(sidecar))
+    root = write_root(tmp_path, {"s.jsonl": peak_row(utc_ms("2026-11-28T03:00:00"))})
+    run_cli(tmp_path, "--roots", str(root), "--out", str(tmp_path / "base"),
+            "--report-json", str(tmp_path / "base.json"))
+    run_cli(tmp_path, "--roots", str(root), "--out", str(tmp_path / "wide"),
+            "--periods", str(mutated), "--report-json", str(tmp_path / "wide.json"))
+    base = json.loads((tmp_path / "base.json").read_text())
+    wide = json.loads((tmp_path / "wide.json").read_text())
+    assert base["prices"]["peak_rule"] != wide["prices"]["peak_rule"]
+    assert base["grand"]["usd_after"] == "0.001897"
+    assert wide["grand"]["usd_after"] == "0.003793"
+
+
 def test_same_row_costed_at_peak_and_off_peak_rates():
     cfg = cfg_for(None)
     peak = rw.classify_line(peak_row(utc_ms("2026-11-27T13:00:00")), cfg)
@@ -649,12 +712,34 @@ def test_unpriced_rows_are_left_byte_identical(tmp_path):
 # --------------------------------------------------------------------------- scope and pinning
 
 def test_default_roots_exclude_pre_bare():
-    paths = [path for path, _ in rw.DEFAULT_ROOTS]
+    paths = [spec[0] for spec in rw.DEFAULT_ROOTS]
     assert not any("pre-bare" in path for path in paths)
     assert any(path.endswith("sessions") for path in paths)
     assert any(path.endswith("sessions-archive") for path in paths)
     assert any(path.endswith("session-artifacts") for path in paths)
     assert rw.PRE_BARE_ROOT[0].endswith("sessions.pre-bare")
+
+
+def test_sessions_root_is_scanned_flat_and_reports_nested_dirs(tmp_path):
+    root = write_root(tmp_path, {"top.jsonl": line_for(),
+                                 "sessions-check/copy.jsonl": line_for(),
+                                 "w.d/other.jsonl": line_for()})
+    specs = {os.path.basename(spec[0]): spec for spec in rw.DEFAULT_ROOTS}
+    assert specs["sessions"][2] is False
+    assert specs["sessions-archive"][2] is False
+    assert specs["session-artifacts"][2] is True
+    jobs, _, nested = rw.collect_files([rw.Root(str(root), recursive=False)])
+    assert [os.path.basename(job[0]) for job in jobs] == ["top.jsonl"]
+    assert {os.path.basename(entry["dir"]): entry["files"]
+            for entry in nested[str(root)]} == {"sessions-check": 1, "w.d": 1}
+
+
+def test_recursive_root_still_descends(tmp_path):
+    root = write_root(tmp_path, {"top.jsonl": line_for(),
+                                 "sub/copy.jsonl": line_for()})
+    jobs, _, nested = rw.collect_files([rw.Root(str(root), recursive=True)])
+    assert len(jobs) == 2
+    assert nested == {}
 
 
 def test_include_pre_bare_flag_adds_the_backup_root():
