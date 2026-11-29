@@ -13,7 +13,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-pa-test-scratch = { path = "../pa-test-scratch", version = "0.10.0" }
+pa-test-scratch = { path = "../pa-test-scratch", version = "0.1.0" }
 
 [lints]
 workspace = true
