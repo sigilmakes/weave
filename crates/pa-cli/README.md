@@ -3,7 +3,7 @@
 The `wv` binary.
 
 ## Scope
-Argument parsing matching the TS CLI exactly, mode selection (interactive/headless/json/daemon subcommands), binary wiring of crates into processes, exit codes and user-facing errors. The daemon-forensics CLI (`incident.rs`, TS `src/cli/incident.ts`): the `wv incident` timeline command — log-source discovery (agent.jsonl plus its `.old` rotation, falling back to the newest per-daemon log), `--since`/`--until` window and `--session` filter parsing, and the report rendering; the shared classifier lives in pa-types (`pa_types::incident`) and the agents-view notice in pa-tui. Client-side MCP auth flows (`mcp_login.rs`): the `/mcp login`/`/mcp logout` hook the TUI calls — the TS interactive client's placement — resolving a server (settings `mcpServers` + the builtin catalog), running the pa-core OAuth login on the suspended terminal, and persisting through the shared auth store. The same placement serves the TUI's client-command hooks: provider auth (`provider_login.rs` — the `/login`/`/logout` catalog, the API-key store, the MCP device flow, the Prime Inference terminal login (`prime_inference_login.rs` — the API-key flow: prime-cli credential reuse, the paste prompt with the whoami access check, the numbered team selector); the subscription OAuth and the Prime browser challenge stay unported and report it), and the `/update` runner (`client_update.rs` — the out-of-band installer funnel with the output captured, the same body `wv update` runs; `installer_update.rs` is that CLI command's own driver, `--check` included), plus the TS-parity staged update flow (`update_flow/`, `self_update.rs` — the `package update` self target's body, kept for the TS-parity package corpus).
+Argument parsing matching the TS CLI exactly, mode selection (interactive/headless/json/daemon subcommands), binary wiring of crates into processes, exit codes and user-facing errors. The daemon-forensics CLI (`incident.rs`, TS `src/cli/incident.ts`): the `wv incident` timeline command — log-source discovery (agent.jsonl plus its `.old` rotation, falling back to the newest per-daemon log), `--since`/`--until` window and `--session` filter parsing, and the report rendering; the shared classifier lives in pa-types (`pa_types::incident`) and the agents-view notice in pa-tui. Client-side MCP auth flows (`mcp_login.rs`): the `/mcp login`/`/mcp logout` hook the TUI calls — the TS interactive client's placement — resolving a server (settings `mcpServers` + the builtin catalog), running the pa-core OAuth login on the suspended terminal, and persisting through the shared auth store. The same placement serves the TUI's client-command hooks: provider auth (`provider_login.rs` — the `/login`/`/logout` catalog, the API-key store, the MCP device flow, the Prime Inference terminal login (`prime_inference_login.rs` — the API-key flow: prime-cli credential reuse, the paste prompt with the whoami access check, the numbered team selector); the subscription OAuth and the Prime browser challenge stay unported and report it), and the `/update` runner (`client_update.rs` — the out-of-band run with the output captured; `installer_update.rs` is the `wv update` driver, whose unowned-install path only prints the package owner's instruction), plus the staged update flow (`update_flow/`, `self_update.rs` — the `package update` self target's body).
 
 ## Non-goals
 No business logic; it composes pa-daemon, pa-core, pa-tui, pa-ai via their public APIs only.
@@ -70,13 +70,13 @@ the internal `daemon start`/`open` commands, which are not reachable from the pu
 
 ## Packaged layout / kernel packaging
 
-The release artifact is exe-adjacent (TS install.sh native layout): the binary
+The release artifact is exe-adjacent: the binary
 plus `package.json` (the version manifest `--version` reads at runtime, with
 the compiled-in version as the fallback), `prime-agent-runtime/` (the kernel
 sidecar), `skills/`, and `docs/`. `scripts/package_release.py` (`make package`)
-assembles, validates, version-pins, hashes, and tars it; the hidden
-`--prime-agent-bootstrap` flag is the installer handoff that pre-bootstraps the
-kernel venv. Verifier: `tests/packaged_layout_e2e.rs`.
+assembles, validates, version-pins, hashes, and tars it. A session bootstraps
+the kernel venv from that sidecar on first use. Verifier:
+`tests/packaged_layout_e2e.rs`.
 
 ## Daemon discovery
 The discovery commands (`status`, `doctor [--fix]`, `shutdown [--force]`, TS

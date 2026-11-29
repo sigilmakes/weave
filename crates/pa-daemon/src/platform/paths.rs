@@ -24,8 +24,8 @@ fn socket_dir_for(tmp: &Path, uid: u32) -> PathBuf {
     let name = format!("weave-rust-{uid}");
     let dir = tmp.join(&name);
     // Reserve the longest generated endpoint. The byte cap is the portable
-    // non-Linux sun_path ceiling, and the installer and npm bridge use the
-    // same 103-byte probe so every launcher resolves the same directory.
+    // non-Linux sun_path ceiling, and every launcher probes the same 103
+    // bytes so they all resolve the same directory.
     let probe = dir.join("worker-000000000000-000000000000.sock");
     if probe.as_os_str().as_encoded_bytes().len() <= 103 {
         return dir;

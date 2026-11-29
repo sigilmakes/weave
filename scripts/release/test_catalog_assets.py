@@ -2,10 +2,7 @@
 """Test battery for the bundled-catalog build assets (catalog spec §5 gates).
 
 Offline: the fixture mode must produce assets that pass the FULL validation
-gates, the committed snapshots must copy verbatim, the packer must hard-fail on
-missing/invalid assets (negative tests), and the assets must land in the
-package layout the installer expects (assemble + verify against a synthetic
-repo tree, including the commit-stamped continuous flow).
+gates, and the committed snapshots must copy verbatim.
 
 Run: python3 scripts/release/test_catalog_assets.py  (or: make catalog-assets-gates)
 """
@@ -19,7 +16,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,17 +25,8 @@ REPO = SCRIPTS_DIR.parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bundle_catalog  # noqa: E402  (same release-scripts directory)
-from assemble_artifacts import TARGET_ALIASES  # noqa: E402  (same directory)
 
 BUNDLER = SCRIPTS_DIR / "bundle_catalog.py"
-ASSEMBLER = SCRIPTS_DIR / "assemble_artifacts.py"
-VERIFIER = SCRIPTS_DIR / "verify_release.py"
-PACKER = REPO / "scripts" / "package_release.py"
-
-HOST_TARGET = "x86_64-unknown-linux-gnu"
-# Archives carry the TS platform alias (the name the update flow's channel
-# manifest requires): wv-<version>-<platform>.tar.gz.
-HOST_ARCHIVE_PLATFORM = TARGET_ALIASES[HOST_TARGET]
 
 
 def run_cli(script, args, env_extra=None, cwd=None):
@@ -284,254 +271,6 @@ class CommittedSnapshots(unittest.TestCase):
                             ["generate", "--out", str(Path(tmp) / "assets")])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing committed catalog asset", result.stderr)
-
-
-class SyntheticRepo:
-    """A minimal repo tree the assembler/verifier/packer accept."""
-
-    def __init__(self, root: Path, version: str = "9.9.9", sha: str | None = None):
-        self.root = root
-        self.version = version
-        (root / "skills").mkdir(parents=True)
-        (root / "skills" / "skill.md").write_text("# skill\n")
-        (root / "LICENSE").write_text("license\n")
-        (root / "README.md").write_text("readme\n")
-        runtime = root / "runtime"
-        runtime.mkdir()
-        (runtime / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (runtime / "src" / "rlm").mkdir(parents=True)
-        (runtime / "src" / "rlm" / "repl.py").write_text("# fixture REPL\n")
-        # The exe-adjacent kernel runtime tree package_release.py stages.
-        kernel = root / "prime-agent-runtime"
-        (kernel / "src" / "rlm").mkdir(parents=True)
-        (kernel / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (kernel / "src" / "rlm" / "repl.py").write_text("# repl\n")
-        printed = version if sha is None else f"{version}-continuous.{sha}"
-        (runtime / "src" / "repl.py").write_text("# repl\n")
-        source = root / "wv.c"
-        source.write_text(f'#include <stdio.h>\nint main(void) {{ puts("{printed}"); return 0; }}\n')
-        self.raw_binary = root / "bin" / "cargo-wv"
-        self.raw_binary.parent.mkdir()
-        subprocess.run(["gcc", "-g", "-Wl,--build-id", "-o",
-                        str(self.raw_binary), str(source)], check=True)
-        self.binary = root / "bin" / "wv"
-        self.decoder = root / "bin" / f"wv-{version}-{HOST_ARCHIVE_PLATFORM}.debug.gz"
-        split = run_cli(SCRIPTS_DIR / "split_debug.py", [
-            "--binary", str(self.raw_binary), "--shipped", str(self.binary),
-            "--out", str(self.binary.parent), "--version", version, "--target", HOST_TARGET])
-        if split.returncode:
-            raise AssertionError(split.stderr)
-
-    def assemble(self, out_dir, catalog_assets=None, sha=None, target=HOST_TARGET):
-        args = [
-            "--repo-root", str(self.root), "--version", self.version,
-            "--target", target, "--binary", str(self.binary),
-            "--decoder", str(self.decoder),
-            "--runtime-dir", str(self.root / "runtime"),
-            "--out-dir", str(out_dir),
-        ]
-        if sha:
-            args += ["--sha", sha]
-        if catalog_assets is not None:
-            args += ["--catalog-assets", str(catalog_assets)]
-        return run_cli(ASSEMBLER, args)
-
-
-class PackerGates(unittest.TestCase):
-    """The release packer must hard-fail without validated assets, and valid
-    assets must land in the tarball layout the installer expects."""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.tmp = Path(self._tmp.name)
-        self.assets = self.tmp / "catalog-assets"
-        result = run_cli(BUNDLER, ["generate", "--fixture", "--out", str(self.assets)])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.repo = SyntheticRepo(self.tmp / "synrepo")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-        self._tmp.cleanup()
-
-    def test_packer_fails_without_catalog_assets(self):
-        out = self.tmp / "dist-missing"
-        result = self.repo.assemble(out, catalog_assets=None)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("missing bundled catalog assets", result.stderr)
-        # Nothing was packed: no archive, no manifest.
-        self.assertFalse(
-            (out / f"wv-9.9.9-{HOST_ARCHIVE_PLATFORM}.tar.gz").exists())
-        self.assertFalse((out / "manifest.json").exists())
-
-    def test_packers_never_ship_generated_skill_caches(self):
-        cache = self.repo.root / "skills" / "__pycache__"
-        cache.mkdir()
-        (cache / "skill.cpython-311.pyc").write_bytes(b"generated bytecode")
-        (self.repo.root / "skills" / "stale.pyc").write_bytes(b"generated bytecode")
-        assembled = self.repo.assemble(self.tmp / "assemble-caches", catalog_assets=self.assets)
-        self.assertEqual(assembled.returncode, 0, assembled.stderr)
-        archive = self.tmp / "assemble-caches" / f"wv-9.9.9-{HOST_ARCHIVE_PLATFORM}.tar.gz"
-        with tarfile.open(archive) as tar:
-            self.assertFalse(any("__pycache__" in name or name.endswith(".pyc") for name in tar.getnames()))
-        poisoned = self.tmp / "poisoned"
-        poisoned.mkdir()
-        shutil.copy2(archive, poisoned / archive.name)
-        with tarfile.open(poisoned / archive.name) as original:
-            items = [(member, original.extractfile(member).read() if member.isfile() else None)
-                     for member in original.getmembers()]
-        with tarfile.open(poisoned / archive.name, "w:gz") as bad:
-            for member, payload in items:
-                bad.addfile(member, io.BytesIO(payload) if payload is not None else None)
-            extra = tarfile.TarInfo("skills/__pycache__/skill.cpython-311.pyc")
-            extra.size = 1
-            bad.addfile(extra, io.BytesIO(b"x"))
-        checked = run_cli(VERIFIER, ["--dist-dir", str(poisoned), "--version", "9.9.9",
-                                     "--target", HOST_TARGET])
-        self.assertNotEqual(checked.returncode, 0)
-        self.assertIn("development cache entry", checked.stderr)
-        args = ["--root", str(self.repo.root), "--version", "9.9.9",
-                "--binary", str(self.repo.binary),
-                "--decoder", str(self.repo.decoder), "--skip-build",
-                "--catalog-assets", str(self.assets),
-                "--out-dir", str(self.tmp / "package-caches")]
-        packaged = run_cli(PACKER, args)
-        self.assertEqual(packaged.returncode, 0, packaged.stderr)
-        staged = self.tmp / "package-caches" / "wv-9.9.9-linux-x64" / "skills"
-        self.assertFalse(any("__pycache__" in str(path) or path.suffix == ".pyc"
-                             for path in staged.rglob("*")))
-
-    def test_packer_fails_on_invalid_assets(self):
-        cases = {
-            "corrupt-json": ("{\n", "{\n"),
-            "wrong-versions": (
-                json.dumps({"schemaVersion": 2, "models": []}),
-                json.dumps({"version": 3, "entries": []})),
-        }
-        for label, (models_body, plugins_body) in cases.items():
-            bad = self.tmp / f"assets-{label}"
-            bad.mkdir()
-            (bad / "models.bundled.json").write_text(models_body)
-            (bad / "mcp-services.bundled.json").write_text(plugins_body)
-            result = self.repo.assemble(self.tmp / f"dist-{label}", catalog_assets=bad)
-            self.assertNotEqual(result.returncode, 0, label)
-            self.assertIn("Invalid bundled", result.stderr, label)
-        # Under-minimum counts fail even with a well-formed envelope.
-        small = self.tmp / "assets-small"
-        small.mkdir()
-        (small / "models.bundled.json").write_text(
-            json.dumps({"schemaVersion": 1, "models": []}))
-        good_plugins = json.loads(
-            bundle_catalog.fixture_catalog_bodies()["mcp-services.bundled.json"])
-        (small / "mcp-services.bundled.json").write_text(json.dumps(good_plugins))
-        result = self.repo.assemble(self.tmp / "dist-small", catalog_assets=small)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("transport tuples", result.stderr)
-        # Missing one of the two files fails too.
-        half = self.tmp / "assets-half"
-        half.mkdir()
-        shutil.copyfile(self.assets / "models.bundled.json",
-                        half / "models.bundled.json")
-        result = self.repo.assemble(self.tmp / "dist-half", catalog_assets=half)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing bundled catalog asset", result.stderr)
-
-    def test_assets_land_in_the_tarball_the_installer_expects(self):
-        out = self.tmp / "dist"
-        result = self.repo.assemble(out, catalog_assets=self.assets)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("bundled catalog assets", result.stdout)
-        archive = out / f"wv-9.9.9-{HOST_ARCHIVE_PLATFORM}.tar.gz"
-        self.assertTrue(archive.is_file())
-        with tarfile.open(archive) as tar:
-            names = tar.getnames()
-            self.assertIn("models.bundled.json", names)
-            self.assertIn("mcp-services.bundled.json", names)
-            # The staged assets are byte-identical to the generated ones.
-            for name in ("models.bundled.json", "mcp-services.bundled.json"):
-                member = tar.extractfile(name)
-                self.assertEqual(member.read(),
-                                 (self.assets / name).read_bytes(), name)
-        # The full end-to-end verifier (payload shape, checksums, manifest,
-        # extracted catalog assets, livecheck) passes on the synthetic tree.
-        verify = run_cli(VERIFIER, ["--dist-dir", str(out), "--version", "9.9.9",
-                                   "--target", HOST_TARGET])
-        self.assertEqual(verify.returncode, 0, verify.stderr)
-        self.assertIn("catalog assets", verify.stdout)
-
-    def test_continuous_flow_stamps_and_verifies(self):
-        # The #274 pipeline: commit-stamped continuous builds carry the assets
-        # the same way, and verify enforces the stamp end to end.
-        sha = "0123456789abcdef0123456789abcdef01234567"
-        repo = SyntheticRepo(self.tmp / "synrepo-continuous",
-                             version="9.9.9", sha=sha)
-        out = self.tmp / "dist-continuous"
-        result = repo.assemble(out, catalog_assets=self.assets, sha=sha)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        verify = run_cli(VERIFIER, ["--dist-dir", str(out), "--version", "9.9.9",
-                                   "--target", HOST_TARGET, "--sha", sha])
-        self.assertEqual(verify.returncode, 0, verify.stderr)
-
-    def test_kernel_packer_gates_the_same_assets(self):
-        # package_release.py (the exe-adjacent kernel packaging) fails without
-        # assets and ships them beside the binary when they are valid.
-        args = ["--root", str(self.repo.root), "--version", "9.9.9",
-                "--binary", str(self.repo.binary), "--decoder", str(self.repo.decoder),
-                "--skip-build", "--out-dir", str(self.tmp / "release-package")]
-        without = run_cli(PACKER, args)
-        self.assertNotEqual(without.returncode, 0)
-        self.assertIn("missing bundled catalog assets", without.stderr)
-        with_assets = run_cli(PACKER, [*args, "--catalog-assets", str(self.assets)])
-        self.assertEqual(with_assets.returncode, 0, with_assets.stderr)
-        staged = self.tmp / "release-package" / "wv-9.9.9-linux-x64"
-        self.assertTrue((staged / "models.bundled.json").is_file())
-        self.assertTrue((staged / "mcp-services.bundled.json").is_file())
-
-    def test_kernel_packer_rejects_decoder_leak(self):
-        leaked = self.repo.root / "prime-agent-runtime" / "leak.debug.gz"
-        leaked.write_bytes(b"decoder-like payload")
-        out = self.tmp / "release-package-leak"
-        result = run_cli(PACKER, ["--root", str(self.repo.root), "--version", "9.9.9",
-                                  "--binary", str(self.repo.binary),
-                                  "--decoder", str(self.repo.decoder), "--out-dir", str(out),
-                                  "--catalog-assets", str(self.assets)])
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("decoder-like sidecar", result.stderr)
-        self.assertFalse(list(out.glob("*.tar.gz")))
-
-    def test_kernel_packer_requires_decoder_for_explicit_linux_binary(self):
-        result = run_cli(PACKER, ["--root", str(self.repo.root), "--version", "9.9.9",
-                                  "--binary", str(self.repo.binary),
-                                  "--out-dir", str(self.tmp / "release-package-raw"),
-                                  "--catalog-assets", str(self.assets)])
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("requires --decoder", result.stderr)
-
-    def test_linux_assembler_requires_split_binary_and_decoder(self):
-        base = ["--repo-root", str(self.repo.root), "--version", "9.9.9",
-                "--target", HOST_TARGET, "--runtime-dir", str(self.repo.root / "runtime"),
-                "--catalog-assets", str(self.assets), "--out-dir", str(self.tmp / "invalid")]
-        wrong_dir = self.tmp / "wrong-decoder"
-        wrong_dir.mkdir()
-        wrong_source = wrong_dir / "wrong.c"
-        wrong_source.write_text('int main(void) { return 17; }\n')
-        wrong_raw = wrong_dir / "cargo-wv"
-        subprocess.run(["gcc", "-g", "-Wl,--build-id", "-o", str(wrong_raw),
-                        str(wrong_source)], check=True)
-        split = run_cli(SCRIPTS_DIR / "split_debug.py", [
-            "--binary", str(wrong_raw), "--shipped", str(wrong_dir / "wv"),
-            "--out", str(wrong_dir), "--version", "9.9.9", "--target", HOST_TARGET])
-        self.assertEqual(split.returncode, 0, split.stderr)
-        wrong_decoder = wrong_dir / self.repo.decoder.name
-        for flags, error in (([], "requires explicit --binary"),
-                             (["--binary", str(self.repo.binary)], "requires explicit --binary"),
-                             (["--binary", str(self.repo.raw_binary),
-                               "--decoder", str(self.repo.decoder)], "still has DWARF"),
-                             (["--binary", str(self.repo.binary),
-                               "--decoder", str(wrong_decoder)], "build ID does not match")):
-            result = run_cli(ASSEMBLER, [*base, *flags])
-            self.assertNotEqual(result.returncode, 0, flags)
-            self.assertIn(error, result.stderr)
-        self.assertFalse(list((self.tmp / "invalid").glob("*.tar.gz")))
 
 
 if __name__ == "__main__":

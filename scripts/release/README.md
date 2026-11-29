@@ -81,7 +81,7 @@ a workspace pass does not replace installed-kernel evidence. Native
 verification is required before claiming this job passes on the fleet runner.
 
 For a minimal installed-kernel preparation probe, run the exact installed
-wrapper with `--prime-agent-bootstrap` under an isolated home and
+wrapper through `nix/runtime_kernel.py` under an isolated home and
 `PRIME_AGENT_KERNEL_VENV`. This uses the packaged runtime and locked Python
 kernel dependencies. It can download dependencies; it needs no provider keys.
 A real kernel cell must also pass before cutover. The installed-wrapper probe
@@ -104,22 +104,26 @@ a published stable `v0.1.0` release, or an explicit reviewed full SHA:
 
 ```text
 cd /config
-scripts/update-prime-agent <40-character-commit-SHA>
+just update-weave
 ```
 
 Review and validate that separate flake/lock change. Follow `/config`'s commit,
 push, and deployment rules; publishing a source release does not authorize a
 fleet pin update or deployment. Nix-owned installations refuse self-update and
-rollback through the upstream installer.
+rollback.
 
 ## Reference material, not publication authority
 
-The portable tools in `scripts/release/`, `scripts/package_release.py`,
-`install-rust.sh`, `install.ps1`, and the Homebrew drafts in `packaging/`
+The portable tools in `scripts/release/` and `scripts/package_release.py`
 preserve upstream implementation and test references.
 They are not a usable downstream release or installation procedure. Some retain
 upstream URLs, placeholder hashes, and unrelated version/tag conventions.
 Do not activate or run their publication/install paths for this fork.
+
+The portable installers (`install-rust.sh`, `install.ps1`), the npm migration
+bridge, the legacy native-compat overlay, and the channel-manifest tooling were
+removed: Weave ships through Nix, and no fork-owned host publishes archives,
+channel manifests, or npm packages.
 
 The active downstream workflow is `.forgejo/workflows/ci.yml`.
 `nix/check_workflows.py` rejects active GitHub mirror workflows and automatic

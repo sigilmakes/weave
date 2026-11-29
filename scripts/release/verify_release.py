@@ -31,7 +31,6 @@ from pathlib import Path
 
 # The bundled-catalog gate (same release-scripts directory).
 from bundle_catalog import validate_bundled_catalog_dir
-from native_compat import validate_compatibility_archive
 # The release platform alias the archive name carries (TS parity; the update
 # flow's channel manifest requires alias-named archives).
 from assemble_artifacts import (
@@ -42,10 +41,9 @@ from assemble_artifacts import (
 )
 
 # Must mirror STAGED_ENTRIES in assemble_artifacts.py and §5 of the design doc.
-# Every archive carries version metadata; Windows never had a native TS
-# installation.
-# The binary entry is the target's name (`wv.exe` on the MSVC
-# Windows target), resolved in `main` via `binary_name_for_target`.
+# Every archive carries version metadata. The binary entry is the target's name
+# (`wv.exe` on the MSVC Windows target), resolved in `main` via
+# `binary_name_for_target`.
 EXPECTED_TOP_LEVEL = {
     "wv",
     "prime-agent-runtime",
@@ -60,7 +58,6 @@ EXPECTED_TOP_LEVEL = {
     "mcp-services.bundled.json",
 }
 CONTINUOUS_EXTRA_TOP_LEVEL = {"package.json"}
-NATIVE_COMPAT_TOP_LEVEL = {"theme", "export-html", "photon_rs_bg.wasm", "PHOTON-LICENSE.md", "install.sh"}
 
 # Same shape as `continuous_version` in assemble_artifacts.py.
 CONTINUOUS_SUFFIX = "continuous"
@@ -105,8 +102,6 @@ def main() -> int:
 
     binary_name = binary_name_for_target(args.target)
     expected_top_level = (EXPECTED_TOP_LEVEL - {"wv"}) | {binary_name}
-    if binary_name != "wv.exe":
-        expected_top_level |= NATIVE_COMPAT_TOP_LEVEL
     expected_top_level |= (
         CONTINUOUS_EXTRA_TOP_LEVEL if (args.sha or args.expect_package_json)
         else set()
@@ -118,8 +113,6 @@ def main() -> int:
     archive = args.dist_dir / archive_name
     if not archive.is_file():
         fail(f"archive {archive} not found; run assemble_artifacts.py first")
-
-    validate_compatibility_archive(archive)
 
     # 1. Deterministic tarball shape: exact top-level payload, no link entries.
     with tarfile.open(archive) as tar:

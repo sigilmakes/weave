@@ -1,12 +1,9 @@
-//! The composition root's `/update` runner: the installer funnel with the
-//! output captured — the TUI stays mounted while the install runs, so the
-//! installer's own progress never writes to the live frame, and the
-//! failure tail becomes the error row's message. It follows the same
-//! update channel as `wv update`. Both surfaces consult the
-//! same pa-core Homebrew detector before entering the installer funnel.
+//! The composition root's `/update` runner. A Nix-owned or Homebrew-managed
+//! install reports its owner; a managed release install reuses the CLI's
+//! activation transaction; anything else has no update channel to fetch from.
+//! Nothing here reaches the network on its own.
 
 use pa_core::update::homebrew;
-use pa_core::update::installer::{self, InstallerOutput};
 
 #[derive(Clone, Default)]
 pub struct ClientUpdate;
@@ -52,17 +49,7 @@ impl pa_tui::update_command::UpdateCommands for ClientUpdate {
                 .map(|installed| installed.version().to_string())
                 .map_err(|error| error.to_string());
             }
-            match installer::run_installer(
-                Some(crate::installer_update::requested_installer_channel(None)),
-                InstallerOutput::Capture,
-            )
-            .await
-            {
-                Ok(installed) => Ok(installed
-                    .version
-                    .unwrap_or_else(|| "the latest build".to_string())),
-                Err(failure) => Err(failure.message),
-            }
+            Err(crate::installer_update::NOT_PUBLISHED_MESSAGE.to_string())
         })
     }
 }

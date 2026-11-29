@@ -210,9 +210,8 @@ def resolve_catalog_assets(args):
     if args.catalog_assets is None:
         raise SystemExit(
             "error: missing bundled catalog assets: run "
-            "`python3 scripts/release/bundle_catalog.py generate "
-            "--catalog-dir <prime-agent-catalog>` (CI: --network; offline "
-            "builds: --fixture) and pass --catalog-assets <dir>"
+            "`python3 scripts/release/bundle_catalog.py generate --out <dir>` "
+            "and pass --catalog-assets <dir>"
         )
     validate_bundled_catalog_dir(args.catalog_assets)
     return args.catalog_assets
