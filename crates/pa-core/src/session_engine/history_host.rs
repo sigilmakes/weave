@@ -422,7 +422,7 @@ async fn edit(
     let window = runtime.context_window.unwrap_or_default();
     let counts_line = format!(
         "dropped {}, replaced {}, inserted {}",
-        counts.dropped, counts.replaced, counts.inserted
+        counts.counts.dropped, counts.counts.replaced, counts.counts.inserted
     );
     let Ok(live) = requests.assemble_live_view().await else {
         // The row is written and the walk validated it before the write, so a

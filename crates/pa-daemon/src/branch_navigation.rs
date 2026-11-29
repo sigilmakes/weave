@@ -64,16 +64,28 @@ impl TreeNavigation {
     /// `get_session_tree`: every entry in file order with its label plus the
     /// current leaf id (TS `getFlatTree` + `getLeafId`).
     pub(crate) fn get_session_tree(&self) -> DaemonResponse {
-        let core = self.core.lock().unwrap();
-        match core.store.as_ref() {
-            Some(store) => response_success(
-                None,
-                "get_session_tree",
-                Some(json!({
-                    "flatNodes": session_tree::flat_tree(store),
-                    "leafId": store.leaf_id(),
-                })),
-            ),
+        let snapshot = {
+            let core = self.core.lock().unwrap();
+            core.store.as_ref().map(|store| {
+                (
+                    session_tree::session_view(store),
+                    store.leaf_id().map(str::to_owned),
+                )
+            })
+        };
+        match snapshot {
+            Some((view, leaf_id)) => {
+                let flat = session_tree::flat_nodes(&view);
+                response_success(
+                    None,
+                    "get_session_tree",
+                    Some(json!({
+                        "flatNodes": flat,
+                        "leafId": leaf_id,
+                        "view": view,
+                    })),
+                )
+            }
             None => response_failure(
                 None,
                 "get_session_tree",

@@ -19,6 +19,7 @@ pub mod memory_release;
 pub mod model_refresh;
 pub mod platform;
 pub mod session;
+pub mod session_view;
 pub mod skill_blocks;
 pub mod slash_commands;
 pub mod themes;

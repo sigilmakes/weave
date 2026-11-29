@@ -3,7 +3,6 @@
 //! tree the `/tree` view reads, and the branched-file creation behind `fork`.
 //! Typed-entry queries round-trip through `pa_types::session::FileEntry`.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
@@ -11,40 +10,7 @@ use serde_json::{json, Value};
 
 use crate::session_store::{new_entry_id, session_file_name, SessionEntry, SessionFile};
 use pa_types::session::FileEntry;
-
-/// The active label state: latest `label` entry per target (TS `labelsById`/`labelTimestampsById`).
-#[derive(Debug, Default)]
-pub struct LabelState {
-    pub labels: HashMap<String, String>,
-    pub timestamps: HashMap<String, String>,
-}
-
-impl LabelState {
-    /// Scan the entries in file order; the last label entry for a target
-    /// wins, and a null label clears it.
-    pub fn from_entries(entries: &[SessionEntry]) -> Self {
-        let mut state = LabelState::default();
-        for entry in entries {
-            if entry.type_ == "label" {
-                let target = entry.fields.get("targetId").and_then(Value::as_str);
-                let (Some(target), Some(label)) =
-                    (target, entry.fields.get("label").and_then(Value::as_str))
-                else {
-                    if let Some(target) = target {
-                        state.labels.remove(target);
-                        state.timestamps.remove(target);
-                    }
-                    continue;
-                };
-                state.labels.insert(target.to_string(), label.to_string());
-                state
-                    .timestamps
-                    .insert(target.to_string(), entry.timestamp.clone());
-            }
-        }
-        state
-    }
-}
+use pa_types::session_view::{InputRow, SessionView};
 
 /// The full entry list as typed pa-types entries (wire-identical JSON
 /// round-trip; unknown kinds degrade to `FileEntry::Unknown`).
@@ -58,30 +24,36 @@ pub fn file_entries(store: &SessionFile) -> Vec<FileEntry> {
         .collect()
 }
 
-/// `get_session_tree`: every entry in file order with its active label, the
-/// wire `flatNodes` shape.
+/// Project the store's rows at its current leaf.
 #[must_use]
-pub fn flat_tree(store: &SessionFile) -> Vec<Value> {
-    let labels = LabelState::from_entries(store.entries());
-    store
-        .entries()
+pub fn session_view(store: &SessionFile) -> SessionView {
+    let entries = pa_core::session::view::rows_without_header(&file_entries(store));
+    let rows: Vec<InputRow> = entries.into_iter().map(InputRow::owned).collect();
+    pa_core::session::view::from_log(&rows, store.leaf_id(), &[])
+}
+
+/// `get_session_tree`: every recorded row in file order with its active label,
+/// the wire `flatNodes` shape, derived from one [`SessionView`].
+#[must_use]
+pub fn flat_nodes(view: &SessionView) -> Vec<Value> {
+    view.rows
         .iter()
-        .map(|entry| {
-            let entry = serde_json::to_value(entry).unwrap_or(Value::Null);
+        .map(|row| {
+            let entry = serde_json::to_value(&row.entry).unwrap_or(Value::Null);
             let mut node = json!({ "entry": entry });
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                if let Some(label) = labels.labels.get(id) {
-                    node["label"] = json!(label);
-                    node["labelTimestamp"] = json!(labels
-                        .timestamps
-                        .get(id)
-                        .map(String::as_str)
-                        .unwrap_or_default());
-                }
+            if let Some(label) = &row.label {
+                node["label"] = json!(label.text);
+                node["labelTimestamp"] = json!(label.timestamp);
             }
             node
         })
         .collect()
+}
+
+/// The flat tree for a store, from one projection.
+#[must_use]
+pub fn flat_tree(store: &SessionFile) -> Vec<Value> {
+    flat_nodes(&session_view(store))
 }
 
 /// `get_user_messages_for_forking`: user messages with their text, in file order.
@@ -235,7 +207,7 @@ impl SessionFile {
             .ok_or_else(|| anyhow!("Entry {leaf_id} not found"))?;
         let path_without_labels: Vec<&SessionEntry> =
             path.iter().filter(|entry| entry.type_ != "label").collect();
-        let labels = LabelState::from_entries(self.entries());
+        let labels = session_view(self).facts.labels;
         let path_ids: Vec<&str> = path_without_labels
             .iter()
             .map(|entry| entry.id.as_str())
@@ -262,17 +234,13 @@ impl SessionFile {
         // parented onto the path tail, keeping their original timestamps).
         let mut parent = path_without_labels.last().map(|entry| entry.id.clone());
         for id in &path_ids {
-            if let Some(label) = labels.labels.get(*id) {
+            if let Some(label) = labels.get(*id) {
                 let entry = SessionEntry {
                     type_: "label".to_string(),
                     id: new_entry_id(&forked.by_id),
                     parent_id: parent.clone(),
-                    timestamp: labels
-                        .timestamps
-                        .get(*id)
-                        .cloned()
-                        .unwrap_or_else(crate::util::now_iso),
-                    fields: json!({ "targetId": id, "label": label }),
+                    timestamp: label.timestamp.clone(),
+                    fields: json!({ "targetId": id, "label": label.text }),
                 };
                 parent = Some(entry.id.clone());
                 forked.adopt_entry(entry);
@@ -323,7 +291,7 @@ impl SessionFile {
                 .ok_or_else(|| anyhow!("Entry {leaf_id} not found"))?,
             None => Vec::new(),
         };
-        let labels = LabelState::from_entries(self.entries());
+        let labels = session_view(self).facts.labels;
         let path_without_labels: Vec<SessionEntry> = path
             .into_iter()
             .filter(|entry| entry.type_ != "label")
@@ -340,17 +308,13 @@ impl SessionFile {
         }
         let mut parent = self.leaf_id.clone();
         for id in &path_ids {
-            if let Some(label) = labels.labels.get(id) {
+            if let Some(label) = labels.get(id) {
                 let entry = SessionEntry {
                     type_: "label".to_string(),
                     id: new_entry_id(&self.by_id),
                     parent_id: parent.clone(),
-                    timestamp: labels
-                        .timestamps
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(crate::util::now_iso),
-                    fields: json!({ "targetId": id, "label": label }),
+                    timestamp: label.timestamp.clone(),
+                    fields: json!({ "targetId": id, "label": label.text }),
                 };
                 parent = Some(entry.id.clone());
                 self.adopt_entry(entry);
@@ -444,8 +408,8 @@ mod tests {
         store.append_label_change(&a, Some("one")).unwrap();
         store.append_label_change(&a, Some("two")).unwrap();
         store.append_label_change(&a, None).unwrap();
-        let state = LabelState::from_entries(store.entries());
-        assert_eq!(state.labels.get(&a), None);
+        let view = session_view(&store);
+        assert_eq!(view.facts.labels.get(&a), None);
     }
 
     #[pa_test_scratch::pa_test]

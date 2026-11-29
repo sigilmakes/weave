@@ -1,0 +1,4 @@
+- `get_session_tree` now carries `view`, one pure projection of the session log: record order with depth, children, labels, and per-row place (`inView`, `applied`, `stale`, `dropped`, `covered`, `notSent`, `offPath`), plus the live request view, edit effects, and usage drift. `flatNodes` and `leafId` are derived from the same projection, so their shape is unchanged.
+- A recorded context edit that no longer resolves reports the walk's own message instead of only a count, and an edit row reports what it dropped, replaced, and inserted with before/after view sizes.
+- The unused `SessionTree`/`get_tree`/`get_flat_tree` builders and the daemon's duplicate label state are gone; labels come from the view.
+- `view.live.estimate` counts only entries that are actually sent: inserted notes and the native archive's view-only summary are addressable but excluded, so the figure stays comparable with provider usage.

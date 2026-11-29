@@ -2,14 +2,15 @@
 pub mod artifacts;
 pub mod discovery;
 mod history;
-pub use history::UsageDrift;
 pub(crate) use history::{walk_history, HistoryEntry, HistoryWalk};
+pub use pa_types::session_view::UsageDrift;
 pub mod manager;
 pub mod manager_ext;
 pub mod metadata;
 pub mod read;
 pub mod storage;
-pub mod tree;
+pub mod view;
+pub use view::{from_log, rows_without_header};
 pub mod window;
 mod window_cache;
 
