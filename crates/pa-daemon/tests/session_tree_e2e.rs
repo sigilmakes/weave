@@ -229,6 +229,20 @@ fn session_tree_commands_over_the_supervisor_wire() {
     let leaf_id = tree["data"]["leafId"].as_str().expect("leafId").to_string();
     assert!(!leaf_id.is_empty());
     assert!(flat.iter().all(|node| node["entry"]["id"].is_string()));
+    let view = tree["data"]["view"].as_object().expect("view");
+    let rows = view["rows"].as_array().expect("view rows");
+    assert_eq!(rows.len(), flat.len(), "one view row per flat node");
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], serde_json::json!(index));
+        assert!(row["entry"]["id"].is_string());
+    }
+    assert!(
+        !view["live"]["entries"]
+            .as_array()
+            .expect("live entries")
+            .is_empty(),
+        "the active leaf has a live view"
+    );
     let first_user = flat
         .iter()
         .find(|node| {
@@ -278,6 +292,16 @@ fn session_tree_commands_over_the_supervisor_wire() {
         .find(|node| node["entry"]["id"] == first_user_id.as_str())
         .expect("the labeled node");
     assert_eq!(labeled_node["label"], serde_json::json!("checkpoint"));
+    let labeled_row = tree["data"]["view"]["rows"]
+        .as_array()
+        .expect("view rows")
+        .iter()
+        .find(|row| row["entry"]["id"] == first_user_id.as_str())
+        .expect("the labeled row");
+    assert_eq!(
+        labeled_row["label"]["text"],
+        serde_json::json!("checkpoint")
+    );
 
     client.send_command(
         "f0",

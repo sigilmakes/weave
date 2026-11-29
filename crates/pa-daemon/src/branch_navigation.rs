@@ -66,14 +66,18 @@ impl TreeNavigation {
     pub(crate) fn get_session_tree(&self) -> DaemonResponse {
         let core = self.core.lock().unwrap();
         match core.store.as_ref() {
-            Some(store) => response_success(
-                None,
-                "get_session_tree",
-                Some(json!({
-                    "flatNodes": session_tree::flat_tree(store),
-                    "leafId": store.leaf_id(),
-                })),
-            ),
+            Some(store) => {
+                let view = session_tree::session_view(store);
+                response_success(
+                    None,
+                    "get_session_tree",
+                    Some(json!({
+                        "flatNodes": session_tree::flat_nodes(&view),
+                        "leafId": store.leaf_id(),
+                        "view": view,
+                    })),
+                )
+            }
             None => response_failure(
                 None,
                 "get_session_tree",

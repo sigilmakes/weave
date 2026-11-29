@@ -9,7 +9,6 @@ use pa_types::session::{
     SessionStateStatus,
 };
 
-use super::tree::SessionTree;
 use super::CURRENT_SESSION_VERSION;
 
 #[cfg(test)]

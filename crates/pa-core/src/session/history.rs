@@ -13,6 +13,7 @@ use pa_types::session::{
     ContextArchive, ContextChange, ContextEditEntry, ContextRange, ContextRangeEnd, ContextRole,
     ContextSelector, ContextTarget, FileEntry,
 };
+use pa_types::session_view::{EntryRef, Size, Touch, TouchKind, UsageDrift};
 
 use super::{create_custom_message, timestamp_to_millis};
 use crate::session_engine::compaction::estimate_tokens;
@@ -36,6 +37,15 @@ pub struct HistoryEntry {
     /// Position in the session's recorded order; stable across later edits, so
     /// a view sort can fall back to it.
     pub seq: usize,
+    /// The edit and slot that created this entry, for inserted entries.
+    pub(crate) inserted: Option<InsertedRef>,
+}
+
+/// Identity of one entry an edit inserted, stable across later edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InsertedRef {
+    pub edit: String,
+    pub slot: u32,
 }
 
 /// What one applied edit removed, replaced, and inserted.
@@ -46,27 +56,55 @@ pub struct EditCounts {
     pub inserted: usize,
 }
 
-/// How far the newest provider-reported usage has drifted from what the view
-/// now costs, because a context edit changed what came before it. Entries a
-/// replaced or dropped row contributed are estimated per entry, so the
-/// correction is bounded by that entry's own estimate.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct UsageDrift {
-    /// Signed token delta from edits applied above the newest usage anchor.
-    pub tokens: i64,
-    /// Set when the anchor itself stopped being sent, so no observed usage
-    /// describes this view any more.
+/// What one applied edit did to the live view.
+#[derive(Debug, Clone)]
+pub struct Applied {
+    pub counts: EditCounts,
+    /// The live view size before this row applied.
+    pub before: Size,
+    /// The live view size after this row applied.
+    pub after: Size,
+    /// Change in the usage correction contributed by this edit.
+    pub drift_delta: i64,
+    /// This edit moved the newest usage anchor out of the view.
     pub anchor_lost: bool,
-    /// Timestamp of the newest compaction on the path. Usage reported at or
-    /// before it describes a view this request no longer sends, and neither
-    /// does any correction computed above it.
-    pub boundary: Option<u64>,
+    /// Entries this edit dropped, replaced, or inserted, in view order.
+    pub touched: Vec<Touch>,
 }
 
-impl UsageDrift {
+/// Which row removed an entry from the live view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenBy {
+    Edit(usize),
+    Compaction(usize),
+}
+
+/// The outcome of one recorded edit row, as the walk applied it.
+#[derive(Debug, Clone)]
+pub(crate) enum WalkEditResult {
+    Applied(Applied),
+    Stale(String),
+}
+
+/// Provenance the walk records for the projection, all captured on its single
+/// pass over the path.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WalkTrace {
+    /// Record row -> the edit or compaction row that removed it.
+    pub hidden_by: HashMap<usize, HiddenBy>,
+    /// Record row -> the edit row that replaced its text.
+    pub replaced_by: HashMap<usize, usize>,
+    /// Context edit row -> its outcome.
+    pub edit_results: HashMap<usize, WalkEditResult>,
+    /// The compaction row whose archive the walk accepted.
+    pub archive_source: Option<usize>,
+}
+
+impl WalkTrace {
+    /// The row that removed a record row from the view, when the walk recorded one.
     #[must_use]
-    pub fn is_clean(self) -> bool {
-        self.tokens == 0 && !self.anchor_lost
+    pub(crate) fn removed_by(&self, source: usize) -> Option<HiddenBy> {
+        self.hidden_by.get(&source).copied()
     }
 }
 
@@ -95,6 +133,24 @@ pub struct HistoryWalk {
     pub skipped_edits: usize,
     /// Correction the newest usage anchor needs because edits changed the view.
     pub usage_drift: UsageDrift,
+    /// Provenance captured on this pass, for the session view projection.
+    trace: WalkTrace,
+    /// The edit row currently being applied, as `(record index, id)`.
+    current_edit: Option<(usize, Option<String>)>,
+}
+
+impl HistoryWalk {
+    /// Provenance captured on this pass.
+    #[must_use]
+    pub(crate) fn trace(&self) -> &WalkTrace {
+        &self.trace
+    }
+
+    /// Record positions on the root-to-leaf path, in root-to-leaf order.
+    #[must_use]
+    pub(crate) fn path_rows(&self) -> &[usize] {
+        &self.path
+    }
 }
 
 /// Walk the root-to-leaf path and apply every substitution on it.
@@ -128,6 +184,8 @@ pub fn walk_history(entries: &[FileEntry], leaf_id: Option<&str>) -> HistoryWalk
         archive_source: None,
         skipped_edits: 0,
         usage_drift: UsageDrift::default(),
+        trace: WalkTrace::default(),
+        current_edit: None,
     };
     let Some(leaf_index) = leaf_index else {
         return walk;
@@ -216,8 +274,21 @@ impl HistoryWalk {
             FileEntry::ContextEdit { payload, .. } => {
                 let payload = payload.clone();
                 let timestamp = timestamp_to_millis(entries[index].timestamp());
-                if self.apply(&payload, timestamp).is_err() {
-                    self.skipped_edits += 1;
+                self.current_edit = Some((index, entries[index].id().map(str::to_owned)));
+                let outcome = self.apply(&payload, timestamp);
+                self.current_edit = None;
+                match outcome {
+                    Ok(applied) => {
+                        self.trace
+                            .edit_results
+                            .insert(index, WalkEditResult::Applied(applied));
+                    }
+                    Err(error) => {
+                        self.skipped_edits += 1;
+                        self.trace
+                            .edit_results
+                            .insert(index, WalkEditResult::Stale(error));
+                    }
                 }
             }
             _ => self.push(entries, index),
@@ -256,6 +327,7 @@ impl HistoryWalk {
             message: Some(message),
             turn,
             seq,
+            inserted: None,
         });
     }
 
@@ -269,6 +341,7 @@ impl HistoryWalk {
     fn apply_compaction(&mut self, entries: &[FileEntry], index: usize, payload: &CompactionEntry) {
         self.archive.clone_from(&payload.context_archive);
         self.archive_source = Some(index);
+        self.trace.archive_source = Some(index);
         let portable = self.archive.as_ref().is_none_or(|archive| {
             matches!(
                 archive.representation,
@@ -307,6 +380,11 @@ impl HistoryWalk {
             if keep {
                 retained.push(entry);
             } else {
+                if let Some(source) = source {
+                    self.trace
+                        .hidden_by
+                        .insert(source, HiddenBy::Compaction(index));
+                }
                 self.hidden.push(entry);
             }
         }
@@ -332,6 +410,7 @@ impl HistoryWalk {
                 message: None,
                 turn,
                 seq: self.next_seq,
+                inserted: None,
             });
             self.next_seq += 1;
             self.turn = 0;
@@ -370,14 +449,25 @@ impl HistoryWalk {
     /// dropped without its call, a changed assistant tool call, a selector off
     /// the current path, a range spanning branches, an unknown op, or a key the
     /// op does not use.
-    pub fn apply(&mut self, edit: &ContextEditEntry, timestamp: u64) -> Result<EditCounts, String> {
+    pub fn apply(&mut self, edit: &ContextEditEntry, timestamp: u64) -> Result<Applied, String> {
         let snapshot = self.entries.clone();
+        let before = view_size(&snapshot);
+        let before_turns = turn_numbers(&snapshot);
+        let before_drift = self.usage_drift;
+        let was_anchor_lost = before_drift.anchor_lost;
+        let edit_source = self.current_edit.as_ref().map(|(index, _)| *index);
+        let edit_id = self
+            .current_edit
+            .as_ref()
+            .and_then(|(_, id)| id.clone())
+            .unwrap_or_default();
         let anchor = last_usage_anchor(&snapshot);
         let mut drift = self.usage_drift;
         let mut anchor_lost = drift.anchor_lost;
         let mut dropped: HashSet<usize> = HashSet::new();
         let mut replaced: HashMap<usize, HistoryEntry> = HashMap::new();
         let mut inserted: Vec<(usize, HistoryEntry)> = Vec::new();
+        let mut insert_slot = 0u32;
         for change in &edit.changes {
             match change {
                 ContextChange::Drop { at } => {
@@ -447,7 +537,10 @@ impl HistoryWalk {
                         &snapshot,
                         self.turn.max(1),
                         timestamp,
+                        &edit_id,
+                        insert_slot,
                     );
+                    insert_slot += 1;
                     if anchor.is_some_and(|anchor| after_position.map_or(0, |at| at + 1) <= anchor)
                         && entry.message.is_some()
                     {
@@ -461,43 +554,113 @@ impl HistoryWalk {
         let mut view = Vec::with_capacity(snapshot.len() + inserted.len());
         let mut hidden = Vec::new();
         let mut counts = EditCounts::default();
+        let mut touched: Vec<(usize, u8, Touch)> =
+            Vec::with_capacity(dropped.len() + replaced.len() + inserted.len());
         let mut cursor = 0usize;
         for (position, entry) in snapshot.iter().enumerate() {
             while cursor < inserted.len() && inserted[cursor].0 == position {
-                view.push(inserted[cursor].1.clone());
+                let inserted_entry = &inserted[cursor].1;
+                view.push(inserted_entry.clone());
                 counts.inserted += 1;
+                touched.push((
+                    inserted[cursor].0,
+                    2,
+                    Touch {
+                        kind: TouchKind::Insert,
+                        reference: entry_reference(inserted_entry, &edit_id),
+                        turn: 0,
+                        tokens_before: 0,
+                        tokens_after: inserted_entry.tokens,
+                    },
+                ));
                 cursor += 1;
             }
             if dropped.contains(&position) {
                 hidden.push(entry.clone());
                 counts.dropped += 1;
+                touched.push((
+                    position,
+                    0,
+                    Touch {
+                        kind: TouchKind::Drop,
+                        reference: entry_reference(entry, &edit_id),
+                        turn: before_turns.get(position).copied().unwrap_or(1),
+                        tokens_before: entry.tokens,
+                        tokens_after: 0,
+                    },
+                ));
                 continue;
             }
             if let Some(entry) = replaced.get(&position) {
                 counts.replaced += 1;
+                touched.push((
+                    position,
+                    1,
+                    Touch {
+                        kind: TouchKind::Replace,
+                        reference: entry_reference(&snapshot[position], &edit_id),
+                        turn: 0,
+                        tokens_before: snapshot[position].tokens,
+                        tokens_after: entry.tokens,
+                    },
+                ));
                 view.push(entry.clone());
                 continue;
             }
             view.push(entry.clone());
         }
         while cursor < inserted.len() {
-            view.push(inserted[cursor].1.clone());
+            let inserted_entry = &inserted[cursor].1;
+            view.push(inserted_entry.clone());
             counts.inserted += 1;
+            touched.push((
+                inserted[cursor].0,
+                2,
+                Touch {
+                    kind: TouchKind::Insert,
+                    reference: entry_reference(inserted_entry, &edit_id),
+                    turn: 0,
+                    tokens_before: 0,
+                    tokens_after: inserted_entry.tokens,
+                },
+            ));
             cursor += 1;
         }
         check_tool_calls(&snapshot, &view, &dropped)?;
-        let touched: HashSet<usize> = dropped
+        let touched_sources: HashSet<usize> = dropped
             .iter()
             .chain(replaced.keys())
             .filter_map(|position| snapshot[*position].source)
             .collect();
         let archive_touched = self
             .archive_source
-            .is_some_and(|source| touched.contains(&source));
+            .is_some_and(|source| touched_sources.contains(&source));
         if archive_touched {
             // The archive's own row left the view, so the prefix it expanded is
             // gone with it and no provider observation describes what remains.
             anchor_lost = true;
+        }
+        let after = view_size(&view);
+        let after_turns = turn_numbers(&view);
+        for (_, _, touch) in &mut touched {
+            if touch.turn == 0 {
+                touch.turn = turn_at_touch(touch, &view, &after_turns);
+            }
+        }
+        touched.sort_by_key(|(position, tie, _)| (*position, *tie));
+        for position in &dropped {
+            if let Some(source) = snapshot[*position].source {
+                self.trace
+                    .hidden_by
+                    .insert(source, HiddenBy::Edit(edit_source.unwrap_or(usize::MAX)));
+            }
+        }
+        for position in replaced.keys() {
+            if let Some(source) = snapshot[*position].source {
+                self.trace
+                    .replaced_by
+                    .insert(source, edit_source.unwrap_or(usize::MAX));
+            }
         }
         self.hidden.extend(hidden);
         self.entries = view;
@@ -510,7 +673,14 @@ impl HistoryWalk {
             self.archive = None;
             self.archive_source = None;
         }
-        Ok(counts)
+        Ok(Applied {
+            counts,
+            before,
+            after,
+            drift_delta: self.usage_drift.tokens - before_drift.tokens,
+            anchor_lost: self.usage_drift.anchor_lost && !was_anchor_lost,
+            touched: touched.into_iter().map(|(_, _, touch)| touch).collect(),
+        })
     }
 
     fn resolve_point(
@@ -618,6 +788,63 @@ impl HistoryWalk {
     }
 }
 
+/// The live view size: entry count and token estimate.
+fn view_size(entries: &[HistoryEntry]) -> Size {
+    Size {
+        entries: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+        estimate: entries.iter().map(|entry| entry.tokens).sum(),
+    }
+}
+
+/// View-relative turn numbers: start at 1 and advance on each user-role entry.
+pub(crate) fn turn_numbers(entries: &[HistoryEntry]) -> Vec<u32> {
+    let mut turn = 0u32;
+    entries
+        .iter()
+        .map(|entry| {
+            if entry.role == ContextRole::User {
+                turn = turn.saturating_add(1);
+            }
+            turn.max(1)
+        })
+        .collect()
+}
+
+/// What a touch names: a record id, or the edit and slot that inserted it.
+fn entry_reference(entry: &HistoryEntry, edit_id: &str) -> EntryRef {
+    if let Some(id) = &entry.id {
+        return EntryRef::Record(id.clone());
+    }
+    match &entry.inserted {
+        Some(inserted) => EntryRef::Inserted {
+            edit: inserted.edit.clone(),
+            slot: inserted.slot,
+        },
+        None => EntryRef::Inserted {
+            edit: edit_id.to_string(),
+            slot: 0,
+        },
+    }
+}
+
+/// The view-relative turn at a touched entry's position in the resulting view.
+fn turn_at_touch(touch: &Touch, view: &[HistoryEntry], turns: &[u32]) -> u32 {
+    let position = match &touch.reference {
+        EntryRef::Record(id) => view
+            .iter()
+            .position(|entry| entry.id.as_deref() == Some(id)),
+        EntryRef::Inserted { edit, slot } => view.iter().position(|entry| {
+            entry
+                .inserted
+                .as_ref()
+                .is_some_and(|reference| reference.edit == *edit && reference.slot == *slot)
+        }),
+    };
+    position
+        .and_then(|position| turns.get(position).copied())
+        .unwrap_or(1)
+}
+
 /// The newest view position whose message carries provider-reported usage.
 fn last_usage_anchor(snapshot: &[HistoryEntry]) -> Option<usize> {
     snapshot.iter().rposition(|entry| {
@@ -697,10 +924,16 @@ fn inserted_entry(
     snapshot: &[HistoryEntry],
     fallback_turn: usize,
     timestamp: u64,
+    edit: &str,
+    slot: u32,
 ) -> HistoryEntry {
     let neighbour = anchor.and_then(|position| snapshot.get(position));
     let turn = neighbour.map_or(fallback_turn, |entry| entry.turn);
     let seq = neighbour.map_or(usize::MAX, |entry| entry.seq);
+    let inserted = Some(InsertedRef {
+        edit: edit.to_string(),
+        slot,
+    });
     if role == ContextRole::Notes {
         return HistoryEntry {
             id: None,
@@ -711,6 +944,7 @@ fn inserted_entry(
             message: None,
             turn,
             seq,
+            inserted,
         };
     }
     let message = AgentMessage::User(UserMessage {
@@ -727,6 +961,7 @@ fn inserted_entry(
         message: Some(message),
         turn,
         seq,
+        inserted,
     }
 }
 
@@ -992,7 +1227,8 @@ mod tests {
         let mut walk = walk_history(&entries, None);
         let counts = walk
             .apply(&edit(vec![ContextChange::Drop { at: range(5, 8) }]), 0)
-            .unwrap();
+            .unwrap()
+            .counts;
         assert_eq!(counts.dropped, 3);
         assert_eq!(walk.entries.len(), 17);
         assert_eq!(walk.hidden.len(), 3);
@@ -1018,7 +1254,8 @@ mod tests {
                 }]),
                 0,
             )
-            .unwrap();
+            .unwrap()
+            .counts;
         assert_eq!(counts.inserted, 1);
         assert_eq!(walk.entries.len(), 4);
         assert_eq!(walk.entries[3].role, ContextRole::Notes);
