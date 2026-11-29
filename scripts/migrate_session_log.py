@@ -360,7 +360,7 @@ def parser():
         "--root",
         type=Path,
         default=Path.home() / ".weave" / "agent" / "sessions",
-        help="session log directory (default: ~/.prime/agent/sessions)",
+        help="session log directory (default: ~/.weave/agent/sessions)",
     )
     arguments.add_argument(
         "--backup-root",

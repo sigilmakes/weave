@@ -32,7 +32,7 @@ So the line is the row again, and these facts follow:
 - **The envelope still reads.** A line that parses as the old envelope is
   accepted when its checksum validates and its `seq` equals the line's position
   (`line.rs::parse`). The enveloped session files already on disk — 39 in
-  `~/.prime/agent/sessions`, of which 35 are closed and 4 are in use — therefore
+  `~/.weave/agent/sessions`, of which 35 are closed and 4 are in use — therefore
   load, and a row appended to one of them is read by this core as well. A file
   that holds both shapes reads line by line: each line's position is its own.
 - **A half-written envelope is damage, never a row.** A line that names any
