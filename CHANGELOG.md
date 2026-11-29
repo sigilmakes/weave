@@ -3,6 +3,15 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.1.1] - 2026-11-29
+
+- Codex catalog discovery now queries at the current client-version ceiling and projects the ids it discovers through the builtin Codex template, so `gpt-6.2-sol` resolves with the context limit and rates the API reports instead of the gpt-5.5 fallback.
+- A builtin provider can carry discovered ids that the curated catalog does not list; custom providers keep rejecting them.
+- Ollama Cloud costs are derived from each model's published rate page, including the weekday peak window and off-peak half rate, instead of being recorded as zero.
+- A rate fetch that fails keeps the last-good snapshot and logs a reason rather than recording a zero cost.
+- `scripts/session_costs` rewrites recorded session costs byte-for-byte from those rates, with a dry run, manifests, and restore.
+- Documented `context_edit` session rows: what they persist, how replay re-derives the view, and what the append-only record keeps.
+
 ## [0.1.0] - 2026-11-29
 
 - A corrupted line in the RLM spawn ledger is now skipped and logged instead of failing every ledger read, so session listings and new subagent spawns keep working.
