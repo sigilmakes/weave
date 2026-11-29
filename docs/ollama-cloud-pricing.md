@@ -1,10 +1,10 @@
 # Ollama Cloud pricing
 
 Weave records a cost for every assistant message. For Ollama Cloud that cost
-comes from Ollama's published per-model list rates, because this account's
-usage API cannot supply it. This page describes where the rates come from, how
-they are cached, how the peak schedule is chosen, and what the number does and
-does not mean.
+comes from Ollama's published per-model list rates, because the usage API did
+not supply per-request money when tested (see below). This page describes where
+the rates come from, how they are cached, how the peak schedule is chosen, and
+what the number does and does not mean.
 
 ## Where the rates come from
 
@@ -39,22 +39,62 @@ the normal case. Top-level rate fields always carry the off-peak rate when two
 schedules exist; the peak rate lives beside them.
 
 `Model.cost` is static on the catalog entry and cannot vary per message. The
-catalog refresh therefore selects the schedule in effect at refresh time:
-off-peak outside the peak window, peak inside it. A refresh runs hourly, so a
-message at a window edge can be priced with the previous period for at most one
-refresh interval. Historical rows should be recomputed from each message's own
-UTC timestamp (the backfill path does this); live Weave uses this bounded
-approximation.
+catalog refresh therefore selects the schedule in effect at the moment it
+fetches the page, using the daemon clock: off-peak outside the peak window,
+peak inside it. The next section states how long a live session keeps that
+choice.
+
+## When the schedule is selected
+
+The supervisor refreshes the shared on-disk catalog at startup (forced) and
+then once an hour (the `spawn_hourly_refresh` interval, gated by the catalog's
+hourly freshness window). Opening the model picker also triggers a refresh when
+the snapshot is past that window, and `/refresh` or `wv refresh` forces one.
+
+Those refreshes update the catalog on disk. A live session keeps serving its
+pinned `Model`, cost included, until a refresh command sets the metadata-pending
+flag and the next turn adopts the refreshed model
+(`apply_scheduled_model_metadata_refresh` returns early when that flag is not
+set). The hourly loop and the picker-open refresh do not set it. A new or
+rebuilt session resolves the refreshed catalog when it is built.
+
+So an idle session that sits across 18:00 UTC and takes a turn does not re-price
+by itself. Without a refresh command it keeps the schedule it was built with for
+the life of the session, which can be days. With `/refresh`, `wv refresh`, or a
+rebuild, the next turn uses the schedule in effect at the fetch.
+
+While the pinned schedule is wrong, a two-schedule model fetched at peak stays
+at twice its off-peak price after 18:00 UTC and through the weekend; one fetched
+off-peak stays at half price during the next weekday peak window. Models with a
+single schedule are unaffected. The error is bounded by the session lifetime or
+the next explicit refresh, not by one refresh interval. Historical rows should
+be recomputed from each message's own UTC timestamp (the backfill path does
+this); live sessions use the pinned schedule above.
+
+## Runtime coverage comes from model pages only
+
+The runtime derives rates only from model pages (`/library/<slug>` and its
+`-cloud` and untagged-stem aliases). It does not read the aggregate
+`https://ollama.com/pricing` table. A model whose only published price is that
+table stays at zero cost until its own page carries a complete block. At the
+time of writing the only live id in that gap is `nemotron-3-super`. `clef:27b`
+is unpriced for a different reason: its page publishes an input rate only, so
+there is no complete triple to apply.
 
 ## Why not the usage API
 
-`GET https://ollama.com/api/usage` on a legacy plan returns `request_count`
-only: no `usage_usd`, and no input/cached/output token buckets, in totals or
-per-model groups. `GET /api/balance` reports included-quota percentages, not
-per-request money. Chat responses carry token counts but no cost field.
+The usage API did not supply per-request money for this credential. On 2026-11-29
+`GET https://ollama.com/api/usage` returned `request_count` only: no `usage_usd`, and no
+input/cached/output token buckets, in totals or per-model groups. `GET /api/balance`
+returned included-quota percentages rather than per-request money, and chat responses
+carry token counts but no cost field. The account is a paid Max plan; this page does not
+infer a tier from a response shape. The stored credential later returned 401, so
+account-level usage is unavailable until the key is refreshed.
 
-Published list rates applied to locally counted tokens are therefore the only
-truthful per-request cost source available here.
+Weave therefore prices each request from Ollama's published list rates applied to locally
+counted tokens. The number is a list-rate estimate of Willow-local traffic, not an invoice:
+usage from other clients and hosts on the same account is absent from these logs, and
+included allowance is not billed per token.
 
 ## Token semantics
 
@@ -113,14 +153,16 @@ models instead of aborting the batch. The catalog refresh succeeds either way.
 
 - Rates are the current list prices, not the price at the time of an old
   request. Recomputing historical messages from current rates is an estimate.
-- Under the legacy plan, historical spend was consumed included quota rather
-  than billed dollars. Recomputed costs describe list value, not an invoice.
-- Live Weave fixes the schedule at refresh time; the error is bounded by one
-  refresh interval at a peak-window edge.
+- Every total derived from these rates is a list-rate estimate of
+  Willow-local logs only. It is not account spend and not an invoice: other
+  clients and hosts on the account are absent from these logs, and included
+  allowance is not billed per token.
+- A live session keeps its pinned schedule until a refresh command is adopted;
+  the error can last for the session's lifetime, as described above.
 - Coverage is page-based. A model whose only published price is the
-  `https://ollama.com/pricing` table, with no model-page pricing block (for
-  example `nemotron-3-super` at the time of writing), stays at zero cost.
-  `clef:27b` publishes input only and stays unpriced rather than inventing
-  cached and output rates. `web_search` and `web_fetch` are non-token usage and
-  are not priced as models.
+  `https://ollama.com/pricing` table, with no complete model-page block, stays
+  at zero cost; at the time of writing that is `nemotron-3-super`. `clef:27b`
+  publishes input only and stays unpriced rather than inventing cached and
+  output rates. `web_search` and `web_fetch` are non-token usage and are not
+  priced as models.
 - Retired models have no live page and are not priced from archives.

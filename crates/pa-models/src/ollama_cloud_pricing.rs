@@ -1,16 +1,19 @@
 //! Ollama Cloud's published per-model rates, derived during catalog refresh.
 //!
 //! Ollama publishes input, cached-input and output prices on each
-//! `https://ollama.com/library/<slug>` page. The usage API for legacy plans
-//! reports request counts only, so per-request cost is the published list rate
-//! applied to locally counted tokens. Rates are fetched away from the paint
-//! path, cached per model for 24 hours, and merged into the catalog metadata
-//! that the cache republishes.
+//! `https://ollama.com/library/<slug>` page. On 2026-11-29 the usage API
+//! returned request counts only (no `usage_usd` and no per-model token
+//! buckets), and the stored credential later returned 401, so per-request cost
+//! is the published list rate applied to locally counted tokens. Rates are
+//! fetched away from the paint path, cached per model for 24 hours, and merged
+//! into the catalog metadata that the cache republishes.
 //!
 //! Some models publish a second, cheaper schedule outside their peak window.
-//! The catalog's static `Model.cost` cannot vary per message, so refresh
-//! selects the schedule in effect at refresh time. A refresh runs hourly, so
-//! the period is at most one refresh interval out of date at a window edge.
+//! The catalog's static `Model.cost` cannot vary per message, so a fetch
+//! selects the schedule in effect at that moment. The supervisor refreshes the
+//! catalog hourly, but a live session adopts the new cost only when a refresh
+//! command schedules it; until then the pinned schedule can be stale for the
+//! session's lifetime.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
