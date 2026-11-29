@@ -70,6 +70,18 @@ pub(crate) enum LogWireError {
         /// The newest session format this build reads.
         supported: u32,
     },
+    /// An older log is readable, but appending to it would re-label its rows:
+    /// refused before the open, so the session is never attached for writes it
+    /// cannot take.
+    #[error(
+        "session log is format v{version}; this build appends v{supported} and never rewrites an older log. The file was not changed."
+    )]
+    OlderFormat {
+        /// The log's declared session format version.
+        version: u32,
+        /// The one session format this build appends.
+        supported: u32,
+    },
     /// Another writer holds the log.
     #[error("session log is held by {holder}")]
     Busy {
@@ -585,17 +597,22 @@ pub(crate) fn open_repaired_dir(
             return Err(LogWireError::LegacyUnsupported);
         }
         // The format gate precedes the repair: a newer build's log is refused
-        // before anything could truncate its tail or open it for append.
+        // before anything could truncate its tail, and an older one before it
+        // could be opened for appends it cannot take. This is the attach path,
+        // so the writable gate applies; a read-only open keeps `check_header`.
         let Ok(pa_types::session::FileEntry::Header { header }) =
             serde_json::from_value::<pa_types::session::FileEntry>(row.body)
         else {
             return Err(LogWireError::LegacyUnsupported);
         };
-        match pa_core::session::check_header(&header) {
+        match pa_core::session::check_writable_header(&header) {
             Ok(_) => {}
             Err(pa_core::session::HeaderGateError::TooNew {
                 version, supported, ..
             }) => return Err(LogWireError::NewerFormat { version, supported }),
+            Err(pa_core::session::HeaderGateError::NotWritable { version, supported }) => {
+                return Err(LogWireError::OlderFormat { version, supported });
+            }
             Err(_) => return Err(LogWireError::LegacyUnsupported),
         }
     }
@@ -791,12 +808,30 @@ mod tests {
             self.fail_on_ordinal.store(ordinal, Ordering::SeqCst);
         }
 
-        /// Drop the rival's handles, releasing its flocks.
+        /// Drop the rival's handles and prove the log's flock is free again
+        /// before returning: a retry that raced the release would report a
+        /// busy lock and blame the code under test for the test's own timing.
         fn release_rival(&self) {
             self.rivals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let probe = File::open(&self.lock_path).expect("the lock file to probe");
+                match probe.try_lock() {
+                    Ok(()) => return,
+                    Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        panic!("the rival's flock outlived its handles")
+                    }
+                    Err(TryLockError::Error(error)) => {
+                        panic!("the lock probe failed: {error}")
+                    }
+                }
+            }
         }
     }
 

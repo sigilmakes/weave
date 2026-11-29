@@ -46,6 +46,9 @@ pub enum HeaderGateError {
         "session log is format v{version}; this build appends v{supported} and never rewrites an older log"
     )]
     NotWritable { version: u32, supported: u32 },
+    /// The row belongs to a newer format than the log it would be written to.
+    #[error("this row needs session format v{required}; the session log is v{version}")]
+    RowNeedsNewer { required: u32, version: u32 },
 }
 
 /// The one read gate: a log at this build's format or older is readable.
@@ -111,6 +114,26 @@ pub fn required_version(entry: &FileEntry) -> u32 {
         | FileEntry::CustomMessage { .. } => CURRENT_SESSION_VERSION,
         FileEntry::Unknown { .. } => 0,
     }
+}
+
+/// The write gate for one row: the log must already be at least the format the
+/// row needs. A header that declares no version is format v1, not "no
+/// requirement" — the same reading [`check_header`] uses, so a write never
+/// slips into a log the roster already calls unresumable.
+///
+/// # Errors
+/// [`HeaderGateError::RowNeedsNewer`] when the row's format is newer than the
+/// log's.
+pub fn check_row_version(
+    entry: &FileEntry,
+    log_version: Option<u32>,
+) -> Result<(), HeaderGateError> {
+    let required = required_version(entry);
+    let version = log_version.unwrap_or(1);
+    if required > version {
+        return Err(HeaderGateError::RowNeedsNewer { required, version });
+    }
+    Ok(())
 }
 
 /// `custom` entry `customType` marking that this session has already drawn

@@ -139,15 +139,12 @@ impl SessionFile {
         else {
             return Ok(());
         };
-        let Some(version) = self.header.version else {
-            return Ok(());
-        };
-        let required = pa_core::session::required_version(&entry);
-        anyhow::ensure!(
-            required <= version,
-            "refusing to write a {} row that needs session format v{required}; this session log is v{version}",
-            row.get("type").and_then(Value::as_str).unwrap_or("untyped")
-        );
+        if let Err(error) = pa_core::session::check_row_version(&entry, self.header.version) {
+            anyhow::bail!(
+                "refusing to write a {} row: {error}",
+                row.get("type").and_then(Value::as_str).unwrap_or("untyped")
+            );
+        }
         Ok(())
     }
 

@@ -1509,6 +1509,81 @@ fn a_newer_format_log_is_refused_before_it_could_be_repaired() {
     assert_eq!(fs::read(&path).unwrap(), torn);
 }
 
+/// An older log is readable but not attachable for append: the attach refuses
+/// it by name, before the open could re-label its rows or repair its tail, and
+/// a read-only open still reads it.
+#[pa_test_scratch::pa_test]
+#[test]
+fn an_older_format_log_reads_but_never_attaches_for_append() {
+    let dir = temp_dir();
+    let path = dir.join("older-format.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":2,"id":"older-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"older","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let before = fs::read(&path).unwrap();
+
+    let error = SessionFile::open_owned_log(&path).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!(
+            "format v2; this build appends v{}",
+            pa_core::session::CURRENT_SESSION_VERSION
+        )),
+        "{error}"
+    );
+    assert!(error.contains("was not changed"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let read_only = SessionFile::open(&path).expect("a read-only open reads an older log");
+    assert_eq!(read_only.header.version, Some(2));
+    assert!(read_only.entry("u1").is_some());
+
+    let info = read_session_info(&path).unwrap();
+    assert_eq!(info.format_version, 2);
+    assert!(info.readable);
+    assert!(!info.resumable);
+}
+
+/// A header that declares no version is format v1, not "no requirement": the
+/// write funnel refuses a row that needs a newer format exactly as it does for
+/// a v2 log, so no write slips into a log the roster calls unresumable.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_versionless_header_writes_nothing() {
+    let dir = temp_dir();
+    let path = dir.join("versionless.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","id":"versionless","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+        ),
+    );
+    let before = fs::read(&path).unwrap();
+    let mut session = SessionFile::open(&path).expect("v1 reads");
+    assert_eq!(session.header.version, None);
+    let error = session
+        .persist_entry(
+            "message",
+            json!({"message": {"role": "user", "content": [{"type": "text", "text": "nope"}], "timestamp": 0}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "needs session format v{}; the session log is v1",
+            pa_core::session::CURRENT_SESSION_VERSION
+        )),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
 /// One bad known row costs that row, never the session: later rows still read
 /// and a later edit still writes.
 #[pa_test_scratch::pa_test]
@@ -1617,6 +1692,20 @@ fn the_roster_lists_a_newer_format_session_as_unopenable() {
     assert!(!info.readable);
     assert!(!info.resumable);
     assert_eq!(list_sessions(&dir).len(), 1);
+
+    // An older log is the other half of the same distinction: it stays listed
+    // and readable, and only its resume is refused.
+    write_jsonl_fixture(
+        &dir.join("older-roster.jsonl"),
+        concat!(
+            r#"{"type":"session","version":2,"id":"older-roster","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+        ),
+    );
+    let older = read_session_info(&dir.join("older-roster.jsonl")).unwrap();
+    assert_eq!(older.format_version, 2);
+    assert!(older.readable);
+    assert!(!older.resumable);
 }
 
 /// One format constant: the daemon's create and the header line it writes agree

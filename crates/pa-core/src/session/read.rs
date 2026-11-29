@@ -178,6 +178,8 @@ mod tests {
         path
     }
 
+    const V1: &str = include_str!("../../tests/fixtures/session-format-v1.jsonl");
+    const V2: &str = include_str!("../../tests/fixtures/session-format-v2.jsonl");
     const V3: &str = include_str!("../../tests/fixtures/session-format-v3.jsonl");
     const V4: &str = include_str!("../../tests/fixtures/session-format-v4.jsonl");
     const MALFORMED: &str =
@@ -188,6 +190,21 @@ mod tests {
     #[test]
     fn a_v3_log_loads_and_a_v4_log_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
+        // An older format is readable: a versionless header is v1, and v2 is
+        // v2. Only a newer build's log is refused.
+        let v1 = write_fixture(dir.path(), "format-v1", V1);
+        let entries = read_entries(&v1).unwrap();
+        assert!(matches!(
+            entries.first(),
+            Some(FileEntry::Header { header }) if header.version.is_none()
+        ));
+        let v2 = write_fixture(dir.path(), "format-v2", V2);
+        let entries = read_entries(&v2).unwrap();
+        assert!(matches!(
+            entries.first(),
+            Some(FileEntry::Header { header }) if header.version == Some(2)
+        ));
+
         let v3 = write_fixture(dir.path(), "format-v3", V3);
         let entries = read_entries(&v3).unwrap();
         assert_eq!(entries.len(), 2);

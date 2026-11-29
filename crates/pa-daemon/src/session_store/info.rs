@@ -516,6 +516,16 @@ pub(crate) fn read_session_info_from(file: &mut fs::File, path: &Path) -> Option
     Some(info)
 }
 
+/// The gates the roster publishes for one header: its declared format (a
+/// header with no version is v1) and what this build may read and append.
+pub(crate) fn header_gates(header: &SessionHeader) -> (u32, bool, bool) {
+    (
+        header.version.unwrap_or(1),
+        pa_core::session::check_header(header).is_ok(),
+        pa_core::session::check_writable_header(header).is_ok(),
+    )
+}
+
 impl SessionScanState {
     /// Fold complete validated log lines. An in-progress trailing append
     /// leaves the cursor unchanged. Invalid complete rows abort the scan.
@@ -576,6 +586,7 @@ impl SessionScanState {
         let modified = modified_ms
             .map(crate::util::iso_from_unix_ms)
             .unwrap_or_default();
+        let gates = header_gates(header);
         Some(SessionInfo {
             path: path.to_path_buf(),
             id: header.id.clone(),
@@ -598,9 +609,9 @@ impl SessionScanState {
             usage,
             // Ledger-derived, never the file scan's: the listing arm attaches it from the ledger.
             deleted_descendant_usage: None,
-            format_version: header.version.unwrap_or(1),
-            readable: pa_core::session::check_header(header).is_ok(),
-            resumable: pa_core::session::check_writable_header(header).is_ok(),
+            format_version: gates.0,
+            readable: gates.1,
+            resumable: gates.2,
         })
     }
 }
