@@ -351,7 +351,7 @@ fn codex_routes_and_reported_capabilities_are_not_template_guesses() {
         .unwrap();
     assert_eq!(
         url,
-        "https://gateway.test:8443/prefix/codex/models?tenant=a&client_version=0.159.0"
+        "https://gateway.test:8443/prefix/codex/models?tenant=a&client_version=99.999.0"
     );
     let rows=normalize(CatalogFormat::Codex,&json!({"models":[{"slug":"actual","visibility":"list","input_modalities":["text","image"],"supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]},{"slug":"hidden","visibility":"hide"}]}),None).unwrap();
     let rows: Vec<Metadata> = serde_json::from_value(rows).unwrap();
@@ -368,6 +368,97 @@ fn codex_routes_and_reported_capabilities_are_not_template_guesses() {
     );
     assert_eq!(map[&pa_types::ai::ModelThinkingLevel::High], None);
     assert!(rows.iter().find(|row| row.id == "hidden").unwrap().denied);
+}
+
+#[tokio::test]
+async fn codex_catalog_ceiling_admits_every_current_and_future_gated_row() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rows = [
+        ("gpt-6.2-sol", "0.166.0", "list"),
+        ("gpt-6.2-astra", "0.166.0", "list"),
+        ("gpt-6.1-terra", "0.159.0", "list"),
+        ("gpt-reserve", "0.144.0", "hide"),
+        ("gpt-6.1-sol", "0.153.0", "list"),
+        ("gpt-6-astra", "0.155.0", "list"),
+        ("gpt-6-sol", "0.155.0", "list"),
+        ("gpt-6-luna", "0.155.0", "list"),
+        ("gpt-5.6-sol", "0.144.0", "list"),
+        ("gpt-5.6-terra", "0.144.0", "list"),
+        ("gpt-5.6-luna", "0.144.0", "list"),
+        ("codex-auto-review", "0.144.0", "hide"),
+    ];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let mut chunk = [0u8; 1024];
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+            if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8(bytes).unwrap();
+        let target = request.split_whitespace().nth(1).unwrap();
+        let url = reqwest::Url::parse(&format!("http://fixture{target}")).unwrap();
+        let client_version = url
+            .query_pairs()
+            .find(|(name, _)| name == "client_version")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let parse = |version: &str| {
+            version
+                .split('.')
+                .map(|part| part.parse::<u32>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let client_version = parse(&client_version);
+        let models = rows
+            .into_iter()
+            .filter(|(_, minimum, _)| parse(minimum) <= client_version)
+            .map(|(slug, minimum, visibility)| {
+                json!({
+                    "slug": slug,
+                    "display_name": slug,
+                    "context_window": 500_000,
+                    "minimal_client_version": minimum,
+                    "input_modalities": ["text", "image"],
+                    "supported_reasoning_levels": [{"effort": "low"}],
+                    "visibility": visibility
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = json!({"models": models}).to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ProviderCatalog::new(Some(dir.path().into()));
+    let mut src = source(CatalogFormat::Codex, Some(template("custom", "family")));
+    src.url = CatalogFormat::Codex
+        .discovery_url(&format!("http://{address}/backend-api"))
+        .unwrap();
+    let reports = owner
+        .refresh(std::slice::from_ref(&src), RefreshPolicy::Force, None)
+        .await;
+    assert_eq!(reports[0].model_count, Some(12));
+    let models = owner.resolve(&[src], &[]).0;
+    assert_eq!(models.len(), 10);
+    assert!(models.iter().any(|model| model.id == "gpt-6.2-sol"));
+    assert!(models.iter().any(|model| model.id == "gpt-6.2-astra"));
+    server.await.unwrap();
 }
 
 #[test]

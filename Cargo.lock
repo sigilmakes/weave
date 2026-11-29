@@ -1581,6 +1581,7 @@ dependencies = [
  "pa-ai",
  "pa-core",
  "pa-daemon",
+ "pa-models",
  "pa-test-scratch",
  "pa-tui",
  "pa-types",

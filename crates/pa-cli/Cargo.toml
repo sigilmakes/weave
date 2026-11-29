@@ -29,6 +29,7 @@ name = "pa-tui-replay"
 path = "src/bin/pa-tui-replay.rs"
 
 [dev-dependencies]
+pa-models = { path = "../pa-models", version = "0.1.0" }
 pa-test-scratch = { path = "../pa-test-scratch", version = "0.1.0" }
 tempfile = "3"
 base64 = "0.22"
