@@ -559,7 +559,7 @@ try {
         $cmdShim = @'
 @echo off
 rem wv - launcher written by install-rust.sh.
-if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%USERPROFILE%\.prime\agent"
+if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%USERPROFILE%\.weave\agent"
 "%~dp0..\share\weave\wv.exe" %*
 '@
         Set-Content -LiteralPath $launcher -Value $cmdShim
@@ -567,7 +567,7 @@ if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%U
         $shBody = @'
 #!/bin/sh
 # wv — launcher written by install-rust.sh.
-export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
+export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.weave/agent}"
 exec "$(dirname "$0")/../share/weave/wv.exe" "$@"
 '@
         # LF endings + no BOM: the sh launcher must stay a POSIX file.

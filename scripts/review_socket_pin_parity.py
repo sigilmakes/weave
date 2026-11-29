@@ -112,10 +112,10 @@ def main():
                         path.write_text(f'#!/bin/sh\nprintf "%s\\n" "{text}"\n')
                         path.chmod(0o755)
                     long_tmp = str(owned / ('é' * 25))
-                    long_pin = f'{long_tmp}/prime-agent-rust-{fixture_uid}/daemon.sock'
+                    long_pin = f'{long_tmp}/weave-rust-{fixture_uid}/daemon.sock'
                     assert len(long_pin) <= 103 and len(long_pin.encode()) > 103, long_pin
                     suffix = hashlib.sha256(long_tmp.encode()).hexdigest()[:12]
-                    candidate = Path(f'/tmp/prime-agent-rust-{fixture_uid}-{suffix}')
+                    candidate = Path(f'/tmp/weave-rust-{fixture_uid}-{suffix}')
                     # Atomic reservation: a collision never authorizes cleanup.
                     candidate.mkdir(mode=0o700, exist_ok=False)
                     fallback_dir = candidate

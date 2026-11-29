@@ -30,6 +30,6 @@ cask "wv" do
   binary "wv"
 
   zap trash: [
-    "~/.prime", # sessions, subagents, skills, kernel venvs
+    "~/.weave", # sessions, subagents, skills, kernel venvs
   ]
 end

@@ -25,11 +25,11 @@ def rust_socket(tmp, uid=None):
     """Mirror pa-daemon socket_dir(): reserve the longest worker endpoint."""
     uid = os.getuid() if uid is None else uid
     tmp = str(tmp)
-    worker = f"{tmp}/prime-agent-rust-{uid}/worker-000000000000-000000000000.sock"
+    worker = f"{tmp}/weave-rust-{uid}/worker-000000000000-000000000000.sock"
     if len(worker.encode()) > 103:
         suffix = hashlib.sha256(tmp.encode()).hexdigest()[:12]
-        return f"/tmp/prime-agent-rust-{uid}-{suffix}/daemon.sock"
-    return f"{tmp}/prime-agent-rust-{uid}/daemon.sock"
+        return f"/tmp/weave-rust-{uid}-{suffix}/daemon.sock"
+    return f"{tmp}/weave-rust-{uid}/daemon.sock"
 
 
 
@@ -394,7 +394,7 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
         shim_dir.mkdir()
         long_tmp = self.root / ("t" * 80)
         expected = rust_socket(long_tmp)
-        self.assertTrue(expected.startswith("/tmp/prime-agent-rust-"))
+        self.assertTrue(expected.startswith("/tmp/weave-rust-"))
         for system in ("Darwin", "Linux"):
             with self.subTest(system=system):
                 (shim_dir / "uname").write_text(f'#!/bin/sh\necho {system}\n')
@@ -417,7 +417,7 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
         shim_dir = self.root / "utf8-uname-shim"
         shim_dir.mkdir()
         tmp = "/tmp/" + "é" * 40
-        pin = f"{tmp}/prime-agent-rust-{os.getuid()}/daemon.sock"
+        pin = f"{tmp}/weave-rust-{os.getuid()}/daemon.sock"
         self.assertLessEqual(len(pin), 103)
         self.assertGreater(len(pin.encode()), 103)
         for system in ("Darwin", "Linux"):
@@ -457,7 +457,7 @@ else console.log(JSON.stringify(process.argv.slice(2)));
         self.assertEqual(json.loads(result.stdout), ["keep-newer"])
         self.env.pop("PRIME_AGENT_DAEMON_SOCKET", None)
         self.env["TMPDIR"] = str(self.root / "sockets")
-        expected = str(self.root / "sockets" / f"prime-agent-rust-{os.getuid()}" / "daemon.sock")
+        expected = str(self.root / "sockets" / f"weave-rust-{os.getuid()}" / "daemon.sock")
         self.assertEqual(self.launch("socket").stdout.strip(), expected)
         # A TMPDIR deeper than the portable 103-byte worker limit pins a
         # hashed /tmp directory instead.
