@@ -168,8 +168,8 @@ pub struct ProviderLimits {
 }
 ```
 
-Wire keys are `context` (alias `contextWindow`) and `maxTokens` (alias
-`max_tokens`). Both are optional; they cap projected catalog metadata (see
+Fields are `context` (alias `contextWindow`) and `max_tokens` (alias
+`maxTokens`). Both are optional; they cap projected catalog metadata (see
 section 3).
 
 ### 1.7 defaults
@@ -324,7 +324,7 @@ The catalog owner is created per models dir by `catalog_for`
 (`crates/pa-core/src/models/catalog_chain.rs`); `models_dir` is
 `<models.json parent>/models` (i.e. `<agent-dir>/models` beside
 `models.json`). Each discovery source gets a per-source file
-`models/discovery-<sha256(url,provider,format,url)>.v1.json` (identity digest in
+`models/discovery-<sha256(id,provider,format,url)>.v1.json` (identity digest in
 `crates/pa-models/src/discovery.rs` `ResolvedSource::identity`), plus a `.lock`
 sidecar.
 
@@ -386,6 +386,15 @@ snapshot simply has no discovered models.
 - The fact cache is keyed by source bytes and config bytes (SHA-256 digests) in
   `manifest.rs` `FACT_CACHE`; equal content is never re-evaluated. Disabling or
   removing a plugin entry removes its facts from the catalog.
+- The session host reads the same `providers` array. A provider entry without
+  `run` is skipped there as a declaration-only fact, so a fact plugin activates
+  without registering an inference hook. A provider entry with `run` is a
+  session-local streaming contribution; the fact pass rejects its function
+  (`provider ... must be pure data, found a function`), so one entry cannot be
+  both a fact and a runtime provider. Keep provider facts in entries without
+  `run`; a plugin that also needs a runtime provider contribution must be a
+  separate plugin, because a function anywhere in the array fails the whole fact
+  extraction.
 
 ## 5. Boundaries and non-goals
 

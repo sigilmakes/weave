@@ -1091,3 +1091,11 @@ async fn invalid_context_data_modes_or_kinds_leave_the_previous_activation_intac
         Ok(InvocationOutcome::Unary(json!(101)))
     );
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_provider_fact_entry_without_run_is_not_a_session_contribution() {
+    let plugin = r#"return {providers={{name="llama-swap",url="http://127.0.0.1:8080/v1",protocol="openai",auth="none"}}}"#;
+    let snapshot = host().reconcile(vec![source("llama", plugin)]).unwrap();
+    assert!(snapshot.contributions.is_empty());
+}

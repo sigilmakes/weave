@@ -146,9 +146,18 @@ Each entry is a table with allowed fields:
 | `description` | String, optional. Default `""`. |
 | `mode` | `"unary"` or `"streaming"`, optional. |
 | `context_data` | `"json"` or `"refs_v1"`. Only `context_strategies` and `compactors` may set it. |
-| `run` | Function, required. The callback. |
+| `run` | Function. Required for every contribution the session host invokes, with one exception: a `providers` entry without `run` is a declaration-only provider fact. The session host skips it as a runtime contribution, and the session-free fact pass reads it. |
 
-Any other entry field fails with `unknown declaration field <key>`.
+Any other entry field fails with `unknown declaration field <key>` for a
+contribution the host registers. A declaration-only provider fact (no `run`) is
+skipped before this check; the fact pass validates its fields instead.
+
+Provider entries have two mutually exclusive forms. Without `run`, the entry is a
+pure fact: the model registry reads it, the session host registers nothing, and
+the fields are the fact fields (`url`, `protocol`, `auth`, `headers`, `defaults`,
+`limits`, `models`). With `run`, the entry is a session-local streaming provider
+contribution; the fact pass rejects the function, so that plugin cannot also
+contribute provider facts. A single `providers` entry cannot be both.
 
 Mode defaults:
 
