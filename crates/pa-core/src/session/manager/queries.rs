@@ -9,7 +9,7 @@ impl SessionManager {
     /// attached window contributes only its settings overlay.
     #[must_use]
     pub fn active_context(&self) -> super::SessionContext {
-        let mut context = super::build_session_context(&self.file_entries, self.get_leaf_id());
+        let mut context = super::build_session_context(self.composed_rows(), self.get_leaf_id());
         if let Some(window) = &self.window {
             if !window.full_history() {
                 let settings = window.settings();
@@ -37,6 +37,7 @@ impl SessionManager {
             .map(|window| window.source_path().to_owned())
             .or_else(|| self.session_file.clone().filter(|path| path.exists()));
         let retained = self.file_entries.clone();
+        let prefix = self.borrowed_prefix.clone();
         // Full-history fast path: the retained copy is exactly the file's rows
         // plus the unpersisted tail; without the lease the gate stays closed.
         let fast_path = self
@@ -46,14 +47,20 @@ impl SessionManager {
             && self.append_ownership == super::window::AppendOwnership::SessionLeaseHeld;
         async move {
             if fast_path {
-                return Ok(retained);
+                let mut rows = prefix;
+                rows.extend(retained);
+                return Ok(rows);
             }
-            let Some(path) = path else {
-                return Ok(retained);
-            };
-            let mut entries =
-                tokio::task::spawn_blocking(move || super::super::read::read_entries(&path))
+            let mut entries = match path {
+                Some(path) => {
+                    let read = tokio::task::spawn_blocking(move || {
+                        super::super::read::read_entries(&path)
+                    })
                     .await??;
+                    read
+                }
+                None => Vec::new(),
+            };
             let ids: std::collections::HashSet<String> = entries
                 .iter()
                 .filter_map(|entry| entry.id().map(str::to_owned))
@@ -63,7 +70,9 @@ impl SessionManager {
                     .into_iter()
                     .filter(|entry| entry.id().is_some_and(|id| !ids.contains(id))),
             );
-            Ok(entries)
+            let mut rows = prefix;
+            rows.extend(entries);
+            Ok(rows)
         }
     }
 
@@ -306,9 +315,11 @@ impl SessionManager {
         );
         let leaf = self.leaf_id.clone();
         self.file_entries = entries;
+        self.mark_rows_changed();
         self.build_index();
         self.leaf_id = leaf;
         self.window = None;
+        self.load_fork();
         Ok(())
     }
     /// Session artifact directory (the agent's artifacts tree, keyed by session id);

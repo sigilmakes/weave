@@ -1375,7 +1375,10 @@ mod tests {
         let FileEntry::Unknown { rest } = entry(json) else {
             panic!("expected the permissive unknown row");
         };
-        assert_eq!(rest.get("type").and_then(Value::as_str), Some("context_fork"));
+        assert_eq!(
+            rest.get("type").and_then(Value::as_str),
+            Some("context_fork")
+        );
         assert_eq!(rest.get("id").and_then(Value::as_str), Some("f1"));
     }
 

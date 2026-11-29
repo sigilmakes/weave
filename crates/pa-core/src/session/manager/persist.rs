@@ -55,6 +55,9 @@ impl SessionManager {
                 }
             }
         }
+        if self.composed_dirty {
+            self.rebuild_composed();
+        }
     }
 
     fn notify_persist_listeners(&self) {
@@ -123,6 +126,7 @@ impl SessionManager {
                 window.append_entry(entry.clone());
             }
             self.file_entries.push(entry);
+            self.mark_rows_changed();
             changed = true;
         }
         if changed {
@@ -294,6 +298,7 @@ impl SessionManager {
                         continue;
                     }
                     self.file_entries.insert(state.initialized, foreign);
+                    self.mark_rows_changed();
                     foreign_added = true;
                     state.initialized += 1;
                 }
@@ -362,6 +367,7 @@ impl SessionManager {
                         window.append_entry(foreign.clone());
                     }
                     self.file_entries.push(foreign);
+                    self.mark_rows_changed();
                     changed = true;
                 }
             }

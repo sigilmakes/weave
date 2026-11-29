@@ -112,8 +112,15 @@ impl ContextFork {
             leaf: parent_leaf.map(str::to_owned),
         })?;
         let prefix = self.window(parent_rows, &path);
-        let first_kept_entry_id = prefix.first().and_then(|entry| entry.id()).map(str::to_owned);
-        let mut reserved_ids: Vec<String> = prefix.iter().filter_map(|e| e.id()).map(str::to_owned).collect();
+        let first_kept_entry_id = prefix
+            .first()
+            .and_then(|entry| entry.id())
+            .map(str::to_owned);
+        let mut reserved_ids: Vec<String> = prefix
+            .iter()
+            .filter_map(|e| e.id())
+            .map(str::to_owned)
+            .collect();
         reserved_ids.sort();
         reserved_ids.dedup();
         let payload = ContextForkEntry {
@@ -140,7 +147,9 @@ impl ContextFork {
     fn window(&self, parent_rows: &[FileEntry], path: &[usize]) -> Vec<FileEntry> {
         let start = match self.span {
             ForkSpan::Whole => 0,
-            ForkSpan::TailEntries(count) => path.len().saturating_sub(usize::try_from(count).unwrap_or(usize::MAX)),
+            ForkSpan::TailEntries(count) => path
+                .len()
+                .saturating_sub(usize::try_from(count).unwrap_or(usize::MAX)),
             ForkSpan::TailTurns(count) => {
                 let target = usize::try_from(count).unwrap_or(usize::MAX);
                 let mut seen = 0usize;
@@ -194,13 +203,30 @@ impl ForkPlan {
 /// Why a plan was refused. Plan-time rejection is the only strict arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkError {
-    ParentUnreadable { session: String, cause: String },
-    PointNotOnPath { entry: String, leaf: Option<String> },
-    NoLeaf { session: String },
-    ParentPathCycle { session: String },
-    MalformedForkRow { row_id: Option<String>, reason: String },
-    ChainTooDeep { depth: usize },
-    BorrowCycle { chain: Vec<String> },
+    ParentUnreadable {
+        session: String,
+        cause: String,
+    },
+    PointNotOnPath {
+        entry: String,
+        leaf: Option<String>,
+    },
+    NoLeaf {
+        session: String,
+    },
+    ParentPathCycle {
+        session: String,
+    },
+    MalformedForkRow {
+        row_id: Option<String>,
+        reason: String,
+    },
+    ChainTooDeep {
+        depth: usize,
+    },
+    BorrowCycle {
+        chain: Vec<String>,
+    },
 }
 
 impl fmt::Display for ForkError {
@@ -214,7 +240,9 @@ impl fmt::Display for ForkError {
                 "fork point {entry} is not on the parent path to {}",
                 leaf.as_deref().unwrap_or("<no leaf>")
             ),
-            Self::NoLeaf { session } => write!(f, "parent session {session} has no leaf to fork at"),
+            Self::NoLeaf { session } => {
+                write!(f, "parent session {session} has no leaf to fork at")
+            }
             Self::ParentPathCycle { session } => {
                 write!(f, "parent session {session} has a cyclic entry path")
             }
@@ -261,10 +289,10 @@ impl FileForkSource {
 
 impl ForkSource for FileForkSource {
     fn rows(&self, session: &SessionRef) -> Result<Vec<FileEntry>, ForkError> {
-        let path = session
-            .path
-            .clone()
-            .unwrap_or_else(|| self.sessions_dir.join(format!("{}.jsonl", session.session_id)));
+        let path = session.path.clone().unwrap_or_else(|| {
+            self.sessions_dir
+                .join(format!("{}.jsonl", session.session_id))
+        });
         super::read::read_entries(&path).map_err(|error| ForkError::ParentUnreadable {
             session: session.session_id.clone(),
             cause: format!("{}: {error}", path.display()),
@@ -301,6 +329,8 @@ pub struct Composed {
     pub unresolved: Vec<UnresolvedFork>,
     pub collisions: Vec<ForkCollision>,
     pub hops: usize,
+    /// The fork payload this composition resolved from the child's own rows.
+    pub fork: Option<ContextForkEntry>,
 }
 
 impl Composed {
@@ -320,6 +350,28 @@ impl Composed {
         ids.sort();
         ids.dedup();
         ids
+    }
+}
+
+/// What composition could not resolve, for the tree and history surfaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForkStatus {
+    pub unresolved: Vec<UnresolvedFork>,
+    pub collisions: Vec<ForkCollision>,
+    pub hops: usize,
+}
+
+impl Composed {
+    /// `None` when the composition is complete and collision-free.
+    #[must_use]
+    pub fn status(&self) -> Option<ForkStatus> {
+        (self.hops > 0 || !self.unresolved.is_empty() || !self.collisions.is_empty()).then(|| {
+            ForkStatus {
+                unresolved: self.unresolved.clone(),
+                collisions: self.collisions.clone(),
+                hops: self.hops,
+            }
+        })
     }
 }
 
@@ -368,7 +420,12 @@ fn compose_hop(
             });
             return;
         }
-        ForkRow::Typed(payload) => payload,
+        ForkRow::Typed(payload) => {
+            if composed.fork.is_none() {
+                composed.fork = Some(payload.clone());
+            }
+            payload
+        }
     };
     if depth > MAX_FORK_DEPTH {
         composed.unresolved.push(UnresolvedFork {
@@ -380,10 +437,7 @@ fn compose_hop(
     }
     let session = SessionRef::new(
         payload.parent_session_id.clone(),
-        payload
-            .parent_session_path
-            .as_ref()
-            .map(PathBuf::from),
+        payload.parent_session_path.as_ref().map(PathBuf::from),
     );
     let identity = session
         .path
@@ -427,7 +481,14 @@ fn compose_hop(
     };
     // The parent's own inherited prefix precedes its path window.
     if let Some(parent_fork) = fork_row_on_branch(&rows) {
-        compose_hop(parent_fork, source, visited, depth + 1, composed, own_ids.clone());
+        compose_hop(
+            parent_fork,
+            source,
+            visited,
+            depth + 1,
+            composed,
+            own_ids.clone(),
+        );
     }
     let start = payload
         .first_kept_entry_id
@@ -436,8 +497,21 @@ fn compose_hop(
         .filter(|start| *start <= path.len().saturating_sub(1))
         .unwrap_or(0);
     let pin_position = path.len().saturating_sub(1);
-    for index in &path[start..=pin_position] {
-        let entry = rows[*index].clone();
+    let kept: Vec<usize> = path[start..=pin_position]
+        .iter()
+        .copied()
+        .filter(|index| !matches!(rows[*index], FileEntry::Header { .. }))
+        .collect();
+    let connect_to = composed
+        .prefix
+        .last()
+        .and_then(|borrowed| borrowed.entry.id())
+        .map(str::to_owned);
+    for (position, index) in kept.iter().enumerate() {
+        let mut entry = rows[*index].clone();
+        if position == 0 {
+            entry = reparent(entry, connect_to.as_deref());
+        }
         if let Some(id) = entry.id() {
             if own_ids.contains(id) {
                 composed.collisions.push(ForkCollision {
@@ -455,7 +529,57 @@ fn compose_hop(
 }
 
 fn own_id_set(own: &[FileEntry]) -> HashSet<String> {
-    own.iter().filter_map(|entry| entry.id().map(str::to_owned)).collect()
+    own.iter()
+        .filter_map(|entry| entry.id().map(str::to_owned))
+        .collect()
+}
+
+/// Connect a child's own rows to a resolved prefix: the newest fork row's
+/// parent becomes `connect_to`. Own rows are otherwise untouched.
+#[must_use]
+pub fn attach(
+    own: Vec<FileEntry>,
+    connect_to: Option<&str>,
+    parent_entry_id: &str,
+) -> Vec<FileEntry> {
+    let mut attached = own;
+    let target = attached.iter().rposition(|entry| {
+        matches!(entry, FileEntry::ContextFork { payload: row, .. }
+            if row.parent_entry_id == parent_entry_id)
+    });
+    if let Some(index) = target {
+        let entry = attached[index].clone();
+        attached[index] = reparent(entry, connect_to);
+    }
+    attached
+}
+
+/// The last borrowed entry's id.
+#[must_use]
+pub fn last_id(prefix: &[FileEntry]) -> Option<&str> {
+    prefix.last().and_then(|entry| entry.id())
+}
+
+/// Rewrite one entry's `parentId` through its own JSON, preserving every other
+/// field verbatim.
+#[must_use]
+pub fn reparent(entry: FileEntry, parent: Option<&str>) -> FileEntry {
+    if entry.parent_id() == parent {
+        return entry;
+    }
+    let Ok(mut value) = serde_json::to_value(&entry) else {
+        return entry;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return entry;
+    };
+    object.insert(
+        "parentId".to_string(),
+        parent.map_or(serde_json::Value::Null, |id| {
+            serde_json::Value::from(id.to_string())
+        }),
+    );
+    serde_json::from_value(value).unwrap_or(entry)
 }
 
 /// The newest fork row on this session's active branch.
@@ -466,7 +590,9 @@ pub fn fork_row_on_branch(own: &[FileEntry]) -> Option<ForkRow> {
         Some(path) => path,
         None => (0..own.len()).collect(),
     };
-    path.iter().rev().find_map(|index| fork_row_of(&own[*index]))
+    path.iter()
+        .rev()
+        .find_map(|index| fork_row_of(&own[*index]))
 }
 
 fn fork_row_of(entry: &FileEntry) -> Option<ForkRow> {
@@ -491,10 +617,7 @@ fn fork_row_of(entry: &FileEntry) -> Option<ForkRow> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkRow {
     Typed(ContextForkEntry),
-    Malformed {
-        id: Option<String>,
-        reason: String,
-    },
+    Malformed { id: Option<String>, reason: String },
 }
 
 /// The selected leaf, or the last entry id.
@@ -546,8 +669,7 @@ fn last_entry_id(rows: &[FileEntry]) -> Option<String> {
 }
 
 fn is_user_turn_entry(entry: &FileEntry) -> bool {
-    let FileEntry::Message { message, .. } = entry
-    else {
+    let FileEntry::Message { message, .. } = entry else {
         return false;
     };
     matches!(
@@ -571,7 +693,6 @@ pub fn read_own_rows(path: &Path) -> Result<Vec<FileEntry>, ForkError> {
         cause: error.to_string(),
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -780,10 +901,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["u1", "a1", "u2", "a2"]
         );
-        assert_eq!(
-            composed.reserved_ids(),
-            vec!["a1", "a2", "u1", "u2"]
-        );
+        assert_eq!(composed.reserved_ids(), vec!["a1", "a2", "u1", "u2"]);
     }
 
     #[test]
@@ -800,16 +918,44 @@ mod tests {
         let own = child_rows(&fork_row("f1", "c", "p", "ghost", "u1"));
         let composed = compose(&own, &MemorySource::new([("p", parent_rows())]));
         assert!(composed.prefix.is_empty());
-        assert!(composed.unresolved[0].reason.contains("not on the parent path"));
+        assert!(composed.unresolved[0]
+            .reason
+            .contains("not on the parent path"));
+    }
+
+    #[test]
+    fn composed_rows_walk_as_one_tree() {
+        let own = child_rows(&fork_row("f1", "c", "p", "a2", "u1"));
+        let source = MemorySource::new([("p", parent_rows())]);
+        let composed = compose(&own, &source);
+        let payload = composed.fork.clone().expect("fork payload");
+        let mut rows: Vec<FileEntry> = composed
+            .prefix
+            .iter()
+            .map(|borrowed| borrowed.entry.clone())
+            .collect();
+        rows.extend(attach(
+            own,
+            composed
+                .prefix
+                .last()
+                .and_then(|borrowed| borrowed.entry.id()),
+            &payload.parent_entry_id,
+        ));
+        let walk = crate::session::walk_history(&rows, Some("own"));
+        assert_eq!(walk.messages().len(), 5);
+        assert_eq!(
+            walk.entries
+                .iter()
+                .map(|entry| entry.id.as_deref().unwrap_or("<inserted>"))
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1", "u2", "a2", "own"]
+        );
     }
 
     #[test]
     fn a_chain_composes_once_per_hop() {
-        let grandparent = parse(&[
-            &header("g"),
-            &user("g1", "", "old"),
-            &assistant("g2", "g1"),
-        ]);
+        let grandparent = parse(&[&header("g"), &user("g1", "", "old"), &assistant("g2", "g1")]);
         let parent = parse(&[
             &header("p"),
             &fork_row("pf", "p", "g", "g2", "g1"),
@@ -866,7 +1012,9 @@ mod tests {
         ]);
         let composed = compose(&own, &MemorySource::new(Vec::new()));
         assert_eq!(composed.unresolved.len(), 1);
-        assert!(composed.unresolved[0].reason.contains("could not be decoded"));
+        assert!(composed.unresolved[0]
+            .reason
+            .contains("could not be decoded"));
     }
 
     #[test]

@@ -26,6 +26,8 @@ use super::window;
 
 mod metadata;
 
+mod fork;
+
 // `get_session_file_path` has zero external callers; the re-export keeps
 // the pub path stable and avoids dead-code churn.
 mod ids;
@@ -84,6 +86,15 @@ pub struct SessionManager {
     flushed: bool,
     append_ownership: super::window::AppendOwnership,
     file_entries: Vec<FileEntry>,
+    /// Rows borrowed from a parent fork, in composed order. Never part of the
+    /// child's own file and never compared by flush.
+    borrowed_prefix: Vec<FileEntry>,
+    /// The borrowed prefix followed by the own rows, materialised for the
+    /// request walk. Empty and unused when no fork is installed.
+    composed: Vec<FileEntry>,
+    composed_dirty: bool,
+    reserved_ids: std::collections::HashSet<String>,
+    fork_status: Option<super::fork::ForkStatus>,
     window: Option<super::window::WindowedSessionStore>,
     by_id: HashMap<String, usize>,
     labels_by_id: HashMap<String, String>,

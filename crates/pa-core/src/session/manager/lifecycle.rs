@@ -110,6 +110,11 @@ impl SessionManager {
             flushed: false,
             append_ownership: super::window::AppendOwnership::Unleased,
             file_entries: Vec::new(),
+            borrowed_prefix: Vec::new(),
+            composed: Vec::new(),
+            composed_dirty: false,
+            reserved_ids: std::collections::HashSet::new(),
+            fork_status: None,
             window: None,
             by_id: HashMap::new(),
             labels_by_id: HashMap::new(),
@@ -310,10 +315,12 @@ impl SessionManager {
         // `active_context` walks `file_entries` with the window's settings overlay.
         let (entries, _raw_entries) = window.take_retained();
         self.file_entries = entries;
+        self.mark_rows_changed();
         self.build_index();
         self.leaf_id = Some(window.leaf_id().to_owned());
         self.flushed = true;
         self.window = Some(window);
+        self.load_fork();
     }
 
     /// Whether this manager's durable appends may certify the window cache
@@ -357,8 +364,10 @@ impl SessionManager {
         self.file_entries = entries;
         self.admitted_user_rows.clear();
         self.admitted_custom_rows.clear();
+        self.mark_rows_changed();
         self.build_index();
         self.flushed = true;
+        self.load_fork();
         Ok(())
     }
 
@@ -404,6 +413,11 @@ impl SessionManager {
         self.labels_by_id.clear();
         self.label_timestamps_by_id.clear();
         self.leaf_id = None;
+        self.borrowed_prefix.clear();
+        self.composed.clear();
+        self.composed_dirty = false;
+        self.reserved_ids.clear();
+        self.fork_status = None;
         self.flushed = false;
         if self.persist {
             self.session_file.clone_from(&session_file);
@@ -473,6 +487,7 @@ impl SessionManager {
         );
         self.standalone_log = None;
         self.read_cursor = crate::session_log::ReadCursor::default();
+        self.rebuild_composed();
         self.flush_now()?;
         Ok(target)
     }
@@ -498,6 +513,7 @@ impl SessionManager {
                 self.file_entries = entries;
             }
         }
+        self.mark_rows_changed();
         self.build_index();
     }
 }
