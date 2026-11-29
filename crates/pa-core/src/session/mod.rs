@@ -263,6 +263,12 @@ pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
 /// Fold `child_usage_attributed` aggregates into their target assistant
 /// messages so replayed sessions see the same usage the live turn did.
 fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
+    // Rows before the newest fork came from the parent and were folded there;
+    // attributions about them must not be billed again in the child view.
+    let boundary = entries
+        .iter()
+        .rposition(|entry| matches!(entry, FileEntry::ContextFork { .. }))
+        .map_or(0, |index| index + 1);
     let mut assistant_index: HashMap<String, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if let FileEntry::Message {
@@ -276,7 +282,7 @@ fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
         }
     }
     let mut updates: Vec<(usize, pa_types::ai::Usage)> = Vec::new();
-    for entry in entries.iter() {
+    for entry in &entries[boundary..] {
         if let FileEntry::ChildUsageAttributed { payload, .. } = entry {
             if let Some(&target_index) =
                 Some(payload.target_id.as_str()).and_then(|id| assistant_index.get(id))
@@ -630,6 +636,36 @@ mod context_tests {
             AgentMessage::User(user) => assert_eq!(user.content.text(), "kept"),
             _ => panic!("expected retained user message"),
         }
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn child_usage_before_the_fork_does_not_bill_again() {
+        let content = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            r#"{"type":"session","id":"p","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+            assistant_json("a1", "null", "m", 100),
+            r#"{"type":"child_usage_attributed","id":"c1","parentId":"a1","timestamp":"2026-01-01T00:00:02Z","targetId":"a1","childUsage":{"input":50,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":50,"cost":{"input":50,"output":0,"cacheRead":0,"cacheWrite":0,"total":50}},"aggregateUsage":{"input":150,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":150,"cost":{"input":150,"output":0,"cacheRead":0,"cacheWrite":0,"total":150}}}"#,
+            r#"{"type":"context_fork","id":"f1","parentId":"c1","timestamp":"2026-01-01T00:00:03Z","parentSessionId":"p","parentEntryId":"a1","retention":"shared","by":"agent"}"#,
+            assistant_json("a2", "f1", "m", 20),
+            r#"{"type":"child_usage_attributed","id":"c2","parentId":"a2","timestamp":"2026-01-01T00:00:05Z","targetId":"a2","childUsage":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":10,"cost":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"total":10}},"aggregateUsage":{"input":30,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":30,"cost":{"input":30,"output":0,"cacheRead":0,"cacheWrite":0,"total":30}}}"#,
+        );
+        let entries = parse_session_entries(&content);
+        let usage = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id() == Some(id))
+                .and_then(|entry| match entry {
+                    pa_types::session::FileEntry::Message {
+                        message: AgentMessage::Assistant(assistant),
+                        ..
+                    } => Some(assistant.usage.clone()),
+                    _ => None,
+                })
+                .expect("assistant usage")
+        };
+        assert_eq!(usage("a1").input, 100);
+        assert_eq!(usage("a2").input, 30);
     }
 
     #[pa_test_scratch::pa_test]

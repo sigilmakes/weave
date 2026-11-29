@@ -116,6 +116,65 @@ fn open_folds_captured_child_usage_attributions() {
 
 #[pa_test_scratch::pa_test]
 #[test]
+fn a_fork_boundary_keeps_inherited_attributions_out_of_the_child_fold() {
+    let dir = temp_dir();
+    let path = dir.join("child.jsonl");
+    let assistant = |id: &str, parent: &str, input: u64| {
+        json!({
+            "type": "message", "id": id, "parentId": parent,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "message": {
+                "role": "assistant", "content": [{"type": "text", "text": id}],
+                "usage": {"input": input, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                          "totalTokens": input,
+                          "cost": {"input": input, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": input}},
+            },
+        })
+        .to_string()
+    };
+    let attribution = |id: &str, parent: &str, target: &str, aggregate: u64| {
+        json!({
+            "type": "child_usage_attributed", "id": id, "parentId": parent,
+            "timestamp": "2026-01-01T00:00:00Z", "targetId": target,
+            "childUsage": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                           "totalTokens": aggregate,
+                           "cost": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": aggregate}},
+            "aggregateUsage": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                               "totalTokens": aggregate,
+                               "cost": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": aggregate}},
+        })
+        .to_string()
+    };
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "c", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/w"}).to_string(),
+        assistant("a1", "null", 100),
+        attribution("c1", "a1", "a1", 150),
+        json!({"type": "context_fork", "id": "f1", "parentId": "c1",
+               "timestamp": "2026-01-01T00:00:03Z", "parentSessionId": "p",
+               "parentEntryId": "a1", "retention": "shared", "by": "agent"}).to_string(),
+        assistant("a2", "f1", 20),
+        attribution("c2", "a2", "a2", 30),
+    ];
+    write_jsonl_fixture(
+        &path,
+        &lines.join(
+            "
+",
+        ),
+    );
+    let store = SessionFile::open(&path).unwrap();
+    assert_eq!(
+        store.entry("a1").unwrap().fields["message"]["usage"]["input"],
+        json!(100)
+    );
+    assert_eq!(
+        store.entry("a2").unwrap().fields["message"]["usage"]["input"],
+        json!(30)
+    );
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
 fn append_entry_folds_a_live_child_usage_attribution() {
     let mut store = SessionFile::create("/tmp", None, 0);
     store.append_message(&json!({"role": "user", "content": "hi", "timestamp": 1u64}));
@@ -1767,4 +1826,21 @@ fn a_fork_row_with_id_and_timestamp_opens_in_the_daemon_store() {
         session.entry("own").unwrap().parent_id.as_deref(),
         Some("f1")
     );
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_branch_selection_naming_an_absent_entry_keeps_the_last_leaf() {
+    let dir = temp_dir();
+    let path = dir.join("dangling.jsonl");
+    let content = [
+        r#"{"type":"session","id":"s","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":0}}"#,
+        r#"{"type":"branch_selection","id":"b1","parentId":"m1","timestamp":"2026-01-01T00:00:02Z","selectedLeaf":"borrowed-id"}"#,
+    ]
+    .join("\n");
+    super::log_reader_tests::write_jsonl_fixture(&path, &content);
+    let store = SessionFile::open(&path).unwrap();
+    assert_eq!(store.leaf_id.as_deref(), Some("m1"));
+    assert!(SessionFile::open(&path).is_ok());
 }

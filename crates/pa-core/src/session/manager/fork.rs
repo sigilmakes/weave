@@ -49,7 +49,16 @@ impl SessionManager {
             .map(|borrowed| borrowed.entry.clone())
             .collect();
         self.reserved_ids = composed.reserved_ids().into_iter().collect();
-        self.fork_status = composed.status();
+        self.fork_status = composed.status().or_else(|| {
+            (!composed.unresolved.is_empty() || !composed.collisions.is_empty()).then(|| {
+                ForkStatus {
+                    unresolved: composed.unresolved.clone(),
+                    collisions: composed.collisions.clone(),
+                    hops: composed.hops,
+                    parent: None,
+                }
+            })
+        });
         self.rebuild_composed();
     }
 
@@ -105,11 +114,36 @@ impl SessionManager {
                 last_id(&self.borrowed_prefix),
                 &payload.parent_entry_id,
             ),
-            _ => {
+            Some(ForkRow::Malformed { id, reason }) => {
+                let parent = self
+                    .fork_status
+                    .as_ref()
+                    .and_then(|status| status.parent.clone());
+                let collisions = self
+                    .fork_status
+                    .as_ref()
+                    .map(|status| status.collisions.clone())
+                    .unwrap_or_default();
+                let hops = self.fork_status.as_ref().map_or(0, |status| status.hops);
+                self.fork_status = Some(ForkStatus {
+                    unresolved: vec![crate::session::fork::UnresolvedFork {
+                        session: parent.clone().unwrap_or_default(),
+                        missing: id.unwrap_or_default(),
+                        reason,
+                    }],
+                    collisions,
+                    hops,
+                    parent,
+                });
+                self.composed_dirty = false;
+                return;
+            }
+            None => {
                 self.borrowed_prefix.clear();
                 self.reserved_ids.clear();
                 self.composed.clear();
                 self.composed_dirty = false;
+                self.fork_status = None;
                 return;
             }
         };

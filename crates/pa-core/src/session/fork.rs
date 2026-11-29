@@ -101,6 +101,20 @@ impl ContextFork {
         parent_rows: &[FileEntry],
         parent_leaf: Option<&str>,
     ) -> Result<ForkPlan, ForkError> {
+        if !valid_session_id(&self.parent.session_id) {
+            return Err(ForkError::ParentUnreadable {
+                session: self.parent.session_id.clone(),
+                cause: "invalid parent session id".to_string(),
+            });
+        }
+        if let Some(path) = &self.parent.path {
+            if !valid_parent_path(&path.to_string_lossy()) {
+                return Err(ForkError::ParentUnreadable {
+                    session: self.parent.session_id.clone(),
+                    cause: "invalid parent session path".to_string(),
+                });
+            }
+        }
         require_borrowable_header(parent_rows, &self.parent.session_id)?;
         let pin = match &self.at {
             ForkPoint::Leaf => parent_leaf
@@ -225,6 +239,11 @@ impl ForkPlan {
     /// entry base the writer already minted; a bare row is not appendable.
     #[must_use]
     pub fn row(&self, base: EntryBase) -> FileEntry {
+        debug_assert!(
+            base.id.as_deref().is_some_and(|id| !id.is_empty())
+                && base.timestamp.as_deref().is_some_and(|ts| !ts.is_empty()),
+            "a fork row needs a minted id and a timestamp"
+        );
         FileEntry::ContextFork {
             payload: self.payload.clone(),
             base,
@@ -399,16 +418,19 @@ pub struct ForkStatus {
     pub unresolved: Vec<UnresolvedFork>,
     pub collisions: Vec<ForkCollision>,
     pub hops: usize,
+    pub parent: Option<String>,
 }
 
 impl Composed {
-    /// `None` when the composition is complete and collision-free.
+    /// `None` only when there is no fork; a clean fork still reports its
+    /// parent and hop count, and unresolved/collision lists are empty.
     #[must_use]
     pub fn status(&self) -> Option<ForkStatus> {
-        (!self.unresolved.is_empty() || !self.collisions.is_empty()).then(|| ForkStatus {
+        self.fork.as_ref().map(|fork| ForkStatus {
             unresolved: self.unresolved.clone(),
             collisions: self.collisions.clone(),
             hops: self.hops,
+            parent: Some(fork.parent_session_id.clone()),
         })
     }
 }
@@ -477,7 +499,7 @@ fn compose_hop(
         || payload
             .parent_session_path
             .as_deref()
-            .is_some_and(|path| path.is_empty() || path.contains('\0'))
+            .is_some_and(|path| !valid_parent_path(path))
     {
         composed.unresolved.push(UnresolvedFork {
             session: payload.parent_session_id.clone(),
@@ -754,6 +776,22 @@ fn header_version(rows: &[FileEntry]) -> Option<u32> {
         FileEntry::Header { header } => header.version,
         _ => None,
     })
+}
+
+fn valid_parent_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    let path = std::path::Path::new(path);
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return false;
+    }
+    path.is_absolute() || path.components().count() == 1
 }
 
 fn valid_session_id(id: &str) -> bool {

@@ -1152,6 +1152,8 @@ fn seed_fork_mints_the_row_identity_then_reopens_with_the_prefix() {
     write_log_fixture(&child, content).unwrap();
     let reopen = SessionManager::open(dir.path(), &sessions, &child).unwrap();
     assert_eq!(reopen.borrowed_rows().len(), 2);
-    assert!(reopen.fork_status().is_none());
+    assert!(reopen
+        .fork_status()
+        .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
     assert_eq!(reopen.active_context().messages.len(), 3);
 }

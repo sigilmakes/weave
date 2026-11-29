@@ -541,6 +541,59 @@ impl Supervisor {
         }
     }
 
+    /// The child sessions whose fork borrows the target. Deleting a parent
+    /// would leave every child with an unresolved prefix, so a delete that
+    /// would strand a child is refused while the target is still readable.
+    fn fork_children_of(
+        session_path: &std::path::Path,
+        sessions_dir: &std::path::Path,
+    ) -> Vec<String> {
+        let target_id = pa_core::session::read::read_entries(session_path)
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter().find_map(|entry| match entry {
+                    pa_types::session::FileEntry::Header { header } => Some(header.id),
+                    _ => None,
+                })
+            });
+        let canonical = std::fs::canonicalize(session_path).ok();
+        let Ok(read_dir) = std::fs::read_dir(sessions_dir) else {
+            return Vec::new();
+        };
+        let mut children = Vec::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                || std::fs::canonicalize(&path).ok().as_ref() == canonical.as_ref()
+            {
+                continue;
+            }
+            let Ok(rows) = pa_core::session::read::read_entries(&path) else {
+                continue;
+            };
+            let borrows = rows.iter().any(|row| match row {
+                pa_types::session::FileEntry::ContextFork { payload, .. } => {
+                    Some(payload.parent_session_id.as_str()) == target_id.as_deref()
+                        || payload
+                            .parent_session_path
+                            .as_deref()
+                            .is_some_and(|parent| std::fs::canonicalize(parent).ok() == canonical)
+                }
+                _ => false,
+            });
+            if borrows {
+                children.push(
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("<unknown>")
+                        .to_string(),
+                );
+            }
+        }
+        children.sort();
+        children
+    }
+
     /// `delete_saved_session` selector-less: refuse the active session, let a live connected worker
     /// own the delete, tombstone the ledger, delete the file, drop the roster row.
     pub(crate) async fn handle_delete_saved_session(
@@ -636,6 +689,29 @@ impl Supervisor {
             );
         }
         let sessions_dir = self.sessions_dir_path();
+        let fork_children = Self::fork_children_of(
+            Path::new(session_path),
+            sessions_dir.as_deref().unwrap_or(&self.options.agent_dir),
+        );
+        if !fork_children.is_empty() {
+            return (
+                vec![response_line(&response_failure(
+                    Some(command_id),
+                    type_name,
+                    &format!(
+                        "Cannot delete a session borrowed by {}: {}",
+                        if fork_children.len() == 1 {
+                            "a child"
+                        } else {
+                            "child sessions"
+                        },
+                        fork_children.join(", ")
+                    ),
+                    None,
+                ))],
+                false,
+            );
+        }
         // Phase 1 while the file is alive; the tombstone waits for the
         // removal to SUCCEED (see `capture_saved_session_delete`).
         let capture = capture_saved_session_delete(
@@ -1152,5 +1228,65 @@ mod tombstone_usage_tests {
             Some(crate::rlm_ledger::RlmLedgerDeleteReason::User),
             "the tombstone still lands bare"
         );
+    }
+}
+
+#[cfg(test)]
+mod fork_delete_guard_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write(path: &Path, rows: &[serde_json::Value]) {
+        let mut log = pa_core::session_log::SessionLog::open(
+            path.parent().unwrap(),
+            path.file_stem().unwrap().to_str().unwrap(),
+            std::time::Instant::now(),
+        )
+        .expect("fixture session log");
+        for row in rows {
+            assert!(matches!(
+                log.append(row, std::time::Instant::now()),
+                pa_core::session_log::Outcome::Committed { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_borrowing_child_blocks_the_parent_delete() {
+        let dir = std::env::temp_dir().join(format!("pa-fork-delete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parent = dir.join("p.jsonl");
+        let child = dir.join("c.jsonl");
+        let unrelated = dir.join("u.jsonl");
+        write(
+            &parent,
+            &[
+                json!({"type":"session","id":"p","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            ],
+        );
+        write(
+            &child,
+            &[
+                json!({"type":"session","id":"c","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+                json!({"type":"context_fork","id":"f1","parentId":null,
+                       "timestamp":"2026-01-01T00:00:01Z","parentSessionId":"p",
+                       "parentEntryId":"a1","retention":"shared","by":"agent"}),
+            ],
+        );
+        write(
+            &unrelated,
+            &[
+                json!({"type":"session","id":"u","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+                json!({"type":"context_fork","id":"f2","parentId":null,
+                       "timestamp":"2026-01-01T00:00:01Z","parentSessionId":"other",
+                       "parentEntryId":"a1","retention":"shared","by":"agent"}),
+            ],
+        );
+        assert_eq!(
+            Supervisor::fork_children_of(&parent, &dir),
+            vec!["c.jsonl".to_string()]
+        );
+        assert!(Supervisor::fork_children_of(&child, &dir).is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -181,20 +181,21 @@ impl SessionFile {
         };
         for row in rows.iter().skip(1) {
             if row.body.get("type").and_then(Value::as_str) == Some("branch_selection") {
-                let selected = row
-                    .body
-                    .get("selectedLeaf")
-                    .context("branch selection has no leaf")?;
-                file.leaf_id = match selected {
-                    Value::Null => None,
-                    Value::String(id) if file.by_id.contains_key(id) => Some(id.clone()),
-                    _ => anyhow::bail!("branch selection names an absent entry"),
-                };
+                match row.body.get("selectedLeaf") {
+                    Some(Value::Null) => file.leaf_id = None,
+                    Some(Value::String(id)) if file.by_id.contains_key(id) => {
+                        file.leaf_id = Some(id.clone());
+                    }
+                    // A selection that names an absent entry (a borrowed id or
+                    // a torn write) keeps the previous leaf instead of
+                    // refusing the session.
+                    _ => {}
+                }
                 continue;
             }
             let entry = serde_json::from_value::<SessionEntry>(row.body.clone())
                 .with_context(|| format!("invalid session entry at log seq {}", row.seq))?;
-            file.push_index(entry);
+            file.push_index_inner(entry, false);
         }
         fold_child_usage_attributions(&mut file.entries);
         file.anthropic_warning_shown = file.branch().iter().copied().any(is_warning_shown_row);
