@@ -241,6 +241,11 @@ def load_prices(path, periods_path=None, period_source="auto", discover=True):
     for name in NON_TOKEN_MODELS:
         unpriced.pop(name, None)
     meta = {k: raw.get(k) for k in ("schema", "source", "fetched_at", "stub", "rate_basis")}
+    if not meta["rate_basis"]:
+        bases = sorted({(entry or {}).get("rate_basis") for entry in
+                        (raw.get("models") or {}).values() if isinstance(entry, dict)
+                        and (entry or {}).get("rate_basis")})
+        meta["rate_basis"] = ", ".join(bases) or None
     meta["path"] = str(path)
     meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
     return PriceMap(models, unpriced, meta, periods_meta, period_source)
