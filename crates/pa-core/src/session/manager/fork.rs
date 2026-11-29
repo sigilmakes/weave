@@ -1,7 +1,8 @@
 //! The fork concern: the borrowed prefix, its composition cache, and the
 //! reserved-id seed.
 
-use super::{FileEntry, SessionManager};
+use super::ids::generate_id;
+use super::{format_iso_now, EntryBase, FileEntry, SessionManager};
 use crate::session::fork::{
     attach, compose, fork_row_on_branch, last_id, BorrowedEntry, Composed, FileForkSource,
     ForkPlan, ForkRow, ForkStatus,
@@ -57,13 +58,24 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns the row append error; the fork row is not installed then.
-    pub fn seed_fork(&mut self, plan: &ForkPlan) -> std::io::Result<()> {
+    pub fn seed_fork(
+        &mut self,
+        plan: &ForkPlan,
+        ancestor_prefix: &[BorrowedEntry],
+    ) -> std::io::Result<()> {
         self.reserved_ids = plan.reserved_ids.iter().cloned().collect();
-        self.append_entry(plan.row())?;
+        let base = EntryBase {
+            id: Some(generate_id(&self.by_id, &self.reserved_ids)),
+            parent_id: self.leaf_id.clone(),
+            timestamp: Some(format_iso_now()),
+            rest: pa_types::JsonMap::new(),
+        };
+        self.append_entry(plan.row(base))?;
         let mut composed = Composed {
             fork: Some(plan.payload.clone()),
             ..Composed::default()
         };
+        composed.prefix.extend(ancestor_prefix.iter().cloned());
         for entry in &plan.prefix {
             composed.prefix.push(BorrowedEntry {
                 session: plan.payload.parent_session_id.clone(),
@@ -71,6 +83,12 @@ impl SessionManager {
             });
         }
         self.install_composition(composed);
+        self.reserved_ids.extend(plan.reserved_ids.iter().cloned());
+        self.reserved_ids.extend(
+            ancestor_prefix
+                .iter()
+                .filter_map(|b| b.entry.id().map(str::to_owned)),
+        );
         Ok(())
     }
 
@@ -87,7 +105,13 @@ impl SessionManager {
                 last_id(&self.borrowed_prefix),
                 &payload.parent_entry_id,
             ),
-            _ => self.file_entries.clone(),
+            _ => {
+                self.borrowed_prefix.clear();
+                self.reserved_ids.clear();
+                self.composed.clear();
+                self.composed_dirty = false;
+                return;
+            }
         };
         self.composed.clear();
         self.composed.extend(self.borrowed_prefix.iter().cloned());
@@ -106,6 +130,7 @@ impl SessionManager {
         }
         if self.composed_dirty {
             self.rebuild_composed();
+            return;
         }
         self.composed.push(entry.clone());
     }

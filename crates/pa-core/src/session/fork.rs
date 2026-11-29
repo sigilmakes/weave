@@ -13,10 +13,13 @@ use std::sync::Arc;
 use pa_types::session::{
     AgentMessage, ContextForkEntry, EntryBase, FileEntry, ForkAuthor, ForkRetention,
 };
-use pa_types::JsonMap;
 
 /// The deepest borrow chain composition follows before it reports a refusal.
 pub const MAX_FORK_DEPTH: usize = 16;
+
+/// The oldest parent format whose entry semantics a borrow can trust: v1/v2
+/// have no stable ids and a positional retained boundary.
+pub const MIN_FORK_PARENT_VERSION: u32 = 3;
 
 /// The parent session a fork names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +101,7 @@ impl ContextFork {
         parent_rows: &[FileEntry],
         parent_leaf: Option<&str>,
     ) -> Result<ForkPlan, ForkError> {
+        require_borrowable_header(parent_rows, &self.parent.session_id)?;
         let pin = match &self.at {
             ForkPoint::Leaf => parent_leaf
                 .map(str::to_owned)
@@ -111,7 +115,7 @@ impl ContextFork {
             entry: pin.clone(),
             leaf: parent_leaf.map(str::to_owned),
         })?;
-        let prefix = self.window(parent_rows, &path);
+        let (prefix, clamp) = self.window(parent_rows, &path);
         let first_kept_entry_id = prefix
             .first()
             .and_then(|entry| entry.id())
@@ -141,36 +145,66 @@ impl ContextFork {
             reserved_ids,
             parent_entry_id: pin,
             first_kept_entry_id,
+            clamp,
         })
     }
 
-    fn window(&self, parent_rows: &[FileEntry], path: &[usize]) -> Vec<FileEntry> {
-        let start = match self.span {
-            ForkSpan::Whole => 0,
-            ForkSpan::TailEntries(count) => path
-                .len()
-                .saturating_sub(usize::try_from(count).unwrap_or(usize::MAX)),
+    fn window(
+        &self,
+        parent_rows: &[FileEntry],
+        path: &[usize],
+    ) -> (Vec<FileEntry>, Option<String>) {
+        let (start, clamp) = match self.span {
+            ForkSpan::Whole => (0, None),
+            ForkSpan::TailEntries(count) => {
+                let count = usize::try_from(count).unwrap_or(usize::MAX);
+                let start = path.len().saturating_sub(count);
+                let clamp = (count > path.len()).then(|| {
+                    format!(
+                        "tail of {count} entries clamped to the parent's {}",
+                        path.len()
+                    )
+                });
+                (start, clamp)
+            }
             ForkSpan::TailTurns(count) => {
                 let target = usize::try_from(count).unwrap_or(usize::MAX);
-                let mut seen = 0usize;
-                let mut start = 0usize;
-                for (position, index) in path.iter().enumerate().rev() {
-                    if !is_user_turn_entry(&parent_rows[*index]) {
-                        continue;
+                if target == 0 {
+                    (
+                        path.len(),
+                        Some("tail of 0 turns keeps no rows".to_string()),
+                    )
+                } else {
+                    let turns = path
+                        .iter()
+                        .filter(|index| is_user_turn_entry(&parent_rows[**index]))
+                        .count();
+                    let mut seen = 0usize;
+                    let mut start = 0usize;
+                    for (position, index) in path.iter().enumerate().rev() {
+                        if !is_user_turn_entry(&parent_rows[*index]) {
+                            continue;
+                        }
+                        seen += 1;
+                        if seen >= target {
+                            start = position;
+                            break;
+                        }
                     }
-                    seen += 1;
-                    if seen >= target {
-                        start = position;
-                        break;
-                    }
+                    let clamp = (target > turns)
+                        .then(|| format!("tail of {target} turns clamped to the parent's {turns}"));
+                    (start, clamp)
                 }
-                start
             }
         };
-        path[start..]
-            .iter()
-            .map(|index| parent_rows[*index].clone())
-            .collect()
+        (
+            path[start..]
+                .iter()
+                .map(|index| parent_rows[*index].clone())
+                .filter(|entry| !matches!(entry, FileEntry::Header { .. }))
+                .collect(),
+            clamp,
+        )
     }
 }
 
@@ -182,20 +216,18 @@ pub struct ForkPlan {
     pub reserved_ids: Vec<String>,
     pub parent_entry_id: String,
     pub first_kept_entry_id: Option<String>,
+    /// Set when the requested span was longer than the parent path.
+    pub clamp: Option<String>,
 }
 
 impl ForkPlan {
-    /// The single row the shared child's file gains.
+    /// The single row the shared child's file gains. The caller supplies the
+    /// entry base the writer already minted; a bare row is not appendable.
     #[must_use]
-    pub fn row(&self) -> FileEntry {
+    pub fn row(&self, base: EntryBase) -> FileEntry {
         FileEntry::ContextFork {
             payload: self.payload.clone(),
-            base: EntryBase {
-                id: None,
-                parent_id: None,
-                timestamp: None,
-                rest: JsonMap::new(),
-            },
+            base,
         }
     }
 }
@@ -213,6 +245,10 @@ pub enum ForkError {
     },
     NoLeaf {
         session: String,
+    },
+    UnsupportedParentVersion {
+        session: String,
+        version: u32,
     },
     ParentPathCycle {
         session: String,
@@ -243,6 +279,10 @@ impl fmt::Display for ForkError {
             Self::NoLeaf { session } => {
                 write!(f, "parent session {session} has no leaf to fork at")
             }
+            Self::UnsupportedParentVersion { session, version } => write!(
+                f,
+                "parent session {session} is format v{version}; borrowing needs v{MIN_FORK_PARENT_VERSION} or newer"
+            ),
             Self::ParentPathCycle { session } => {
                 write!(f, "parent session {session} has a cyclic entry path")
             }
@@ -365,12 +405,10 @@ impl Composed {
     /// `None` when the composition is complete and collision-free.
     #[must_use]
     pub fn status(&self) -> Option<ForkStatus> {
-        (self.hops > 0 || !self.unresolved.is_empty() || !self.collisions.is_empty()).then(|| {
-            ForkStatus {
-                unresolved: self.unresolved.clone(),
-                collisions: self.collisions.clone(),
-                hops: self.hops,
-            }
+        (!self.unresolved.is_empty() || !self.collisions.is_empty()).then(|| ForkStatus {
+            unresolved: self.unresolved.clone(),
+            collisions: self.collisions.clone(),
+            hops: self.hops,
         })
     }
 }
@@ -435,6 +473,19 @@ fn compose_hop(
         });
         return;
     }
+    if !valid_session_id(&payload.parent_session_id)
+        || payload
+            .parent_session_path
+            .as_deref()
+            .is_some_and(|path| path.is_empty() || path.contains('\0'))
+    {
+        composed.unresolved.push(UnresolvedFork {
+            session: payload.parent_session_id.clone(),
+            missing: payload.parent_entry_id.clone(),
+            reason: "context fork names an invalid parent session".to_string(),
+        });
+        return;
+    }
     let session = SessionRef::new(
         payload.parent_session_id.clone(),
         payload.parent_session_path.as_ref().map(PathBuf::from),
@@ -467,6 +518,18 @@ fn compose_hop(
             return;
         }
     };
+    let version = header_version(&rows);
+    if version.is_none_or(|version| version < MIN_FORK_PARENT_VERSION) {
+        composed.unresolved.push(UnresolvedFork {
+            session: session.session_id.clone(),
+            missing: payload.parent_entry_id.clone(),
+            reason: format!(
+                "parent format v{} cannot be borrowed (needs v{MIN_FORK_PARENT_VERSION}+)",
+                version.map_or_else(|| "?".to_string(), |version| version.to_string())
+            ),
+        });
+        return;
+    }
     let leaf = active_leaf(&rows);
     let Some(path) = path_to_entry(&rows, &payload.parent_entry_id) else {
         composed.unresolved.push(UnresolvedFork {
@@ -626,16 +689,25 @@ pub fn active_leaf(rows: &[FileEntry]) -> Option<String> {
     for entry in rows.iter().rev() {
         if let FileEntry::Unknown { rest } = entry {
             if rest.get("type").and_then(serde_json::Value::as_str) == Some("branch_selection") {
-                return rest
-                    .get("selectedLeaf")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
+                match rest.get("selectedLeaf") {
+                    Some(serde_json::Value::Null) => return None,
+                    Some(serde_json::Value::String(id))
+                        if rows.iter().any(|row| row.id() == Some(id.as_str())) =>
+                    {
+                        return Some(id.clone());
+                    }
+                    // A selection that names an absent entry degrades to the
+                    // last row instead of hiding the session.
+                    _ => break,
+                }
             }
         }
     }
-    rows.iter()
-        .rev()
-        .find_map(|entry| entry.id().map(str::to_owned))
+    rows.iter().rev().find_map(|entry| {
+        (!matches!(entry, FileEntry::Header { .. }))
+            .then(|| entry.id().map(str::to_owned))
+            .flatten()
+    })
 }
 
 /// Entry indices from the root to `pin`, or `None` when it is off the path.
@@ -662,10 +734,38 @@ pub fn path_to_entry(rows: &[FileEntry], pin: &str) -> Option<Vec<usize>> {
     Some(path)
 }
 
+fn require_borrowable_header(rows: &[FileEntry], session: &str) -> Result<(), ForkError> {
+    let version = header_version(rows);
+    match version {
+        Some(version) if version >= MIN_FORK_PARENT_VERSION => Ok(()),
+        Some(version) => Err(ForkError::UnsupportedParentVersion {
+            session: session.to_string(),
+            version,
+        }),
+        None => Err(ForkError::ParentUnreadable {
+            session: session.to_string(),
+            cause: "parent log has no readable header".to_string(),
+        }),
+    }
+}
+
+fn header_version(rows: &[FileEntry]) -> Option<u32> {
+    rows.iter().find_map(|entry| match entry {
+        FileEntry::Header { header } => header.version,
+        _ => None,
+    })
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', ':'])
+}
+
 fn last_entry_id(rows: &[FileEntry]) -> Option<String> {
-    rows.iter()
-        .rev()
-        .find_map(|entry| entry.id().map(str::to_owned))
+    rows.iter().rev().find_map(|entry| {
+        (!matches!(entry, FileEntry::Header { .. }))
+            .then(|| entry.id().map(str::to_owned))
+            .flatten()
+    })
 }
 
 fn is_user_turn_entry(entry: &FileEntry) -> bool {
@@ -817,7 +917,12 @@ mod tests {
         assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u1"));
         assert_eq!(plan.prefix.len(), 4);
         assert_eq!(plan.reserved_ids, vec!["a1", "a2", "u1", "u2"]);
-        let FileEntry::ContextFork { payload, .. } = plan.row() else {
+        let FileEntry::ContextFork { payload, .. } = plan.row(EntryBase {
+            id: Some("f1".to_string()),
+            parent_id: None,
+            timestamp: Some("2026-01-01T00:00:00Z".to_string()),
+            rest: pa_types::JsonMap::new(),
+        }) else {
             panic!("expected a fork row");
         };
         assert_eq!(payload.parent_session_id, "p");
@@ -868,6 +973,27 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_tail_keeps_nothing_and_an_over_long_tail_reports_the_clamp() {
+        let zero = ContextFork {
+            parent: SessionRef::new("p", None),
+            at: ForkPoint::Leaf,
+            span: ForkSpan::TailTurns(0),
+            retention: ForkRetention::Shared,
+            by: ForkAuthor::Agent,
+        }
+        .plan(&parent_rows(), Some("a2"))
+        .expect("plan");
+        assert!(zero.prefix.is_empty());
+        assert!(zero.clamp.is_some());
+        let long = plan_one(ForkSpan::TailTurns(9));
+        assert!(long
+            .clamp
+            .as_deref()
+            .unwrap_or_default()
+            .contains("clamped"));
+    }
+
+    #[test]
     fn plan_refuses_a_point_off_the_path_and_an_empty_parent() {
         let off = ContextFork {
             parent: SessionRef::new("p", None),
@@ -879,10 +1005,15 @@ mod tests {
         .plan(&parent_rows(), Some("a2"))
         .unwrap_err();
         assert!(matches!(off, ForkError::PointNotOnPath { .. }));
+        let header_only = parse(&[&header("p")]);
         let empty = ContextFork::shared_at_leaf(SessionRef::new("p", None))
-            .plan(&[], None)
+            .plan(&header_only, None)
             .unwrap_err();
         assert!(matches!(empty, ForkError::NoLeaf { .. }));
+        let headerless = ContextFork::shared_at_leaf(SessionRef::new("p", None))
+            .plan(&[], None)
+            .unwrap_err();
+        assert!(matches!(headerless, ForkError::ParentUnreadable { .. }));
     }
 
     #[test]

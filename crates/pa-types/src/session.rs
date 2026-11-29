@@ -586,6 +586,19 @@ pub struct ContextForkEntry {
     pub by: ForkAuthor,
 }
 
+/// The create-config form of a fork: the row payload, the borrowed ids the
+/// child must never mint, and the overlay its first edit row carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextForkConfig {
+    #[serde(flatten)]
+    pub payload: ContextForkEntry,
+    #[serde(default)]
+    pub reserved_ids: Vec<String>,
+    #[serde(default)]
+    pub overlay: Vec<ContextChange>,
+}
+
 /// `type: "branch_summary"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1140,6 +1153,33 @@ pub struct EntryBase {
     pub rest: JsonMap,
 }
 
+/// The session format version a row requires. A writer refuses the row when
+/// the file's header is older; the session itself stays usable.
+#[must_use]
+pub fn required_version(entry: &FileEntry) -> u32 {
+    match entry {
+        FileEntry::ContextFork { .. } => 4,
+        FileEntry::ContextEdit { payload, .. } if edit_requires_v4(payload) => 4,
+        FileEntry::Unknown { .. } => 0,
+        _ => 3,
+    }
+}
+
+/// Whether a context edit uses a v4-only form: the start anchor or the note.
+#[must_use]
+pub fn edit_requires_v4(payload: &ContextEditEntry) -> bool {
+    payload.note.is_some()
+        || payload.changes.iter().any(|change| {
+            matches!(
+                change,
+                ContextChange::Insert {
+                    after: ContextAnchor::Start,
+                    ..
+                }
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1318,6 +1358,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn required_version_marks_fork_rows_and_v4_edit_forms() {
+        let fork = entry(
+            r#"{"type":"context_fork","id":"f1","parentSessionId":"p","parentEntryId":"a1"}"#,
+        );
+        assert_eq!(required_version(&fork), 4);
+        let start = entry(
+            r#"{"type":"context_edit","id":"e1","by":"agent","changes":[{"op":"insert","text":"x","after":"start"}]}"#,
+        );
+        assert_eq!(required_version(&start), 4);
+        let note =
+            entry(r#"{"type":"context_edit","id":"e1","by":"agent","changes":[],"note":"why"}"#);
+        assert_eq!(required_version(&note), 4);
+        let plain = entry(
+            r#"{"type":"context_edit","id":"e1","by":"agent","changes":[{"op":"insert","text":"x"}]}"#,
+        );
+        assert_eq!(required_version(&plain), 3);
     }
 
     #[test]

@@ -1,3 +1,4 @@
 - Sessions gain a typed `context_fork` row that pins a parent entry and records the borrowed window, plus `ContextAnchor::Start` and the optional `ContextEditEntry.note`.
 - The fork module plans a borrowed prefix purely and composes parent, grandparent, and own rows without copying; a missing hop or malformed row degrades to `unresolved`, never a failed session.
 - A session manager loads a fork once at open, keeps the borrowed prefix out of its own rows, and walks the composed prefix plus own rows for requests and history snapshots; borrowed ids are reserved before any new id is minted.
+- A seeded fork row carries a real id and timestamp before it reaches the log, and a v3 log refuses v4-only rows (`context_fork`, a start-anchored edit, or a note) per write while the session stays usable.

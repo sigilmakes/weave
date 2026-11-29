@@ -32,10 +32,17 @@ impl SessionManager {
             if let FileEntry::Unknown { rest } = entry {
                 if rest.get("type").and_then(serde_json::Value::as_str) == Some("branch_selection")
                 {
-                    self.leaf_id = rest
-                        .get("selectedLeaf")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
+                    match rest.get("selectedLeaf") {
+                        Some(serde_json::Value::Null) => self.leaf_id = None,
+                        Some(serde_json::Value::String(id))
+                            if self.by_id.contains_key(id.as_str()) =>
+                        {
+                            self.leaf_id = Some(id.clone());
+                        }
+                        // A selection that names an absent entry (a borrowed id,
+                        // or a row from a torn write) never hides the session.
+                        _ => {}
+                    }
                     continue;
                 }
             }

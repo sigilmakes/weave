@@ -1722,5 +1722,49 @@ fn every_creation_path_writes_the_one_session_format_version() {
     assert_eq!(
         line.get("version").and_then(Value::as_u64),
         Some(u64::from(pa_core::session::CURRENT_SESSION_VERSION))
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_v3_log_refuses_a_v4_edit_row_and_accepts_the_next_v3_row() {
+    let dir = temp_dir();
+    let mut created = SessionFile::create("/repo", None, 0);
+    created.append_message(&json!({"role": "user", "content": "hi", "timestamp": 1u64}));
+    let path = dir.join(session_file_name(created.session_id()));
+    created.set_path(path.clone());
+    super::log_reader_tests::write_log_fixture(&path, &created);
+    let mut session = SessionFile::open(&path).unwrap();
+    let error = session
+        .persist_entry(
+            "context_edit",
+            json!({"by":"agent","changes":[{"op":"insert","text":"x","after":"start"}]}),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("requires v4"), "{error}");
+    session
+        .persist_entry(
+            "message",
+            json!({"message": {"role":"user","content":"after","timestamp":2u64}}),
+        )
+        .unwrap();
+    assert!(SessionFile::open(&path).is_ok());
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fork_row_with_id_and_timestamp_opens_in_the_daemon_store() {
+    let dir = temp_dir();
+    let path = dir.join("child.jsonl");
+    let content = [
+        r#"{"type":"session","id":"child","version":3,"cwd":"/repo","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"context_fork","id":"f1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","parentSessionId":"p","parentEntryId":"a1","firstKeptEntryId":"u1","retention":"shared","by":"agent"}"#,
+        r#"{"type":"message","id":"own","parentId":"f1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":"kickoff","timestamp":0}}"#,
+    ]
+    .join("\n");
+    super::log_reader_tests::write_jsonl_fixture(&path, &content);
+    let session = SessionFile::open(&path).unwrap();
+    assert_eq!(session.entry("f1").unwrap().type_, "context_fork");
+    assert_eq!(
+        session.entry("own").unwrap().parent_id.as_deref(),
+        Some("f1")
     );
 }
