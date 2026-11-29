@@ -1,0 +1,78 @@
+{
+ "schema": 1,
+ "source": "test fixture: rates transcribed from https://ollama.com/pricing on 2026-11-29 by worker C; the authoritative artifact is worker A's /tmp/weave-cost/a/prices.json",
+ "fetched_at": "2026-11-29T00:00:00Z",
+ "stub": true,
+ "models": {
+  "glm-5.3": {
+   "slug": "glm-5.3",
+   "input_usd_per_mtok": 1.4,
+   "cached_input_usd_per_mtok": 0.26,
+   "output_usd_per_mtok": 4.4,
+   "cache_write_usd_per_mtok": 0.0,
+   "source_url": "https://ollama.com/library/glm-5.3"
+  },
+  "glm-5.3-flash": {
+   "slug": "glm-5.3-flash",
+   "input_usd_per_mtok": 0.15,
+   "cached_input_usd_per_mtok": 0.03,
+   "output_usd_per_mtok": 0.5,
+   "cache_write_usd_per_mtok": 0.0,
+   "source_url": "https://ollama.com/library/glm-5.3-flash"
+  },
+  "deepseek-v4.1-flash": {
+   "slug": "deepseek-v4.1-flash",
+   "input_usd_per_mtok": 0.15,
+   "cached_input_usd_per_mtok": 0.003,
+   "output_usd_per_mtok": 0.6,
+   "cache_write_usd_per_mtok": 0.0,
+   "source_url": "https://ollama.com/library/deepseek-v4.1-flash",
+   "rate_basis": "off_peak"
+  },
+  "deepseek-v4.1-flash:1017": {
+   "slug": "deepseek-v4.1-flash:1017-cloud",
+   "input_usd_per_mtok": 0.15,
+   "cached_input_usd_per_mtok": 0.003,
+   "output_usd_per_mtok": 0.6,
+   "cache_write_usd_per_mtok": 0.0,
+   "source_url": "https://ollama.com/library/deepseek-v4.1-flash:1017-cloud",
+   "rate_basis": "off_peak"
+  },
+  "kimi-k3.1-pro": {
+   "slug": "kimi-k3.1-pro",
+   "input_usd_per_mtok": 2.0,
+   "cached_input_usd_per_mtok": 0.2,
+   "output_usd_per_mtok": 10.0,
+   "cache_write_usd_per_mtok": 0.0,
+   "source_url": "https://ollama.com/library/kimi-k3.1-pro"
+  },
+  "deepseek-v4-flash:0731": {
+   "slug": "deepseek-v4-flash:0731-cloud",
+   "input_usd_per_mtok": 0.22,
+   "cached_input_usd_per_mtok": 0.007,
+   "output_usd_per_mtok": 0.66,
+   "cache_write_usd_per_mtok": 0.0,
+   "archived": true,
+   "source_url": "http://web.archive.org/web/20260917115516/https://ollama.com/library/deepseek-v4-flash:0731-cloud",
+   "rate_basis": "off_peak"
+  }
+ },
+ "unpriced": [
+  {
+   "model": "clef:27b",
+   "reason": "input-only published rate"
+  },
+  {
+   "model": "minimax-m3.1-flash",
+   "reason": "test fixture: no rate on purpose, to exercise the unpriced path"
+  },
+  {
+   "model": "web_search",
+   "reason": "non-token request type"
+  },
+  {
+   "model": "web_fetch",
+   "reason": "non-token request type"
+  }
+ ]
+}
