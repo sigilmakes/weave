@@ -2,9 +2,9 @@
 
 This is the developer reference for Weave's native Lua plugin host. It covers
 declaration, installation, and debugging. Provider facts — the session-free data
-form of a plugin — get their own document:
-[provider facts](lua-provider-facts.md). A working extension example lives at
-[plugins/llama-swap.lua](plugins/llama-swap.lua).
+form of a plugin — get their own document: [provider facts](lua-provider-facts.md),
+which also carries a minimal keyless local provider fact with its settings entry
+and install steps.
 
 The old TypeScript `extensions/*.ts` API is not supported by this Rust harness.
 An `extensions` key in `settings.json` is preserved as unknown data and never
@@ -604,7 +604,5 @@ Common declaration errors:
 
 ## 14. Related documents
 
-- [Provider facts](lua-provider-facts.md) — the pure-data provider form and the
-  model-registry mapping.
-- [llama-swap example](plugins/llama-swap.lua) — a provider extension expressed
-  as a pure fact.
+- [Provider facts](lua-provider-facts.md) — the pure-data provider form, the
+  model-registry mapping, and a minimal keyless local provider fact.
