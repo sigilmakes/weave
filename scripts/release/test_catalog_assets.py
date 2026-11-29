@@ -2,11 +2,10 @@
 """Test battery for the bundled-catalog build assets (catalog spec §5 gates).
 
 Offline: the fixture mode must produce assets that pass the FULL validation
-gates, the packer must hard-fail on missing/invalid assets (negative tests),
-network mode is verified against a local HTTP server (byte parity, auth
-header, redirect refusal, size cap), and the assets must land in the package
-layout the installer expects (assemble + verify against a synthetic repo
-tree, including the commit-stamped continuous flow).
+gates, the committed snapshots must copy verbatim, the packer must hard-fail on
+missing/invalid assets (negative tests), and the assets must land in the
+package layout the installer expects (assemble + verify against a synthetic
+repo tree, including the commit-stamped continuous flow).
 
 Run: python3 scripts/release/test_catalog_assets.py  (or: make catalog-assets-gates)
 """
@@ -14,18 +13,14 @@ Run: python3 scripts/release/test_catalog_assets.py  (or: make catalog-assets-ga
 from __future__ import annotations
 
 import contextlib
-import http.server
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -57,144 +52,6 @@ def run_cli(script, args, env_extra=None, cwd=None):
         [sys.executable, str(script), *args],
         capture_output=True, text=True, env=env, cwd=cwd or REPO, check=False,
     )
-
-
-class RecordingServer:
-    """A local HTTP stand-in for the catalog repo (never touches the network)."""
-
-    def __init__(self, routes):
-        self.seen_headers = []
-        handler = self._make_handler(routes)
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def _make_handler(self, routes):
-        seen = self.seen_headers
-        outer = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append(dict(self.headers))
-                route = routes.get(self.path)
-                if route is None:
-                    self.send_response(404)
-                    self.send_header("content-length", "0")
-                    self.end_headers()
-                    return
-                body, headers, status = route
-                self.send_response(status)
-                for name, value in headers.items():
-                    self.send_header(name, value)
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        return Handler
-
-    @property
-    def base(self):
-        return f"http://127.0.0.1:{self.port}"
-
-    def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
-
-
-class DripServer:
-    """A response that always has another chunk on the way (the slow-drip
-    shape): individual reads never hit the socket timeout, so only a TOTAL
-    deadline can stop the fetch."""
-
-    def __init__(self, interval=0.3, chunk=b"x" * 1024):
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                # Under the 20 MiB cap so the size pre-check passes and the
-                # read loop actually runs: only the deadline can end it (the
-                # drip never reaches the advertised length in time).
-                self.send_header("content-length", str(4 * 1024 * 1024))
-                self.end_headers()
-                try:
-                    while True:
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                        time.sleep(interval)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *args):
-                pass
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    @property
-    def base(self):
-        return f"http://127.0.0.1:{self.port}"
-
-    def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
-
-
-class SyntheticRepo:
-    """A minimal repo tree the assembler/verifier/packer accept."""
-
-    def __init__(self, root: Path, version: str = "9.9.9", sha: str | None = None):
-        self.root = root
-        self.version = version
-        (root / "skills").mkdir(parents=True)
-        (root / "skills" / "skill.md").write_text("# skill\n")
-        (root / "LICENSE").write_text("license\n")
-        (root / "README.md").write_text("readme\n")
-        runtime = root / "runtime"
-        runtime.mkdir()
-        (runtime / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (runtime / "src" / "rlm").mkdir(parents=True)
-        (runtime / "src" / "rlm" / "repl.py").write_text("# fixture REPL\n")
-        # The exe-adjacent kernel runtime tree package_release.py stages.
-        kernel = root / "prime-agent-runtime"
-        (kernel / "src" / "rlm").mkdir(parents=True)
-        (kernel / "pyproject.toml").write_text("[project]\nname='rlm'\n")
-        (kernel / "src" / "rlm" / "repl.py").write_text("# repl\n")
-        printed = version if sha is None else f"{version}-continuous.{sha}"
-        (runtime / "src" / "repl.py").write_text("# repl\n")
-        source = root / "wv.c"
-        source.write_text(f'#include <stdio.h>\nint main(void) {{ puts("{printed}"); return 0; }}\n')
-        self.raw_binary = root / "bin" / "cargo-wv"
-        self.raw_binary.parent.mkdir()
-        subprocess.run(["gcc", "-g", "-Wl,--build-id", "-o",
-                        str(self.raw_binary), str(source)], check=True)
-        self.binary = root / "bin" / "wv"
-        self.decoder = root / "bin" / f"wv-{version}-{HOST_ARCHIVE_PLATFORM}.debug.gz"
-        split = run_cli(SCRIPTS_DIR / "split_debug.py", [
-            "--binary", str(self.raw_binary), "--shipped", str(self.binary),
-            "--out", str(self.binary.parent), "--version", version, "--target", HOST_TARGET])
-        if split.returncode:
-            raise AssertionError(split.stderr)
-
-    def assemble(self, out_dir, catalog_assets=None, sha=None, target=HOST_TARGET):
-        args = [
-            "--repo-root", str(self.root), "--version", self.version,
-            "--target", target, "--binary", str(self.binary),
-            "--decoder", str(self.decoder),
-            "--runtime-dir", str(self.root / "runtime"),
-            "--out-dir", str(out_dir),
-        ]
-        if sha:
-            args += ["--sha", sha]
-        if catalog_assets is not None:
-            args += ["--catalog-assets", str(catalog_assets)]
-        return run_cli(ASSEMBLER, args)
 
 
 class ValidationGates(unittest.TestCase):
@@ -402,180 +259,82 @@ class ValidationGates(unittest.TestCase):
                     path, allow_small_fixture=True)
 
 
-class CatalogDirMode(unittest.TestCase):
+class CommittedSnapshots(unittest.TestCase):
+    """The default source is the repo's committed `catalog/` snapshots."""
 
-    def test_catalog_dir_copy_is_byte_identical(self):
-        bodies = bundle_catalog.fixture_catalog_bodies()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            checkout = tmp / "prime-agent-catalog"
-            (checkout / "models").mkdir(parents=True)
-            (checkout / "plugins").mkdir()
-            (checkout / "models" / "catalog.v1.json").write_text(
-                bodies["models.bundled.json"])
-            (checkout / "plugins" / "catalog.v2.json").write_text(
-                bodies["mcp-services.bundled.json"])
-            out = tmp / "assets"
-            result = run_cli(
-                BUNDLER, ["generate", "--catalog-dir", str(checkout),
-                          "--out", str(out)])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                (out / "models.bundled.json").read_bytes(),
-                (checkout / "models" / "catalog.v1.json").read_bytes())
-            self.assertEqual(
-                (out / "mcp-services.bundled.json").read_bytes(),
-                (checkout / "plugins" / "catalog.v2.json").read_bytes())
-            # A checkout missing a file fails loudly.
-            (checkout / "plugins" / "catalog.v2.json").unlink()
-            broken = run_cli(BUNDLER, ["generate", "--catalog-dir", str(checkout),
-                                      "--out", str(tmp / "assets2")])
-            self.assertNotEqual(broken.returncode, 0)
-            self.assertIn("missing", broken.stderr)
-
-
-class NetworkMode(unittest.TestCase):
-
-    def setUp(self):
-        bodies = bundle_catalog.fixture_catalog_bodies()
-        no_newline = bodies["models.bundled.json"].rstrip("\n")
-        self.server = RecordingServer({
-            "/models/catalog.v1.json": (no_newline.encode(), {}, 200),
-            "/plugins/catalog.v2.json": (bodies["mcp-services.bundled.json"].encode(), {}, 200),
-            "/moved": (b"gone", {"location": "/models/catalog.v1.json"}, 302),
-            "/huge": (b"x" * 1024,
-                      {"content-length": str(bundle_catalog.MAX_REMOTE_CATALOG_BYTES + 1)},
-                      200),
-        })
-
-    def tearDown(self):
-        self.server.stop()
-
-    def _generate(self, out, env_extra=None, extra=()):
-        return run_cli(BUNDLER, [
-            "generate", "--network",
-            "--models-url", f"{self.server.base}/models/catalog.v1.json",
-            "--mcp-services-url", f"{self.server.base}/plugins/catalog.v2.json",
-            "--out", str(out), *extra,
-        ], env_extra=env_extra)
-
-    def test_network_fetch_is_byte_identical_and_normalizes_newlines(self):
+    def test_generate_copies_the_committed_snapshots(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "assets"
-            result = self._generate(out)
+            result = run_cli(BUNDLER, ["generate", "--out", str(out)])
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                (out / "models.bundled.json").read_text(),
-                bundle_catalog.fixture_catalog_bodies()["models.bundled.json"])
-            self.assertEqual(
-                (out / "mcp-services.bundled.json").read_text(),
-                bundle_catalog.fixture_catalog_bodies()["mcp-services.bundled.json"])
+            for name in bundle_catalog.BUNDLED_CATALOG_FILES:
+                self.assertEqual(
+                    (out / name).read_bytes(),
+                    (REPO / "catalog" / name).read_bytes())
 
-    def test_network_sends_bearer_only_when_configured(self):
+    def test_a_missing_committed_snapshot_fails_loudly(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "assets"
-            # Without a token: no Authorization header.
-            self.server.seen_headers.clear()
-            result = self._generate(out)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(self.server.seen_headers)
-            self.assertTrue(all(
-                "Authorization" not in headers for headers in self.server.seen_headers))
-            # With GITHUB_TOKEN: Bearer rides both fetches.
-            self.server.seen_headers.clear()
-            result = self._generate(Path(tmp) / "assets2",
-                                    env_extra={"GITHUB_TOKEN": "sekrit"})
-            self.assertEqual(result.returncode, 0, result.stderr)
-            auth_headers = [h.get("Authorization") for h in self.server.seen_headers]
-            self.assertEqual(auth_headers, ["Bearer sekrit", "Bearer sekrit"])
-
-    def test_network_failures_are_hard_failures(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "assets"
-            # 404 -> hard fail with the private-repo hint.
-            result = run_cli(BUNDLER, ["generate", "--network",
-                                       "--models-url", f"{self.server.base}/missing",
-                                       "--mcp-services-url",
-                                       f"{self.server.base}/plugins/catalog.v2.json",
-                                       "--out", str(out)])
+            root = Path(tmp) / "repo"
+            (root / "scripts" / "release").mkdir(parents=True)
+            shutil.copyfile(BUNDLER, root / "scripts" / "release" / "bundle_catalog.py")
+            (root / "catalog").mkdir()
+            shutil.copyfile(REPO / "catalog" / "models.bundled.json",
+                            root / "catalog" / "models.bundled.json")
+            result = run_cli(root / "scripts" / "release" / "bundle_catalog.py",
+                            ["generate", "--out", str(Path(tmp) / "assets")])
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("HTTP 404", result.stderr)
-            # Redirects are refused (a moved catalog is a client change).
-            result = run_cli(BUNDLER, ["generate", "--network",
-                                       "--models-url", f"{self.server.base}/moved",
-                                       "--mcp-services-url",
-                                       f"{self.server.base}/plugins/catalog.v2.json",
-                                       "--out", str(out)])
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("refused redirect", result.stderr)
-            # Oversized content-length is refused up front.
-            result = run_cli(BUNDLER, ["generate", "--network",
-                                       "--models-url", f"{self.server.base}/huge",
-                                       "--mcp-services-url",
-                                       f"{self.server.base}/plugins/catalog.v2.json",
-                                       "--out", str(out)])
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("too large", result.stderr)
-            # No partial output may be left behind by a failed fetch.
-            self.assertFalse((out / "models.bundled.json").exists())
+            self.assertIn("missing committed catalog asset", result.stderr)
 
-    def test_conflicting_modes_are_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            result = run_cli(BUNDLER, ["generate", "--fixture", "--network",
-                                      "--out", str(Path(tmp) / "assets")])
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("mutually exclusive", result.stderr)
 
-    def test_failed_mcp_fetch_leaves_the_previous_snapshot_intact(self):
-        """Both bodies are fetched before either target is replaced: a
-        failed MCP fetch must not leave a mixed snapshot (fresh models file
-        beside the previous services file)."""
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "assets"
-            first = self._generate(out)
-            self.assertEqual(first.returncode, 0, first.stderr)
-            models_before = (out / "models.bundled.json").read_text()
-            services_before = (out / "mcp-services.bundled.json").read_text()
-            broken = RecordingServer({
-                "/models/catalog.v1.json": (models_before.encode(), {}, 200),
-                "/plugins/catalog.v2.json": (b"gone", {}, 404),
-            })
-            try:
-                result = run_cli(BUNDLER, [
-                    "generate", "--network",
-                    "--models-url", f"{broken.base}/models/catalog.v1.json",
-                    "--mcp-services-url", f"{broken.base}/plugins/catalog.v2.json",
-                    "--out", str(out)])
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("HTTP 404", result.stderr)
-            finally:
-                broken.stop()
-            self.assertEqual((out / "models.bundled.json").read_text(),
-                             models_before)
-            self.assertEqual((out / "mcp-services.bundled.json").read_text(),
-                             services_before)
+class SyntheticRepo:
+    """A minimal repo tree the assembler/verifier/packer accept."""
 
-    def test_network_fetch_enforces_a_total_deadline(self):
-        """The 5 s timeout is the TOTAL fetch budget, not per blocking op: a
-        slow-drip server that always delivers another chunk keeps every
-        individual read alive, so only the absolute deadline ends it."""
-        drip = DripServer()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                out = Path(tmp) / "assets"
-                started = time.monotonic()
-                result = run_cli(BUNDLER, [
-                    "generate", "--network",
-                    "--models-url", f"{drip.base}/models/catalog.v1.json",
-                    "--mcp-services-url", f"{drip.base}/plugins/catalog.v2.json",
-                    "--out", str(out)])
-                elapsed = time.monotonic() - started
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("hard timeout", result.stderr)
-                self.assertLess(elapsed, 60,
-                                "the deadline must bound the total fetch time")
-        finally:
-            drip.stop()
+    def __init__(self, root: Path, version: str = "9.9.9", sha: str | None = None):
+        self.root = root
+        self.version = version
+        (root / "skills").mkdir(parents=True)
+        (root / "skills" / "skill.md").write_text("# skill\n")
+        (root / "LICENSE").write_text("license\n")
+        (root / "README.md").write_text("readme\n")
+        runtime = root / "runtime"
+        runtime.mkdir()
+        (runtime / "pyproject.toml").write_text("[project]\nname='rlm'\n")
+        (runtime / "src" / "rlm").mkdir(parents=True)
+        (runtime / "src" / "rlm" / "repl.py").write_text("# fixture REPL\n")
+        # The exe-adjacent kernel runtime tree package_release.py stages.
+        kernel = root / "prime-agent-runtime"
+        (kernel / "src" / "rlm").mkdir(parents=True)
+        (kernel / "pyproject.toml").write_text("[project]\nname='rlm'\n")
+        (kernel / "src" / "rlm" / "repl.py").write_text("# repl\n")
+        printed = version if sha is None else f"{version}-continuous.{sha}"
+        (runtime / "src" / "repl.py").write_text("# repl\n")
+        source = root / "wv.c"
+        source.write_text(f'#include <stdio.h>\nint main(void) {{ puts("{printed}"); return 0; }}\n')
+        self.raw_binary = root / "bin" / "cargo-wv"
+        self.raw_binary.parent.mkdir()
+        subprocess.run(["gcc", "-g", "-Wl,--build-id", "-o",
+                        str(self.raw_binary), str(source)], check=True)
+        self.binary = root / "bin" / "wv"
+        self.decoder = root / "bin" / f"wv-{version}-{HOST_ARCHIVE_PLATFORM}.debug.gz"
+        split = run_cli(SCRIPTS_DIR / "split_debug.py", [
+            "--binary", str(self.raw_binary), "--shipped", str(self.binary),
+            "--out", str(self.binary.parent), "--version", version, "--target", HOST_TARGET])
+        if split.returncode:
+            raise AssertionError(split.stderr)
+
+    def assemble(self, out_dir, catalog_assets=None, sha=None, target=HOST_TARGET):
+        args = [
+            "--repo-root", str(self.root), "--version", self.version,
+            "--target", target, "--binary", str(self.binary),
+            "--decoder", str(self.decoder),
+            "--runtime-dir", str(self.root / "runtime"),
+            "--out-dir", str(out_dir),
+        ]
+        if sha:
+            args += ["--sha", sha]
+        if catalog_assets is not None:
+            args += ["--catalog-assets", str(catalog_assets)]
+        return run_cli(ASSEMBLER, args)
 
 
 class PackerGates(unittest.TestCase):
