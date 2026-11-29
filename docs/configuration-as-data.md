@@ -16,7 +16,7 @@ A new inference protocol still needs an adapter. Configuration is not a language
 for implementing streaming, OAuth, request signing, or arbitrary code.
 
 The ticket's description predates some existing behavior. Project settings
-already load from `cwd/.prime/agent/settings.json` in
+already load from `cwd/.weave/agent/settings.json` in
 `crates/pa-core/src/settings/storage.rs`. `merge_scopes` in
 `settings/merge.rs` overlays them on user settings. Project skills also exist:
 `packages/resolve/auto.rs` discovers project resources before user resources.
@@ -26,16 +26,17 @@ There is no unified `config.json` or provider extension directory today.
 
 The existing `docs/` contains no general configuration or provider design.
 `docs/slack-mcp.md` documents an MCP endpoint and its fixed OAuth registration;
-that is a tool integration, not an inference provider. The other documents cover
-legacy upgrades and daily statistics. The configuration examples in `README.md`,
-particularly model overrides and plugin compaction settings, also inform this design.
+that is a tool integration, not an inference provider. The other documents
+cover legacy upgrades, session rendering, plugins, and MCP integrations. The
+configuration examples in `README.md`, particularly model overrides and plugin
+compaction settings, also inform this design.
 
 ## Locations and precedence
 
-Keep `.prime/agent` as the directory name. Renaming the product's state directory
+Keep `.weave/agent` as the directory name. Renaming the product's state directory
 is not part of this ticket. Let `A` be the agent directory resolved today by
 `pa-cli/src/config.rs::get_agent_dir`: `PRIME_AGENT_CODING_AGENT_DIR` when set,
-otherwise `~/.prime/agent`. Let `P` be the canonical Git worktree root containing
+otherwise `~/.weave/agent`. Let `P` be the canonical Git worktree root containing
 the session's working directory. The working directory triggers discovery; it is not the
 configuration boundary. This intentionally changes today's cwd-only settings
 boundary. In a directory outside Git, use that canonical working directory as
@@ -52,11 +53,11 @@ administrative directory.
 | Schema | Repository `config/schema.v1.json` |
 | Generated distribution document | Repository `config.json`; packaged beside the executable |
 | User changes | `A/config.json` |
-| Project changes | `P/.prime/agent/config.json` |
+| Project changes | `P/.weave/agent/config.json` |
 | User extension providers | `A/extensions/providers/<provider-id>.json` |
-| Project extension providers | `P/.prime/agent/extensions/providers/<provider-id>.json` |
+| Project extension providers | `P/.weave/agent/extensions/providers/<provider-id>.json` |
 | User extension skills | `A/extensions/skills/<skill-name>/SKILL.md` |
-| Project extension skills | `P/.prime/agent/extensions/skills/<skill-name>/SKILL.md` |
+| Project extension skills | `P/.weave/agent/extensions/skills/<skill-name>/SKILL.md` |
 
 The packaged document is also embedded as identical JSON bytes for a standalone
 binary. It is not fetched from a URL at startup. `PI_PACKAGE_DIR` retains its
@@ -872,7 +873,7 @@ They are not three names for the contents of `settings.json`.
 
 | Kind | Location and lifetime |
 | --- | --- |
-| Configuration | Repository `config/` plus generated `config.json`; user `A/config.json` and `A/extensions/`; project `.prime/agent/config.json` and `.prime/agent/extensions/`. Designed for non-secret data, but do not commit local trust policy or claim arbitrary plugin config/command arguments are safe: those can embed secrets outside the host's typed references. Runtime never deletes these files. |
+| Configuration | Repository `config/` plus generated `config.json`; user `A/config.json` and `A/extensions/`; project `.weave/agent/config.json` and `.weave/agent/extensions/`. Designed for non-secret data, but do not commit local trust policy or claim arbitrary plugin config/command arguments are safe: those can embed secrets outside the host's typed references. Runtime never deletes these files. |
 | Generated cache/discovery | `A/cache/`, with catalog files under `A/cache/models/`. Existing `provider-model-catalog.v1.json`, `default-model.v1.json`, and scoped discovery snapshots move here. The entire `A/cache/` may be deleted while stopped at any time. It changes startup discovery availability, not credentials, approvals, explicit models, or preferences. |
 | Secrets | Existing `A/auth.json`, including MCP OAuth/static-token entries, with existing private permissions/locking; external secret values may come from explicitly referenced environment variables, existing AWS credential files, or the existing Vertex token/gcloud path. No project auth file. Never commit, generate into config, print, or copy into cache. |
 
