@@ -102,7 +102,8 @@ reconciliation, and never affect another plugin's VM.
   `/reload`. Other arguments are rejected with
   `Usage: /plugins [list|reload]. Edit plugins in settings.json, then run /reload.`
 - `/reload` re-reads the global plugin settings and reconciles the session host.
-  It also re-reads request auth, the MCP manager, and image-route state. It never
+  In the daemon path it also re-reads request auth, the MCP manager, and
+  image-route state; headless print mode only reconciles the plugin host. It never
   rewrites history or deletes saved data. On success it reports
   `Plugins reloaded (revision N).`; on failure `Plugin reload failed: <error>`
   and the previous activation stays active.

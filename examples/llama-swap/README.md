@@ -10,7 +10,7 @@ dynamically, and complete a chat request through it.
   `GET /v1/models` and `POST /v1/chat/completions` (non-streaming and SSE
   streaming). Model IDs are supplied at startup; defaults are `dynamic-alpha`
   and `dynamic-beta`.
-- `e2e.sh` — builds `wv`, starts the fake server in a fresh temporary agent dir,
+- `e2e.sh` — builds `wv` unless `--binary` is given, starts the fake server in a fresh temporary agent dir,
   runs `wv model list`, then `wv --print --model llama-swap/dynamic-alpha hello`,
   and asserts that both dynamic model IDs appear and that the assistant echo is
   returned.
@@ -42,4 +42,5 @@ and its log behind for inspection. Evidence is copied to
    the fake server).
 5. `wv --print --model llama-swap/dynamic-alpha hello` sends a chat completion
    request to the fake server and prints the deterministic assistant echo.
-6. The fake server log records both the discovery GET and the completion POST.
+6. The fake server log records the discovery GET and the completion POST, and
+   shows that neither request carries an `Authorization` header.

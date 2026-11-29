@@ -77,6 +77,10 @@ def flatten_content(content) -> str:
     return str(content)
 
 
+def header_summary(headers) -> str:
+    return "auth=present" if headers.get("Authorization") else "auth=absent"
+
+
 def summarize_body(body: bytes) -> str:
     if not body:
         return "<empty>"
@@ -184,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        log_line(f"GET {parsed.path}")
+        log_line(f"GET {parsed.path} {header_summary(self.headers)}")
         if parsed.path == "/v1/models":
             self._send_json(200, model_list())
         else:
@@ -195,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length > 0 else b""
         summary = summarize_body(body)
-        log_line(f"POST {parsed.path} body={summary}")
+        log_line(f"POST {parsed.path} {header_summary(self.headers)} body={summary}")
 
         if parsed.path != "/v1/chat/completions":
             self._send_json(404, {"error": "not found"})

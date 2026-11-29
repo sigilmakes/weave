@@ -187,8 +187,15 @@ if ! grep -q "GET /v1/models" "${SERVER_LOG}"; then
   exit 1
 fi
 
-if ! grep -q "POST /v1/chat/completions" "${SERVER_LOG}"; then
-  echo "FAIL: server did not log POST /v1/chat/completions" >&2
+if ! grep -q "GET /v1/models auth=absent" "${SERVER_LOG}"; then
+  echo "FAIL: discovery request carried an Authorization header" >&2
+  cat "${SERVER_LOG}" >&2
+  exit 1
+fi
+
+if ! grep -q "POST /v1/chat/completions auth=absent" "${SERVER_LOG}"; then
+  echo "FAIL: completion request carried an Authorization header" >&2
+  cat "${SERVER_LOG}" >&2
   exit 1
 fi
 

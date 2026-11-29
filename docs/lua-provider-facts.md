@@ -161,6 +161,7 @@ These become the provider's request headers (see section 2).
 `Provider fact "<name>" from plugin "<plugin>": invalid limits: <serde error>`.
 
 ```rust
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderLimits {
     #[serde(alias = "contextWindow")]
     pub context: Option<u64>,
@@ -169,9 +170,9 @@ pub struct ProviderLimits {
 }
 ```
 
-Fields are `context` (alias `contextWindow`) and `max_tokens` (alias
-`maxTokens`). Both are optional; they cap projected catalog metadata (see
-section 3).
+The camelCase wire names are `context` and `maxTokens`; the accepted aliases are
+`contextWindow` and `max_tokens`. Both are optional; they cap projected catalog
+metadata (see section 3).
 
 ### 1.7 defaults
 
@@ -212,8 +213,9 @@ Every entry must have a non-empty `id`, else
 
 Each explicit model inherits the fact defaults where it leaves a field unset:
 `contextWindow`, `maxTokens`, `reasoning`, `input`, `cost` fall back to the
-fact default shape. The transport (`api`, `baseUrl`, `headers`) comes from the
-provider config, not the model.
+fact default shape. A model entry may set its own `api`, `baseUrl`, and
+`headers`; those override the provider-level `url`, `protocol`, and `headers`
+for that model (see `model_from_definition` in `crates/pa-core/src/models/custom.rs`).
 
 ## 2. Fact -> ProviderConfig mapping
 
@@ -404,9 +406,6 @@ Provider facts cannot:
 - run Lua HTTP during fact evaluation (no network adapter; see section 4),
 - mutate the runtime registry (facts are read-only data folded once at
   `prepare_catalog`; there is no fact callback),
-- set per-model dynamic base URLs (transport is per-provider from `url`; a
-  `models` entry's own `baseUrl`/`api` are overridden by the provider config in
-  `model_from_definition`),
 - add arbitrary protocol adapters (the protocol table is fixed in
   `protocol_route`),
 - override the discovery URL from the fact. `provider_config_from_fact` always
@@ -466,7 +465,8 @@ entry point.
 
 Applied fix: `stream_simple_openai_completions` resolves its key through
 `simple_api_key`, which allows an empty key only when the model's compat
-suppresses authorization, mirroring `run_stream`:
+suppresses authorization. This is narrower than `run_stream`, which defaults an
+absent key to an empty string unconditionally:
 
 ```rust
 fn simple_api_key(model: &Model, options: Option<&SimpleStreamOptions>) -> Option<String> {
