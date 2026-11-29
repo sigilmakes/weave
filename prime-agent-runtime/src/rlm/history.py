@@ -3,9 +3,10 @@
 Three coroutines, three jobs, and every call is one host round trip.
 
 * ``status()``: the tokens the next request carries (``used``), the model's
-  ``window``, the walk's own ``estimate``, ``largest`` — the biggest settled
-  entries, each carrying a turn selector that ``read`` and ``edit`` accept —
-  and ``hidden``/``hidden_estimate``, the rows the view leaves out, with
+  ``window``, the walk's own ``estimate``, ``messages`` — how many messages the
+  request sends — ``largest``, the biggest settled entries, each carrying a
+  turn selector that ``read`` and ``edit`` accept, and
+  ``hidden``/``hidden_estimate``, the rows the view leaves out, with
   ``unpaired_calls`` for the calls a request cannot carry without a result.
 * ``read(selector)``: the exact text of one region, one item per turn, with the
   call's ``tokens`` and a ``truncated`` flag when the text did not fit.

@@ -1103,19 +1103,31 @@ fn sent_messages(entries: &[HistoryEntry]) -> Vec<AgentMessage> {
         .iter()
         .filter_map(|entry| entry.message.as_ref())
         .filter_map(|message| match message {
+            AgentMessage::Assistant(assistant) if strands_row(assistant, &results) => None,
             AgentMessage::Assistant(assistant)
                 if assistant
                     .content
                     .iter()
                     .any(|block| unpaired(block, &results)) =>
             {
-                let mut assistant = assistant.clone();
-                assistant.content.retain(|block| !unpaired(block, &results));
-                (!assistant.content.is_empty()).then_some(AgentMessage::Assistant(assistant))
+                let mut kept = assistant.clone();
+                kept.content.retain(|block| !unpaired(block, &results));
+                Some(AgentMessage::Assistant(kept))
             }
             _ => Some(message.clone()),
         })
         .collect()
+}
+
+/// Whether the repair leaves an assistant row out of the request: every block
+/// it carries is a call with no result. A row with no blocks is kept, so that
+/// an imported empty row counts the same in the request and in `sent_count`.
+fn strands_row(assistant: &AssistantMessage, results: &HashSet<&str>) -> bool {
+    !assistant.content.is_empty()
+        && assistant
+            .content
+            .iter()
+            .all(|block| unpaired(block, results))
 }
 
 /// The number of messages `sent_messages` returns, counted without cloning.
@@ -1125,10 +1137,7 @@ fn sent_count(entries: &[HistoryEntry]) -> usize {
         .iter()
         .filter(|entry| match entry.message.as_ref() {
             None => false,
-            Some(AgentMessage::Assistant(assistant)) => assistant
-                .content
-                .iter()
-                .any(|block| !unpaired(block, &results)),
+            Some(AgentMessage::Assistant(assistant)) => !strands_row(assistant, &results),
             Some(_) => true,
         })
         .count()
@@ -2823,6 +2832,14 @@ mod tests {
                 header(),
                 user_row("u0", "", "one"),
                 assistant_row("a0", "u0", &serde_json::json!([text_block("two")])),
+            ],
+            // A row imported with no blocks at all: the repair keeps it, so it
+            // is one message in the request and one in the count.
+            vec![
+                header(),
+                user_row("u0", "", "one"),
+                assistant_row("a0", "u0", &serde_json::json!([])),
+                user_row("u1", "a0", "two"),
             ],
             vec![
                 header(),
