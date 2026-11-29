@@ -196,8 +196,10 @@ used for discovered (and explicit) models:
 - `input` defaults to `["text"]`,
 - `reasoning` defaults to `false`,
 - `cost` defaults to the all-zero `ModelCostConfig` (per-million rates `0`),
-- `api`, `baseUrl`, `headers` are forced to `None` (discovery defaults describe
-  model limits, never a transport; the transport comes from `url`/`protocol`).
+- `api`, `baseUrl`, `headers` are forced to `None` in the default shape; the
+  defaults describe model limits, not a transport. An explicit model entry may
+  set its own `api`/`baseUrl`/`headers`, and those win over the provider config
+  for that model.
 
 Because `maxTokens` is always filled (`Some(...)`), the projected default model
 is always `max_tokens_explicit = true` — the fact-provided default is treated
