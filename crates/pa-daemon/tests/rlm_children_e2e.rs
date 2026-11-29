@@ -288,7 +288,10 @@ async fn spawn_with_parent_context_writes_one_fork_row_and_no_copied_prefix() {
         !rows.iter().any(|row| row["id"] == "u1"),
         "the parent prefix is borrowed, never copied"
     );
-    children.delete_subagent(handle.rlm_child_id.clone()).await.ok();
+    children
+        .delete_subagent(handle.rlm_child_id.clone())
+        .await
+        .ok();
 }
 
 /// Spawn a child through the supervisor, observe it in both rosters, collect its answer,

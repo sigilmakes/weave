@@ -24,7 +24,7 @@ fn write_fixture_log(path: &std::path::Path, content: &str) {
 
 fn header_line(id: &str) -> String {
     format!(
-        "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}}\n"
+        "{{\"type\":\"session\",\"version\":4,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}}\n"
     )
 }
 
