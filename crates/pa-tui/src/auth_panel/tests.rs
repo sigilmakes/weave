@@ -287,10 +287,10 @@ fn the_masked_field_renders_bullets_never_the_secret() {
 fn the_team_picker_renders_the_ts_rows() {
     let (mut panel, _answer) = mount_teams(vec![acme(), beta()], Some("team-beta"));
     let rows = frame_text(&mut panel);
-    assert!(rows.iter().any(|row| row.contains("Select a Prime Team:")));
+    assert!(rows.iter().any(|row| row.contains("Select a team:")));
     assert!(rows
         .iter()
-        .any(|row| { row.contains("Choose which account pays for Prime Inference usage.") }));
+        .any(|row| { row.contains("Choose which account pays for inference usage.") }));
     assert!(rows.iter().any(|row| row.contains("Search teams")));
     assert!(rows.iter().any(|row| row.contains("Personal")));
     assert!(rows.iter().any(|row| row.contains("personal account")));

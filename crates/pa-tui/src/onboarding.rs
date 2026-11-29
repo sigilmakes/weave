@@ -49,7 +49,7 @@ const HIGHLIGHT_LIFT: f64 = 0.08;
 pub enum OnboardingDecision {
     /// Exit keys while onboarding owns the pane: quit the app.
     Exit,
-    /// Enter on the welcome screen's login action: the full flow starts.
+    /// Enter on the welcome screen's action: the full flow starts.
     Begin,
     /// The connect-more-providers picker's answer.
     Pick(crate::onboarding_flow::ProviderPick),
@@ -72,7 +72,7 @@ impl OnboardingScreen {
         Self::default()
     }
 
-    /// The full flow's splash: the welcome text and the single login action, until Enter starts the
+    /// The full flow's splash: the welcome text and the single action, until Enter starts the
     /// flow.
     #[must_use]
     pub fn welcome() -> Self {
@@ -156,8 +156,8 @@ impl OnboardingScreen {
                 };
                 panel.mount_paste(&prompt, tone, style, allow_empty, reply);
             }
-            // The team selection is a question in the onboarding selection language (no heading —
-            // the brand line returns), not the `/login` surface's team picker.
+            // The team selection is a question in the onboarding selection language, not the
+            // `/login` surface's team picker.
             AuthPanelRequest::SelectTeam {
                 teams,
                 current,
@@ -192,9 +192,9 @@ impl OnboardingScreen {
         let width = width.max(1);
         let auth_panel_open = matches!(self.panel.as_ref(), Some(OnboardingPanel::Auth { .. }));
         let mut lines: Vec<Line> = vec![Vec::new()];
-        lines.push(self.heading_line(theme));
+        lines.push(Self::brand_line(theme));
         // The welcome text and action render only before the flow starts; once a panel owns the
-        // block, its rows mount directly under the heading.
+        // block, its rows mount directly under the brand line.
         match self.panel.as_mut() {
             None if !self.flow_started => {
                 lines.extend(welcome_rows(theme, width));
@@ -215,22 +215,6 @@ impl OnboardingScreen {
         }
         lines.truncate(height);
         lines
-    }
-
-    /// The block's heading: the mounted panel that names itself replaces the brand line.
-    fn heading_line(&self, theme: &Theme) -> Line {
-        let heading = self.panel.as_ref().and_then(|panel| panel.heading());
-        if let Some(heading) = heading {
-            let mut row: Line = vec![Span::styled(" ".to_string(), Style::default())];
-            row.push(Span::styled(
-                heading.to_string(),
-                theme
-                    .fg_style(ThemeColor::Text)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            return row;
-        }
-        Self::brand_line(theme)
     }
 
     fn brand_line(theme: &Theme) -> Line {
@@ -391,7 +375,6 @@ mod tests {
             panel: std::boxed::Box::new(crate::auth_panel::AuthPanel::onboarding(
                 "Login to Prime Inference",
             )),
-            heading: Some(crate::onboarding_flow::PRIME_LOGIN_HEADING.to_string()),
         });
         screen.apply_auth_request(crate::auth_panel::AuthPanelRequest::Progress {
             message: "Generating the browser challenge...".to_string(),
@@ -448,7 +431,6 @@ mod tests {
             panel: std::boxed::Box::new(crate::auth_panel::AuthPanel::onboarding(
                 "Login to GitHub Copilot",
             )),
-            heading: Some(crate::onboarding_flow::PRIME_LOGIN_HEADING.to_string()),
         });
         screen.apply_auth_request(crate::auth_panel::AuthPanelRequest::AuthUrl {
             url: "https://fixture.example/device".to_string(),
@@ -490,7 +472,6 @@ mod tests {
             panel: std::boxed::Box::new(crate::auth_panel::AuthPanel::onboarding(
                 "Login to Prime Inference",
             )),
-            heading: Some(crate::onboarding_flow::PRIME_LOGIN_HEADING.to_string()),
         });
         let url = format!("https://example.test/oauth?state={}", "a".repeat(450));
         screen.apply_auth_request(crate::auth_panel::AuthPanelRequest::AuthUrl {
@@ -535,8 +516,8 @@ mod tests {
         );
     }
 
-    /// The `SelectTeam` request mounts the onboarding choice question (the brand line returns — no
-    /// heading) with the personal account first and the teams' slugs as identifiers.
+    /// The `SelectTeam` request mounts the onboarding choice question with the personal account
+    /// first and the teams' slugs as identifiers.
     #[test]
     fn the_team_selection_mounts_the_onboarding_choice_question() {
         use crate::auth_panel::{AuthPanelRequest, PrimeTeamOption, PrimeTeamPick};
@@ -545,7 +526,6 @@ mod tests {
             panel: std::boxed::Box::new(crate::auth_panel::AuthPanel::onboarding(
                 "Login to Prime Inference",
             )),
-            heading: Some(crate::onboarding_flow::PRIME_LOGIN_HEADING.to_string()),
         });
         let (reply, answer) = tokio::sync::oneshot::channel();
         screen.apply_auth_request(AuthPanelRequest::SelectTeam {
@@ -578,16 +558,9 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        // The heading reverted to the brand line.
         assert!(
             text.iter().any(|row| row.contains("Welcome to ")),
             "the brand line returns over the team question: {text:?}"
-        );
-        assert!(
-            !text
-                .iter()
-                .any(|row| row.contains("Login with Prime Intellect")),
-            "no login heading rides the question: {text:?}"
         );
         assert!(
             text.iter().any(|row| row.contains(TEAM_QUESTION_PROMPT)),

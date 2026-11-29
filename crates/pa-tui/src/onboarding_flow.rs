@@ -1,7 +1,7 @@
 //! The full first-run flow's own surfaces: the welcome block's description
-//! paragraphs and single login action, the connect-more-providers picker,
-//! and the panel hosting that mounts each step's surface inside the splash
-//! (the flow never nests its panels, so one slot covers the sequence).
+//! paragraphs and single action, the provider picker, and the panel hosting
+//! that mounts each step's surface inside the splash (the flow never nests its
+//! panels, so one slot covers the sequence).
 
 use crate::auth_panel::PrimeTeamPick;
 use crate::keybindings::KeybindingsManager;
@@ -14,14 +14,11 @@ use crate::{Line, Span};
 use ratatui::style::Modifier;
 use tokio::sync::oneshot;
 
-pub(crate) const PROVIDERS_PROMPT: &str = "Connect other providers, or continue.";
+pub(crate) const PROVIDERS_PROMPT: &str = "Connect a provider, or continue.";
 pub(crate) const PROVIDERS_SEARCH_PLACEHOLDER: &str = "Search providers";
 pub(crate) const PROVIDERS_NOTE: &str = "You can add providers anytime with /login.";
 pub(crate) const CONTINUE_LABEL: &str = "Continue";
-pub(crate) const LOGIN_ACTION_LABEL: &str = "Log in with Prime Intellect";
-/// The Prime Inference login's heading: the panel that owns the block names itself in place of the
-/// brand line.
-pub(crate) const PRIME_LOGIN_HEADING: &str = "Login with Prime Intellect";
+pub(crate) const LOGIN_ACTION_LABEL: &str = "Connect a provider";
 pub(crate) const API_KEY_PROMPT: &str = "Enter API key:";
 
 const WELCOME_DESCRIPTION_PARAGRAPHS: [&str; 2] = [
@@ -302,16 +299,14 @@ impl ProviderPicker {
 
 #[derive(Debug)]
 pub enum OnboardingPanel {
-    /// A login flow's inline auth panel with the heading line that replaces the brand mark while it
-    /// owns the block. The dialog is boxed: it dwarfs the other variants.
+    /// A login flow's inline auth panel. The dialog is boxed: it dwarfs the other variants.
     Auth {
         panel: std::boxed::Box<crate::auth_panel::AuthPanel>,
-        heading: Option<String>,
     },
-    /// The connect-more-providers picker.
+    /// The provider picker.
     Providers(ProviderPicker),
-    /// The Prime team question (no heading, so the brand line returns). The pick answers the flow's
-    /// `SelectTeam` request directly: the login flow settles through its own future.
+    /// The Prime team question (the brand line returns). The pick answers the flow's `SelectTeam`
+    /// request directly: the login flow settles through its own future.
     TeamQuestion {
         choice: OnboardingChoice,
         teams: Vec<crate::auth_panel::PrimeTeamOption>,
@@ -320,15 +315,6 @@ pub enum OnboardingPanel {
 }
 
 impl OnboardingPanel {
-    /// The panel that owns the block names itself; `None` keeps the brand line.
-    #[must_use]
-    pub fn heading(&self) -> Option<&str> {
-        match self {
-            OnboardingPanel::Auth { heading, .. } => heading.as_deref(),
-            _ => None,
-        }
-    }
-
     /// The panel's rows (the panel indents its own content); the auth panel's hint row renders the
     /// effective bindings, so the keybindings manager rides along.
     pub(crate) fn render(
@@ -435,7 +421,7 @@ pub(crate) fn welcome_rows(theme: &Theme, width: usize) -> Vec<Line> {
     lines
 }
 
-/// The welcome screen's single action: the bold `> Log in with Prime Intellect` row washed across
+/// The welcome screen's single action: the bold `> Connect a provider` row washed across
 /// its highlight band.
 pub(crate) fn welcome_action_row(theme: &Theme, width: usize) -> Line {
     let band = MIN_HIGHLIGHT_WIDTH

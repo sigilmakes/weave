@@ -84,8 +84,8 @@ pub type ProviderAuthFuture =
 /// `/login` + `/logout` provider auth, implemented by the composition root
 /// (credential storage, OAuth flows, and the provider catalog stay above this crate).
 pub trait ProviderAuthCommands: Send + Sync {
-    /// The login provider rows sorted TS-style (configured first,
-    /// prime-inference first among them, oauth before api key, then by name).
+    /// The login provider rows sorted TS-style (configured first, oauth
+    /// before api key, then by name).
     fn login_options(&self) -> ProviderRowsFuture;
     /// One row per stored credential, sorted by name.
     fn logout_options(&self) -> ProviderRowsFuture;
@@ -119,10 +119,6 @@ impl std::fmt::Debug for ProviderAuthCommandsHandle {
 
 /// The Prime Inference provider's id (pa-core's `PRIME_INFERENCE_PROVIDER_ID`).
 pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
-/// The Prime Inference default model's id: the model the onboarding flow
-/// applies after the sign-in when the home has no current model.
-pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
-
 /// The Codex Subscription provider's id (the wire identifier pa-core's
 /// auth exports; carried here because the TUI does not link the session engine).
 pub const OPENAI_CODEX_PROVIDER_ID: &str = "openai-codex";

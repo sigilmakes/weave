@@ -1089,7 +1089,6 @@ mod tests {
         panel.show_auth_url("https://fixture.example/auth".to_string(), None);
         screen.mount_panel(crate::onboarding_flow::OnboardingPanel::Auth {
             panel: std::boxed::Box::new(panel),
-            heading: None,
         });
         v.onboarding = Some(screen);
         let frame = v.render_frame(80, 24);

@@ -331,9 +331,9 @@ const PREFERRED_VISIBLE_TEAMS: usize = 8;
 
 const TOKEN_PLACEHOLDER: &str = "Paste token";
 
-const TEAM_PANEL_TITLE: &str = "Select a Prime Team:";
+const TEAM_PANEL_TITLE: &str = "Select a team:";
 
-const TEAM_PANEL_SUBTITLE: &str = "Choose which account pays for Prime Inference usage.";
+const TEAM_PANEL_SUBTITLE: &str = "Choose which account pays for inference usage.";
 
 const TEAM_SEARCH_PLACEHOLDER: &str = "Search teams";
 

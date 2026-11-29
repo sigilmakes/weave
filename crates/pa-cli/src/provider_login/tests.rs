@@ -150,13 +150,15 @@ async fn login_options_list_providers_only() {
     // credential) never appear; the /mcp view owns MCP logins.
     assert!(!rows.iter().any(|row| row.id == "serper"));
     assert!(!rows.iter().any(|row| row.id.starts_with("mcp:")));
-    // Prime Inference sorts first among the api-key rows (TS rule).
-    assert!(
-        rows.iter()
-            .position(|row| row.id == PRIME_INFERENCE_PROVIDER_ID)
-            < rows.iter().position(|row| row.id == "anthropic"),
-        "prime-inference sorts before the other api-key rows"
-    );
+    // The api-key rows sort configured-first, then by name; no provider is
+    // hoisted.
+    let api_key_rows: Vec<&ProviderRow> = rows
+        .iter()
+        .filter(|row| row.auth_type == AuthType::ApiKey)
+        .collect();
+    let mut expected = api_key_rows.clone();
+    expected.sort_by(|a, b| b.configured.cmp(&a.configured).then(a.name.cmp(&b.name)));
+    assert_eq!(api_key_rows, expected);
 }
 
 /// Port of the TS #2645 warning detection: the ban-risk warning is

@@ -367,7 +367,7 @@ fn prime_login_renders_the_team_picker_without_a_terminal_takeover() {
     // skips the title's default-styled spaces, so the subtitle paints in one contiguous run.
     harness.wait_from(
         mark,
-        "Choose which account pays for Prime Inference usage.",
+        "Choose which account pays for inference usage.",
         "the inline team picker",
     );
 

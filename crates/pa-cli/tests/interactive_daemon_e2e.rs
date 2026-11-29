@@ -723,7 +723,8 @@ impl pa_tui::provider_auth::ProviderAuthCommands for FullFlowProviderAuth {
 }
 
 /// The full first-run flow with no usable model (TS `runOnboardingFlow`'s
-/// not-ready branch): every answer, both credentials, and the flag persist.
+/// not-ready branch): the welcome opens the provider picker, each picked
+/// provider signs in, and both credentials plus the flag persist.
 #[tokio::test]
 #[pa_test_scratch::pa_test]
 async fn fresh_home_runs_the_full_sign_in_flow_to_completion() {
@@ -758,7 +759,6 @@ async fn fresh_home_runs_the_full_sign_in_flow_to_completion() {
             agent_dir: agent_dir.clone(),
         }),
         model_ready,
-        current_model: None,
         provider_auth: Some(pa_tui::provider_auth::ProviderAuthCommandsHandle(
             std::sync::Arc::new(FullFlowProviderAuth {
                 agent_dir: agent_dir.clone(),
@@ -785,17 +785,26 @@ async fn fresh_home_runs_the_full_sign_in_flow_to_completion() {
     };
     let plan = pa_tui::interactive::HeadlessPlan {
         steps: vec![
+            // The welcome action opens the picker; nothing signs in until a row is picked.
+            enter(),
+            wait_render("Connect a provider, or continue."),
+            // Continue -> Prime Inference: the provider's own panel flow.
+            down(),
             enter(),
             wait_render("Paste a Prime API key below:"),
             pa_tui::interactive::HeadlessStep::Type("faux-prime-key".to_string()),
             enter(),
-            wait_render("Connect other providers, or continue."),
+            // The picker returns with the Prime row marked connected:
+            // Continue -> Prime Inference -> Faux Key.
+            wait_render("Connect a provider, or continue."),
+            down(),
             down(),
             enter(),
-            wait_render("Enter API key"),
+            wait_render("Enter API key:"),
             pa_tui::interactive::HeadlessStep::Type("faux-key".to_string()),
             enter(),
-            wait_render("\u{2713}"),
+            wait_render("Connect a provider, or continue."),
+            // Continue finishes the flow.
             enter(),
             pa_tui::interactive::HeadlessStep::Submit("hi".to_string()),
             pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
@@ -809,31 +818,23 @@ async fn fresh_home_runs_the_full_sign_in_flow_to_completion() {
 
     let rendered = outcome.frames.join("\n");
     assert!(
-        rendered.contains("Log in with Prime Intellect"),
+        rendered.contains("Connect a provider"),
         "the welcome screen's action rendered:\n{rendered}"
     );
     assert!(
-        rendered.contains("Login with Prime Intellect"),
-        "the login dialog's heading replaced the brand line:\n{rendered}"
+        rendered.contains("Connect a provider, or continue."),
+        "the provider picker replaced the welcome text:\n{rendered}"
     );
     assert!(
         rendered.contains("Paste a Prime API key below:"),
-        "the paste prompt mounted inside the pane:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("Connect other providers, or continue."),
-        "the providers picker rendered:\n{rendered}"
+        "the picked provider's paste prompt mounted inside the pane:\n{rendered}"
     );
     assert!(
         rendered.contains("hello full flow"),
         "the completed flow released the pane and the first turn ran:\n{rendered}"
     );
-    // The scripted engine refuses live model switches by design, so the
-    // refusal row is the proof the apply REQUEST reached it.
-    assert!(
-        rendered.contains("This session does not support model switching"),
-        "the apply round-tripped and the scripted engine's refusal surfaced:\n{rendered}"
-    );
+    // Back-to-back status rows rewrite in place, so only the last login's row
+    // survives; the credential asserts below cover the Prime sign-in.
     assert!(
         rendered.contains("Saved API key for Faux Key"),
         "the provider login's status row applied:\n{rendered}"
@@ -883,7 +884,6 @@ async fn a_failed_completion_write_surfaces_a_warning_and_never_kills_the_run() 
             agent_dir: agent_dir.clone(),
         }),
         model_ready: std::sync::Arc::new(|| true),
-        current_model: None,
         provider_auth: None,
     });
     let plan = pa_tui::interactive::HeadlessPlan {

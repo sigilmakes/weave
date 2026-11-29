@@ -748,12 +748,12 @@ async fn tui_prime_login_renders_the_inline_team_picker() {
         "the panel renders the flow's progress:\n{rendered}"
     );
     assert!(
-        rendered.contains("Select a Prime Team:"),
-        "the team picker mounts with the TS panel title:\n{rendered}"
+        rendered.contains("Select a team:"),
+        "the team picker mounts with its panel title:\n{rendered}"
     );
     assert!(
-        rendered.contains("Choose which account pays for Prime Inference usage."),
-        "the team picker renders the TS subtitle:\n{rendered}"
+        rendered.contains("Choose which account pays for inference usage."),
+        "the team picker renders its subtitle:\n{rendered}"
     );
     assert!(
         rendered.contains("Search teams"),
@@ -842,7 +842,7 @@ async fn tui_prime_login_escape_keeps_the_default_team_status() {
             pa_tui::interactive::HeadlessStep::Submit("/login".to_string()),
             enter(),
             pa_tui::interactive::HeadlessStep::WaitRender {
-                needle: "Select a Prime Team:".to_string(),
+                needle: "Select a team:".to_string(),
                 timeout_ms: 5_000,
             },
             key(crossterm::event::KeyCode::Esc),
@@ -860,7 +860,7 @@ async fn tui_prime_login_escape_keeps_the_default_team_status() {
             .expect("interactive run");
     let rendered = rendered_frames(&outcome);
     assert!(
-        rendered.contains("Select a Prime Team:"),
+        rendered.contains("Select a team:"),
         "the team picker mounted:\n{rendered}"
     );
     // TS `onCancel` resolves the default team status: the login succeeded (key stored first).
@@ -870,7 +870,7 @@ async fn tui_prime_login_escape_keeps_the_default_team_status() {
     );
     let last = outcome.frames.last().expect("a final frame");
     assert!(
-        !last.contains("Select a Prime Team:"),
+        !last.contains("Select a team:"),
         "the panel unmounts after the settle:\n{last}"
     );
 }
