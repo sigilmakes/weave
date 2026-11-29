@@ -516,6 +516,7 @@ impl SessionManager {
             }
         }
         self.mark_rows_changed();
+        self.load_fork();
         self.build_index();
     }
 }

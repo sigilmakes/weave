@@ -1149,3 +1149,31 @@ fn composed_input_rows_carry_borrowed_origin_and_unresolved_hops() {
     assert_eq!(manager.unresolved_forks().len(), 1);
     assert_eq!(manager.unresolved_forks()[0].session, "p".to_string());
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn adopting_a_child_log_composes_the_parent_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+    let rows = crate::session::read::read_entries(&child).unwrap();
+    let header = rows
+        .iter()
+        .find_map(|entry| match entry {
+            FileEntry::Header { header } => Some(header.clone()),
+            _ => None,
+        })
+        .expect("header");
+    let mut manager =
+        SessionManager::in_memory_from_header(dir.path(), &sessions, header).expect("header");
+    manager.adopt_entries(rows);
+    assert_eq!(manager.borrowed_rows().len(), 2);
+    assert_eq!(manager.active_context().messages.len(), 3);
+    assert!(manager
+        .fork_status()
+        .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
+}
