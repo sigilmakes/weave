@@ -8,7 +8,7 @@ recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prim
 - Codex catalog discovery now queries at the current client-version ceiling and projects the ids it discovers through the builtin Codex template, so `gpt-6.2-sol` resolves with the context limit and rates the API reports instead of the gpt-5.5 fallback.
 - A builtin provider can carry discovered ids that the curated catalog does not list; custom providers keep rejecting them.
 - Ollama Cloud costs are derived from each model's published rate page, including the weekday peak window and off-peak half rate, instead of being recorded as zero.
-- A rate fetch that fails keeps the last-good snapshot and logs a reason rather than recording a zero cost.
+- A rate fetch that fails keeps the last-good rates; with no cached rates the model records zero and the reason is logged.
 - `scripts/session_costs` rewrites recorded session costs byte-for-byte from those rates, with a dry run, manifests, and restore.
 - Documented `context_edit` session rows: what they persist, how replay re-derives the view, and what the append-only record keeps.
 
