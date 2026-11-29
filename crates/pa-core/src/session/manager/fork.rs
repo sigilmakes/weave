@@ -26,6 +26,48 @@ impl SessionManager {
         &self.borrowed_prefix
     }
 
+    /// The composed rows with their provenance, ready for [`super::view::from_log`].
+    #[must_use]
+    pub fn input_rows(&self) -> Vec<pa_types::session_view::InputRow> {
+        let mut rows = Vec::with_capacity(self.borrowed_prefix.len() + self.file_entries.len());
+        for (entry, origin) in self
+            .borrowed_prefix
+            .iter()
+            .zip(self.borrowed_origins.iter())
+        {
+            rows.push(pa_types::session_view::InputRow {
+                entry: entry.clone(),
+                origin: origin.clone(),
+            });
+        }
+        rows.extend(
+            self.file_entries
+                .iter()
+                .cloned()
+                .map(pa_types::session_view::InputRow::owned),
+        );
+        rows
+    }
+
+    /// The unresolved fork hops, in the view's own shape.
+    #[must_use]
+    pub fn unresolved_forks(&self) -> Vec<pa_types::session_view::Unresolved> {
+        self.fork_status
+            .as_ref()
+            .map(|status| {
+                status
+                    .unresolved
+                    .iter()
+                    .map(|hop| pa_types::session_view::Unresolved {
+                        session: hop.session.clone(),
+                        missing: hop.missing.clone(),
+                        reason: hop.reason.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Unresolved hops and id collisions from the last composition.
     #[must_use]
     pub fn fork_status(&self) -> Option<&ForkStatus> {
@@ -47,6 +89,14 @@ impl SessionManager {
             .prefix
             .iter()
             .map(|borrowed| borrowed.entry.clone())
+            .collect();
+        self.borrowed_origins = composed
+            .prefix
+            .iter()
+            .map(|borrowed| pa_types::session_view::Origin::Borrowed {
+                session: borrowed.session.clone(),
+                entry: borrowed.entry.id().unwrap_or_default().to_string(),
+            })
             .collect();
         self.reserved_ids = composed.reserved_ids().into_iter().collect();
         self.fork_status = composed.status().or_else(|| {
@@ -140,6 +190,7 @@ impl SessionManager {
             }
             None => {
                 self.borrowed_prefix.clear();
+                self.borrowed_origins.clear();
                 self.reserved_ids.clear();
                 self.composed.clear();
                 self.composed_dirty = false;

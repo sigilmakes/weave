@@ -143,6 +143,7 @@ pub fn check_row_version(
         return Err(HeaderGateError::RowNeedsNewer { required, version });
     }
     Ok(())
+}
 
 /// Whether a context edit uses a v4-only form: the start anchor or the note.
 #[must_use]

@@ -89,6 +89,7 @@ pub struct SessionManager {
     /// Rows borrowed from a parent fork, in composed order. Never part of the
     /// child's own file and never compared by flush.
     borrowed_prefix: Vec<FileEntry>,
+    borrowed_origins: Vec<pa_types::session_view::Origin>,
     /// The borrowed prefix followed by the own rows, materialised for the
     /// request walk. Empty and unused when no fork is installed.
     composed: Vec<FileEntry>,

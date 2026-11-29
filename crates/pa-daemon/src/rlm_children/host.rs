@@ -802,3 +802,87 @@ mod kickoff_tests {
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
     }
 }
+
+#[cfg(test)]
+mod fork_plan_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parent_file(dir: &Path) -> PathBuf {
+        let path = dir.join("p.jsonl");
+        let rows = [
+            json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"one","timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"two","timestamp":0}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        path
+    }
+
+    fn identity(path: &Path) -> ParentIdentity {
+        ParentIdentity {
+            session_id: Some("p".to_string()),
+            session_file: Some(path.to_string_lossy().to_string()),
+            ..ParentIdentity::default()
+        }
+    }
+
+    fn request(context: pa_core::session_engine::rlm_host::SpawnContext) -> RlmSpawnRequest {
+        RlmSpawnRequest {
+            prompt: "task".to_string(),
+            name: Some("worker".to_string()),
+            model: None,
+            thinking: None,
+            spawned_by_request_id: None,
+            context,
+            overlay: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_keeps_the_last_two_turns_and_parent_keeps_the_view() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = parent_file(dir.path());
+        let identity = identity(&path);
+        let recent = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Recent),
+            &identity,
+        )
+        .await
+        .unwrap()
+        .expect("recent fork");
+        assert_eq!(recent.payload.first_kept_entry_id.as_deref(), Some("u1"));
+        assert!(recent.reserved_ids.contains(&"u1".to_string()));
+
+        let whole = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Parent),
+            &identity,
+        )
+        .await
+        .unwrap()
+        .expect("whole fork");
+        assert_eq!(whole.payload.first_kept_entry_id.as_deref(), Some("u1"));
+        assert!(whole.reserved_ids.contains(&"u1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn context_none_plans_no_fork() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = parent_file(dir.path());
+        assert!(plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::None),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .is_none());
+    }
+}

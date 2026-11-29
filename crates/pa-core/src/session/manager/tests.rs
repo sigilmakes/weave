@@ -1119,3 +1119,33 @@ fn seed_fork_mints_the_row_identity_then_reopens_with_the_prefix() {
         .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
     assert_eq!(reopen.active_context().messages.len(), 3);
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn composed_input_rows_carry_borrowed_origin_and_unresolved_hops() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    let rows = manager.input_rows();
+    assert_eq!(rows.len(), 5);
+    assert!(matches!(
+        rows[0].origin,
+        pa_types::session_view::Origin::Borrowed { .. }
+    ));
+    assert!(rows[2..]
+        .iter()
+        .all(|row| row.origin == pa_types::session_view::Origin::Owned));
+    assert!(manager.unresolved_forks().is_empty());
+
+    let missing = dir.path().join("missing.jsonl");
+    write_log_fixture(&missing, fork_child_fixture(&dir.path().join("gone.jsonl"))).unwrap();
+    let manager = SessionManager::open(dir.path(), &sessions, &missing).unwrap();
+    assert_eq!(manager.unresolved_forks().len(), 1);
+    assert_eq!(manager.unresolved_forks()[0].session, "p".to_string());
+}

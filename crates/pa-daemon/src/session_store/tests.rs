@@ -1636,7 +1636,7 @@ fn a_versionless_header_writes_nothing() {
     assert!(
         error.contains(&format!(
             "needs session format v{}; the session log is v1",
-            pa_core::session::CURRENT_SESSION_VERSION
+            pa_core::session::BASE_SESSION_VERSION
         )),
         "{error}"
     );

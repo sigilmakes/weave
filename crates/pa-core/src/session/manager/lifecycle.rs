@@ -111,6 +111,7 @@ impl SessionManager {
             append_ownership: super::window::AppendOwnership::Unleased,
             file_entries: Vec::new(),
             borrowed_prefix: Vec::new(),
+            borrowed_origins: Vec::new(),
             composed: Vec::new(),
             composed_dirty: false,
             reserved_ids: std::collections::HashSet::new(),
@@ -414,6 +415,7 @@ impl SessionManager {
         self.label_timestamps_by_id.clear();
         self.leaf_id = None;
         self.borrowed_prefix.clear();
+        self.borrowed_origins.clear();
         self.composed.clear();
         self.composed_dirty = false;
         self.reserved_ids.clear();
