@@ -89,7 +89,7 @@
 #          the product binary/package — the user can remove it by hand).
 #   3. WHY DAEMON CONFLICTS ARE GONE AFTER THIS INSTALL: the launcher
 #      pins a rust-only daemon socket
-#      (${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/daemon.sock, or a
+#      (${TMPDIR:-/tmp}/weave-rust-$(id -u)/daemon.sock, or a
 #      hashed /tmp fallback for a deep TMPDIR) — a
 #      different path than the TS daemon's own — so BY DEFAULT this CLI
 #      and the TS daemon never meet (each product's default socket is its
@@ -104,9 +104,8 @@
 #      install time), a fresh install's FIRST session works out of the
 #      box, online or offline.
 #
-# THE SHARED STORE IS NEVER TOUCHED: ~/.prime/agent/ (sessions, leases,
-# config) is read and written by BOTH products by design — the same
-# sessions appear in either — and this installer never creates, renames,
+# THE STORE IS NEVER TOUCHED: ~/.weave/agent/ (sessions, leases, config)
+# is Weave's state directory, and this installer never creates, renames,
 # migrates, or deletes anything under it. guard_preserved() aborts the
 # install if any computed path (prefix, bin, share, stage, rollback)
 # falls under the store.
@@ -173,9 +172,9 @@ install-rust.sh — install the Rust build of Weave under the wv command.
 The launcher lands at $PRIME_AGENT_RUST_PREFIX/bin/wv and the payload at
 $PRIME_AGENT_RUST_PREFIX/share/weave/ (default prefix ~/.local). The installed
 TypeScript product is retired: its daemon is stopped with its own shutdown request and
-its unbridged npm package is uninstalled (the restore command is printed). ~/.prime/agent (the
-shared session store) is never touched. Both the default and --update install
-the channel's current version.
+its unbridged npm package is uninstalled (the restore command is printed).
+~/.weave/agent (the session store) is never touched. Both the default
+and --update install the channel's current version.
 
 Needs curl + sh (+ the network): the installer bootstraps its own Python via
 uv — no system python3 required. It also pre-warms the Python kernel (uv +
@@ -939,7 +938,7 @@ fi
 # prefix — so the store guard still runs before the FIRST PREFIX-DERIVED
 # write, which is the invariant that matters. THE STORE-ALIAS FALLBACK:
 # ~/.local/bin can still resolve INSIDE the shared session store (the
-# alias shape: a user symlinked ~/.local into ~/.prime/agent), which
+# alias shape: a user symlinked ~/.local into ~/.weave/agent), which
 # would put the astral installer's write under the store before the
 # guard runs — so when the default target resolves there, uv goes to
 # THIS install's prefix bin dir instead (the payload-adjacent fallback)
@@ -977,7 +976,7 @@ physical_path() {
     printf '%s/%s' "$(physical_path "$phys_parent")" "$phys_base"
   fi
 }
-uv_store_root="$(physical_path "${HOME}/.prime/agent")"
+uv_store_root="$(physical_path "${HOME}/.weave/agent")"
 uv_default_root="$(physical_path "${HOME}/.local")"
 # The store-alias detection runs FIRST so the discovery guards below can
 # read it in every branch (a uv found INSIDE the shared store must never
@@ -1218,9 +1217,9 @@ uv with:
 python3 required), or install python3 yourself and re-run"
 fi
 
-# --- the preserve invariant: guard the shared store ---------------------------
-# ~/.prime/agent is shared by both products BY DESIGN (sessions, leases,
-# config). No step of this installer may write, rename, or delete under it.
+# --- the preserve invariant: guard the store ----------------------------------
+# ~/.weave/agent is Weave's state directory (sessions, leases, config).
+# No step of this installer may write, rename, or delete under it.
 # guard_preserved aborts when a target path resolves under the store —
 # the realistic trigger is a mis-set PRIME_AGENT_RUST_PREFIX.
 # Resolved like PREFIX below: when $HOME is a symlink, a PREFIX spelled in the
@@ -1231,17 +1230,17 @@ fi
 # which would make every later MSYS-form comparison miss; the sh-native
 # physical_path() keeps the guard's spellings consistent end to end.
 if [ "$WINDOWS" = "yes" ]; then
-  PRESERVED_STORE="$(physical_path "${HOME}/.prime/agent")"
+  PRESERVED_STORE="$(physical_path "${HOME}/.weave/agent")"
 else
-  PRESERVED_STORE="$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.prime/agent")"
+  PRESERVED_STORE="$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.weave/agent")"
 fi
 guard_preserved() {
   for guarded_path in "$@"; do
     case "$guarded_path" in
       "$PRESERVED_STORE"|"$PRESERVED_STORE"/*)
-        die "refusing to touch ${guarded_path}: the shared session store
-${PRESERVED_STORE} (sessions, leases, config — shared with the TypeScript
-product by design) must never be created, migrated, or deleted"
+        die "refusing to touch ${guarded_path}: the session store
+${PRESERVED_STORE} (sessions, leases, config) must never be created,
+migrated, or deleted"
         ;;
     esac
   done
@@ -1591,18 +1590,18 @@ ts_stop_refused=""
 ts_stop_rust_stopped=""
 windows_stop_summary=""
 ts_socket="${TMPDIR:-/tmp}/prime-agent-$(id -u)/daemon.sock"
-rust_socket="${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/daemon.sock"
+rust_socket="${TMPDIR:-/tmp}/weave-rust-$(id -u)/daemon.sock"
 # The launcher pins a hashed /tmp directory when the longest generated
 # worker endpoint exceeds the portable 103-byte sun_path limit; the stop
 # probe must look where the launcher actually pinned.
-rust_worker="${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/worker-000000000000-000000000000.sock"
+rust_worker="${TMPDIR:-/tmp}/weave-rust-$(id -u)/worker-000000000000-000000000000.sock"
 if [ "$(printf '%s' "$rust_worker" | wc -c)" -gt 103 ]; then
   rust_hash="$(if command -v sha256sum >/dev/null 2>&1; then
     printf '%s' "${TMPDIR:-/tmp}" | sha256sum
   else
     printf '%s' "${TMPDIR:-/tmp}" | shasum -a 256
   fi | cut -c1-12)"
-  rust_socket="/tmp/prime-agent-rust-$(id -u)-${rust_hash}/daemon.sock"
+  rust_socket="/tmp/weave-rust-$(id -u)-${rust_hash}/daemon.sock"
 fi
 env_socket="${PRIME_AGENT_DAEMON_SOCKET:-}"
 # THE TILDE EXPANSION (the CLI's own spelling: the products' clients
@@ -2822,20 +2821,18 @@ if [ "$WINDOWS" = "yes" ]; then
   cat > "$launcher_tmp" <<'EOF'
 #!/bin/sh
 # wv — launcher written by install-rust.sh.
-export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
+export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.weave/agent}"
 exec "$(dirname "$0")/../share/weave/wv.exe" "$@"
 EOF
 else
   cat > "$launcher_tmp" <<'EOF'
 #!/bin/sh
 # wv — launcher written by install-rust.sh.
-# The session store is shared with the TypeScript product BY DESIGN: both
-# read and write the same $HOME/.prime/agent (sessions and their leases),
-# so the same sessions appear in both products. The env keeps the TS
-# product's default while allowing the usual overrides.
-export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
-# This daemon's OWN socket: the products share the store, NOT the daemon —
-# their daemon schema ids differ, so without this pin the Rust CLI would
+# The session store is $HOME/.weave/agent (sessions and their leases). The
+# env keeps the product's default while allowing the usual overrides.
+export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.weave/agent}"
+# This daemon's OWN socket: the two products never share a daemon — their
+# daemon schema ids differ, so without this pin the Rust CLI would
 # treat the TypeScript daemon as stale and shut it down when idle. This
 # build honors the env (flag > env > default). The default is per-user
 # (the uid suffix) and rust-only: it never collides with the TypeScript
@@ -2849,15 +2846,15 @@ else
   if [ -z "${PRIME_AGENT_DAEMON_SOCKET:-}" ]; then
     # A deep TMPDIR gets a hashed rust-only directory under /tmp, matching
     # pa-daemon socket_dir(); never the product default.
-    PRIME_AGENT_DAEMON_SOCKET="${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/daemon.sock"
-    launcher_worker="${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/worker-000000000000-000000000000.sock"
+    PRIME_AGENT_DAEMON_SOCKET="${TMPDIR:-/tmp}/weave-rust-$(id -u)/daemon.sock"
+    launcher_worker="${TMPDIR:-/tmp}/weave-rust-$(id -u)/worker-000000000000-000000000000.sock"
     if [ "$(printf '%s' "$launcher_worker" | wc -c)" -gt 103 ]; then
       launcher_hash="$(if command -v sha256sum >/dev/null 2>&1; then
         printf '%s' "${TMPDIR:-/tmp}" | sha256sum
       else
         printf '%s' "${TMPDIR:-/tmp}" | shasum -a 256
       fi | cut -c1-12)"
-      PRIME_AGENT_DAEMON_SOCKET="/tmp/prime-agent-rust-$(id -u)-${launcher_hash}/daemon.sock"
+      PRIME_AGENT_DAEMON_SOCKET="/tmp/weave-rust-$(id -u)-${launcher_hash}/daemon.sock"
     fi
     export PRIME_AGENT_DAEMON_SOCKET
   fi
@@ -2899,7 +2896,7 @@ if [ "$WINDOWS" = "yes" ]; then
   cat > "$cmd_tmp" <<'EOF'
 @echo off
 rem wv - launcher written by install-rust.sh.
-if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%USERPROFILE%\.prime\agent"
+if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%USERPROFILE%\.weave\agent"
 "%~dp0..\share\weave\wv.exe" %*
 EOF
   mv -f "$cmd_tmp" "$cmd_launcher"

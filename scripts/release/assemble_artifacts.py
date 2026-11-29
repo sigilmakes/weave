@@ -331,7 +331,7 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
         "version": stamped_version or args.version,
         "description": "Weave: the RLM coding agent (Rust build)",
         "bin": {"wv": binary_name},
-        "piConfig": {"name": "wv", "configDir": ".prime/agent"},
+        "piConfig": {"name": "wv", "configDir": ".weave/agent"},
     }
     if stamped_version is not None:
         manifest["commit"] = args.sha

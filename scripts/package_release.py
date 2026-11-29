@@ -248,7 +248,7 @@ def stage(root, binary, version, stage_dir, catalog_assets, binary_name):
                 "version": version,
                 "description": "Weave: the RLM coding agent (Rust build)",
                 "bin": {"wv": binary_name},
-                "piConfig": {"name": "wv", "configDir": ".prime/agent"},
+                "piConfig": {"name": "wv", "configDir": ".weave/agent"},
             },
             indent=2,
         )

@@ -1,0 +1,2 @@
+- The installers, the npm bridge, and the release manifests now use `~/.weave/agent` as Weave's default state directory instead of `~/.prime/agent`.
+- The Rust daemon socket namespace is now `${TMPDIR:-/tmp}/weave-rust-<uid>/daemon.sock`, with the hashed `/tmp/weave-rust-<uid>-<hash>/daemon.sock` fallback for a deep TMPDIR; the TypeScript `prime-agent-<uid>` socket stays in place for migration detection and cleanup.
