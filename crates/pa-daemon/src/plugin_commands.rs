@@ -283,7 +283,7 @@ return {
             let dir = tempfile::tempdir().unwrap();
             let cwd = dir.path().join("project");
             let agent = dir.path().join("agent");
-            std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+            std::fs::create_dir_all(cwd.join(".weave/agent")).unwrap();
             std::fs::create_dir_all(&agent).unwrap();
             std::fs::write(agent.join("counter.lua"), SOURCE).unwrap();
             std::fs::write(agent.join("settings.json"), json!({

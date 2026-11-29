@@ -138,7 +138,7 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let override_dir = dir.path().join("override");
-        for agent_dir in [home.join(".prime/agent"), override_dir.clone()] {
+        for agent_dir in [home.join(".weave/agent"), override_dir.clone()] {
             std::fs::create_dir_all(agent_dir.join("themes")).unwrap();
             write_theme(&agent_dir.join("themes"), "terminal-native", &custom_json());
             // A builtin collision cannot replace the builtin's palette.
@@ -164,7 +164,7 @@ fn custom_product_path_settings_preview_and_frame_use_native_colors() {
                 command.env(pa_types::platform::dirs::ENV_AGENT_DIR, &override_dir);
                 // Prove the override wins, rather than accidentally reading HOME.
                 std::fs::rename(
-                    home.join(".prime/agent/themes/terminal-native.json"),
+                    home.join(".weave/agent/themes/terminal-native.json"),
                     home.join("home-theme.saved"),
                 )
                 .unwrap();

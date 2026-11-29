@@ -243,7 +243,7 @@ fn aliased_settings_scopes_have_one_global_authority() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("cwd");
-        let project = cwd.join(".prime/agent");
+        let project = cwd.join(".weave/agent");
         let global = dir.path().join("global");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&global).unwrap();
@@ -251,7 +251,7 @@ fn aliased_settings_scopes_have_one_global_authority() {
             "same" => project.clone(),
             #[cfg(unix)]
             "directory" | "missing-file" => {
-                std::fs::create_dir_all(cwd.join(".prime")).unwrap();
+                std::fs::create_dir_all(cwd.join(".weave")).unwrap();
                 std::os::unix::fs::symlink(&global, &project).unwrap();
                 global.clone()
             }
@@ -268,7 +268,7 @@ fn aliased_settings_scopes_have_one_global_authority() {
             #[cfg(unix)]
             "missing-tree" => {
                 std::os::unix::fs::symlink(&cwd, dir.path().join("alias")).unwrap();
-                dir.path().join("alias/.prime/agent")
+                dir.path().join("alias/.weave/agent")
             }
             _ => continue,
         };

@@ -73,7 +73,7 @@ impl Fixture {
 
     /// Override plugin settings where they can take effect.
     ///
-    /// A project's `.prime/agent/settings.json` cannot configure or disable a
+    /// A project's `.weave/agent/settings.json` cannot configure or disable a
     /// plugin — a cloned repository must not execute Lua — so plugin fixtures
     /// write the agent scope and merge, keeping the entry's path.
     fn settings(&self, value: &Value) {

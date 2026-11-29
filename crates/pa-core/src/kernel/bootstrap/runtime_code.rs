@@ -46,7 +46,7 @@ except Exception as _prime_agent_rlm_error:
         def _raise_missing(self):
             raise RuntimeError(
                 "prime-agent-runtime is not installed in this kernel. "
-                "Repair the dedicated Rust environment ~/.prime/agent/kernel-venv-rust "
+                "Repair the dedicated Rust environment ~/.weave/agent/kernel-venv-rust "
                 "(or your PRIME_AGENT_KERNEL_VENV override), preserving the TypeScript runtime. "
                 "Alternatively, set PRIME_AGENT_KERNEL_PYTHON to a kernel environment with prime-agent-runtime installed. "
                 f"Import error: {_PRIME_AGENT_RLM_IMPORT_ERROR}"
@@ -87,7 +87,7 @@ if _prime_agent_plugin_session:
     except ImportError as _prime_agent_history_error:
         raise RuntimeError(
             "prime-agent-runtime in this kernel predates the history namespace. "
-            "Repair the dedicated Rust environment ~/.prime/agent/kernel-venv-rust "
+            "Repair the dedicated Rust environment ~/.weave/agent/kernel-venv-rust "
             "(or your PRIME_AGENT_KERNEL_VENV override), preserving the TypeScript runtime, so it "
             "carries the prime-agent-runtime this binary ships. "
             f"Import error: {_prime_agent_history_error}"
@@ -220,11 +220,11 @@ mod tests {
     fn bootstrap_recovery_advice_preserves_typescript_runtime() {
         let code = build_rlm_bootstrap_code(&[]);
         assert!(
-            code.contains("Repair the dedicated Rust environment ~/.prime/agent/kernel-venv-rust")
+            code.contains("Repair the dedicated Rust environment ~/.weave/agent/kernel-venv-rust")
         );
         assert!(code.contains("preserving the TypeScript runtime"));
         assert!(code.contains("PRIME_AGENT_KERNEL_VENV override"));
-        assert!(!code.contains("Remove ~/.prime/agent/kernel-venv "));
+        assert!(!code.contains("Remove ~/.weave/agent/kernel-venv "));
     }
 
     #[pa_test_scratch::pa_test]

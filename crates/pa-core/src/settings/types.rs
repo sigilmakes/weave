@@ -310,7 +310,7 @@ pub struct Settings {
     /// Custom shell that runs every kernel `bash()` and user-bash command as
     /// `<shell> -c <command>`: an absolute path to an existing executable,
     /// validated once at session start (a bad value fails session creation
-    /// naming this setting). Project `.prime/agent/settings.json` overrides
+    /// naming this setting). Project `.weave/agent/settings.json` overrides
     /// the global value (TS parity), so opening an untrusted repo lets it
     /// choose the binary that wraps every agent shell command - review
     /// project settings before running the agent there.

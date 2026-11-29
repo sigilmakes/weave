@@ -3,7 +3,7 @@
 //! download base's `install.sh`; nightly: its `install-beta.sh`; never a
 //! GitHub raw or workflow URL) and runs it; the script uninstalls the
 //! TypeScript version, installs the latest Rust build of the update
-//! channel, and never touches `~/.prime/agent` (the sessions and
+//! channel, and never touches `~/.weave/agent` (the sessions and
 //! configuration). The TUI's `/update` runs the same core out-of-band
 //! (`client_update.rs`); both consult pa-core's Homebrew detector before
 //! entering the installer funnel.

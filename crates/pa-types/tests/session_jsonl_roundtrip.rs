@@ -81,7 +81,7 @@ fn live_captured_sessions_roundtrip_losslessly() {
         .or_else(|| {
             std::env::var_os("HOME").map(|h| {
                 PathBuf::from(h)
-                    .join(".prime")
+                    .join(".weave")
                     .join("agent")
                     .join("sessions")
             })

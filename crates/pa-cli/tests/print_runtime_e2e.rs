@@ -136,7 +136,7 @@ fn run_in_home(
 }
 
 fn session_files(home: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let dir = home.join(".prime/agent/sessions");
+    let dir = home.join(".weave/agent/sessions");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .map(|entries| {
             entries
@@ -192,7 +192,7 @@ fn print_mode_goal_cap_reports_the_reason_and_exits_one() {
 /// under the agent dir's `session-leases`).
 fn leased_session_files(home: &std::path::Path) -> Vec<String> {
     let mut leased = Vec::new();
-    let Ok(entries) = std::fs::read_dir(home.join(".prime/agent/session-leases")) else {
+    let Ok(entries) = std::fs::read_dir(home.join(".weave/agent/session-leases")) else {
         return leased;
     };
     for entry in entries.flatten() {
@@ -299,7 +299,7 @@ fn fresh_lease_failure_rejects_print_json_and_rpc_before_model_http_or_journal_a
         vec!["--mode", "rpc"],
     ] {
         let home = isolated_home();
-        let agent = home.path().join(".prime/agent");
+        let agent = home.path().join(".weave/agent");
         let sessions = agent.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         let previous = sessions.join("previous.jsonl");
@@ -373,7 +373,7 @@ fn fresh_lease_failure_rejects_print_json_and_rpc_before_model_http_or_journal_a
 #[test]
 fn fresh_lease_failure_does_not_block_no_session_mode() {
     let home = isolated_home();
-    let agent = home.path().join(".prime/agent");
+    let agent = home.path().join(".weave/agent");
     std::fs::create_dir_all(&agent).unwrap();
     let blocker = agent.join("session-leases");
     std::fs::write(&blocker, "not a directory").unwrap();
@@ -532,7 +532,7 @@ fn print_mode_thinking_clamps_to_off_for_non_reasoning_models() {
 
 /// Compaction settings into the isolated home's agent dir.
 fn write_compaction_settings(home: &std::path::Path, settings: &serde_json::Value) {
-    let agent = home.join(".prime/agent");
+    let agent = home.join(".weave/agent");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
@@ -1120,7 +1120,7 @@ fn print_mode_fork_imports_a_global_session_into_this_cwd() {
 fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     let home = isolated_home();
     // An empty session file, addressed by path.
-    let sessions = home.path().join(".prime/agent/sessions");
+    let sessions = home.path().join(".weave/agent/sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
     let empty = sessions.join("empty-session.jsonl");
     std::fs::write(&empty, "").expect("empty session");

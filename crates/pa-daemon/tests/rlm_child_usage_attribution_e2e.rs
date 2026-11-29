@@ -90,8 +90,8 @@ fn kernel_python() -> Option<PathBuf> {
     // speaks the TS kernel protocol and hangs a Rust daemon.
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string());
     let candidates = [
-        format!("{home}/.prime/agent/kernel-venv-rust/bin/python"),
-        format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        format!("{home}/.weave/agent/kernel-venv-rust/bin/python"),
+        format!("{home}/.weave/agent/kernel-venv/bin/python"),
     ];
     if let Some(candidate) = candidates.iter().find(|path| Path::new(path).exists()) {
         return Some(PathBuf::from(candidate));

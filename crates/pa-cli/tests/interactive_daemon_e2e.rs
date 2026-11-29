@@ -2029,7 +2029,7 @@ async fn tui_renders_and_fires_user_keybindings_from_settings() {
     let agent_dir = dir.path().join("agent");
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
-    // One binding overridden exactly like a user's `~/.prime/agent/keybindings.json` would.
+    // One binding overridden exactly like a user's `~/.weave/agent/keybindings.json` would.
     std::fs::write(
         agent_dir.join("keybindings.json"),
         r#"{ "app.tools.expand": "ctrl+alt+x" }"#,

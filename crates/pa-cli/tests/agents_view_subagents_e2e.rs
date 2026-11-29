@@ -474,7 +474,7 @@ async fn agents_view_fires_user_keybindings_from_settings() {
     let session_dir = pa_daemon::paths::sessions_dir(&agent_dir).expect("native session directory");
     std::fs::create_dir_all(&session_dir).expect("session dir");
     // The settings fixture: one agents-view binding overridden like a user's
-    // `~/.prime/agent/keybindings.json`, loaded through the CLI's manager path.
+    // `~/.weave/agent/keybindings.json`, loaded through the CLI's manager path.
     std::fs::write(
         agent_dir.join("keybindings.json"),
         r#"{ "app.agents.open": "ctrl+g" }"#,

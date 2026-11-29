@@ -738,10 +738,10 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
     let fixture_a = tempfile::tempdir().expect("fixture A");
     let fixture_b = tempfile::tempdir().expect("fixture B");
     let fixture_c = tempfile::tempdir().expect("fixture C");
-    // SAFETY: getuid is a pure identity query.
-    let socket_dir = shared_tmp
-        .path()
-        .join(format!("prime-agent-rust-{}", unsafe { libc::getuid() }));
+    let socket_dir = shared_tmp.path().join(format!(
+        "weave-rust-{}",
+        pa_core::platform::process::current_user_id()
+    ));
 
     let socket_a = socket_dir.join("daemon.sock"); // the product default
     let agent_a = fixture_a.path().join("agent");

@@ -1,5 +1,5 @@
 //! Headless session-message stream: the same UI renders history JSONL
-//! (captured sessions under `~/.prime/agent/sessions`) and live events.
+//! (captured sessions under `~/.weave/agent/sessions`) and live events.
 //! `SessionStream` is the seam the interactive mode and the replay binary
 //! share; `JsonlSessionStream` implements it over pa-types session entries.
 

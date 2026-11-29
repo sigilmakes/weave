@@ -874,7 +874,7 @@ async fn startup_native_export(
 #[pa_test_scratch::pa_test]
 async fn startup_native_optchat_sources_only_prefix_then_includes_admitted_user_once_at_model() {
     let f = StartupFixture::new("return {}", "optchat/tree");
-    std::fs::create_dir_all(f.cwd.join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(f.cwd.join(".weave/agent")).unwrap();
     std::fs::write(f.agent.join("summarizer.lua"), STARTUP_TREE_SUMMARIZER).unwrap();
     std::fs::write(
         f.agent.join("settings.json"),

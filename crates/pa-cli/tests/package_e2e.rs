@@ -555,7 +555,7 @@ fn package_manager_corpus_matches_ts_binary() {
         &std::fs::read_to_string(
             rust_sandbox
                 .cwd
-                .join(".prime")
+                .join(".weave")
                 .join("agent")
                 .join("settings.json"),
         )
@@ -582,7 +582,7 @@ fn package_manager_corpus_matches_ts_binary() {
     );
 
     // Project npm prefix survives the earlier npm --local round trip.
-    let npm_root = rust_sandbox.cwd.join(".prime").join("agent").join("npm");
+    let npm_root = rust_sandbox.cwd.join(".weave").join("agent").join("npm");
     assert!(npm_root.join("package.json").exists());
     assert!(npm_root.join(".gitignore").exists());
     // Git installs are fully pruned, leaving only the gitignore guard file.

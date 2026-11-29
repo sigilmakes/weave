@@ -234,14 +234,14 @@ fn daemon_attached_command(
         .arg("--daemon-socket")
         .arg(socket)
         .env("HOME", home)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", home.join(".prime/agent"))
+        .env("PRIME_AGENT_CODING_AGENT_DIR", home.join(".weave/agent"))
         .env(
             "PRIME_AGENT_SESSION_DIR",
-            home.join(".prime/agent/sessions"),
+            home.join(".weave/agent/sessions"),
         )
         .env(
             "PRIME_AGENT_CODING_AGENT_SESSION_DIR",
-            home.join(".prime/agent/sessions"),
+            home.join(".weave/agent/sessions"),
         )
         .env("PRIME_AGENT_FAUX_SCRIPT", home.join("worker-script.json"))
         .env(
@@ -257,7 +257,7 @@ fn daemon_attached_command(
 
 /// The sandbox's single worker descriptor.
 fn worker_descriptor(home: &std::path::Path) -> Value {
-    std::fs::read_dir(home.join(".prime/agent/daemon-workers"))
+    std::fs::read_dir(home.join(".weave/agent/daemon-workers"))
         .expect("descriptor instances")
         .flatten()
         .flat_map(|instance| {
@@ -1890,7 +1890,7 @@ fn acp_daemon_attached_forwards_cli_session_options() {
 }
 
 /// Spawn with compaction settings written into the worker's agent dir
-/// (`<home>/.prime/agent`: the worker inherits the child's HOME).
+/// (`<home>/.weave/agent`: the worker inherits the child's HOME).
 fn spawn_with_compaction_settings(
     args: &[&str],
     script: &serde_json::Value,
@@ -1898,9 +1898,9 @@ fn spawn_with_compaction_settings(
     keep_recent_tokens: u64,
 ) -> AcpChild {
     let home = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir_all(home.path().join(".prime/agent")).expect("agent dir");
+    std::fs::create_dir_all(home.path().join(".weave/agent")).expect("agent dir");
     std::fs::write(
-        home.path().join(".prime/agent/settings.json"),
+        home.path().join(".weave/agent/settings.json"),
         json!({
             "compaction": {
                 "enabled": true,
@@ -2123,8 +2123,8 @@ fn kernel_python() -> Option<std::path::PathBuf> {
         return Some(explicit);
     }
     let candidate = std::path::PathBuf::from(std::env::var("HOME").map_or_else(
-        |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
-        |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        |_| "/home/ubuntu/.weave/agent/kernel-venv/bin/python".to_string(),
+        |home| format!("{home}/.weave/agent/kernel-venv/bin/python"),
     ));
     if candidate.exists() {
         return Some(candidate);

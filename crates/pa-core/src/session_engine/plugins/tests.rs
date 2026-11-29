@@ -50,7 +50,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
         let agent = dir.path().join("agent");
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".weave/agent")).unwrap();
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(agent.join("alpha.lua"), alpha).unwrap();
         std::fs::write(agent.join("beta.lua"), BETA).unwrap();
@@ -63,7 +63,7 @@ impl Fixture {
             }
         }).to_string()).unwrap();
         std::fs::write(
-            cwd.join(".prime/agent/settings.json"),
+            cwd.join(".weave/agent/settings.json"),
             json!({
                 "plugins":{"alpha":{"config":{"value":"project"}}}
             })

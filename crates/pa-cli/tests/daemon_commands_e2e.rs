@@ -1348,9 +1348,7 @@ fn ts_daemon_differential_cli_output() {
     // Do not mutate the test process's TMPDIR or alias either live endpoint.
     let uid = pa_core::platform::process::current_user_id();
     let ts_socket = dir.path().join(format!("prime-agent-{uid}/daemon.sock"));
-    let rust_socket = dir
-        .path()
-        .join(format!("prime-agent-rust-{uid}/daemon.sock"));
+    let rust_socket = dir.path().join(format!("weave-rust-{uid}/daemon.sock"));
     assert_ne!(ts_socket, rust_socket);
     let _ts_daemon = spawn_ts_daemon(&ts, &ts_socket, &work, dir.path(), &ts_agent_dir);
     let _rust_counterpart = spawn_ts_daemon(&ts, &rust_socket, &work, dir.path(), &rust_agent_dir);

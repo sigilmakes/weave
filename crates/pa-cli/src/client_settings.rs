@@ -302,7 +302,7 @@ mod tests {
     fn tree_filter_global_writes_preserve_project_override_precedence() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = dir.path().join("agent");
-        let project = dir.path().join(".prime/agent");
+        let project = dir.path().join(".weave/agent");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
