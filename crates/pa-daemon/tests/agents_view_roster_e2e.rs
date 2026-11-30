@@ -425,7 +425,7 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
             thinking: None,
             spawned_by_request_id: None,
 
-            context: Default::default(),
+            context: pa_core::session_engine::rlm_host::SpawnContext::default(),
         })
         .await
         .expect("spawn child");

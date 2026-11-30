@@ -976,8 +976,8 @@ mod tests {
             .position(|kind| *kind == "context_fork")
             .expect("fork row");
         assert_eq!(fork_at, 0, "the fork row leads the creation prefix");
-        assert!(!kinds.iter().any(|kind| *kind == "context_edit"));
-        assert!(!kinds.iter().any(|kind| *kind == "message"));
+        assert!(!kinds.contains(&"context_edit"));
+        assert!(!kinds.contains(&"message"));
         let fork = store.entries()[fork_at].clone();
         assert!(!fork.id.is_empty());
         assert_eq!(

@@ -31,8 +31,7 @@ async fn plan_spawn_fork(
     let load_path = PathBuf::from(&parent_file);
     let sessions_dir = load_path
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let rows =
         tokio::task::spawn_blocking(move || pa_core::session::read::read_entries(&load_path))
             .await
@@ -119,8 +118,7 @@ async fn plan_spawn_fork(
         let first_source = kept
             .first()
             .and_then(|entry| entry.source)
-            .map(|source| source as usize)
-            .unwrap_or(0);
+            .map_or(0, |source| source as usize);
         if first_source <= *archive_source {
             anyhow::bail!(
                 "rlm.spawn context: the parent's native archive cannot be borrowed; choose a window after it"
