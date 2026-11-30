@@ -1,5 +1,6 @@
 //! The `history.*` host bridge: three calls over the live view — how full the
-//! request is, the exact text of one region, and one write.
+//! request is, the exact text of one region or the rows a query matches, and
+//! one write.
 
 use std::sync::Arc;
 
@@ -1042,5 +1043,72 @@ mod tests {
         assert_eq!(texts.len(), 4, "{texts:?}");
         assert!(texts[0].starts_with("m0"), "{texts:?}");
         assert!(texts[1].starts_with("m3"), "{texts:?}");
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_query_answers_with_matching_rows_and_never_writes() {
+        let (_dir, session, file) = session_with_texts(&[
+            "first llama-swap run".to_string(),
+            "second".to_string(),
+            "third LLAMA-SWAP".to_string(),
+        ]);
+        let before = std::fs::read(&file).unwrap();
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let read = handler(&handlers, "history.read");
+        let found = read(payload(json!({"selector": {"query": "llama-swap"}})))
+            .await
+            .unwrap();
+        assert_eq!(found["ok"], true);
+        assert_eq!(found["count"], 2);
+        assert_eq!(found["truncated"], false);
+        assert_eq!(found["matches"][0]["turn"], 1);
+        assert_eq!(found["matches"][1]["turn"], 3);
+        assert!(found["matches"][0]["preview"]
+            .as_str()
+            .unwrap()
+            .contains("llama-swap"));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "a search writes nothing"
+        );
+
+        handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"at_end": true, "text": "llama-swap note"},
+        })))
+        .await
+        .unwrap();
+        let noted = read(payload(json!({"selector": {"query": "llama-swap"}})))
+            .await
+            .unwrap();
+        assert_eq!(noted["count"], 2, "a note is not a row the request carries");
+
+        let denied = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"query": "x"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["error"]["kind"], "bad-selector");
+        assert_eq!(denied["error"]["method"], "edit");
+
+        let empty = read(payload(json!({"selector": {"query": "  "}})))
+            .await
+            .unwrap();
+        assert_eq!(empty["ok"], false);
+        assert_eq!(empty["error"]["kind"], "bad-selector");
+        assert_eq!(empty["error"]["selector"], json!({"query": "  "}));
+        assert_eq!(
+            empty["error"]["message"],
+            "query must be a non-empty string"
+        );
+
+        let runtime = requests.bound().unwrap();
+        assert_eq!(
+            edit_rows(&*runtime.session.lock().await),
+            1,
+            "only the note is a row; the search and the refusal wrote nothing"
+        );
     }
 }

@@ -64,9 +64,20 @@ The model reaches this surface through three coroutines. `history.status()`
 reports the request's `used` tokens, the window, the view estimate, how many
 messages the request sends, the largest settled turns, and how many rows the
 view hides; `history.read(selector)`
-returns the exact text of one region, one item per turn;
+returns the exact text of one region, one item per turn, or, with a `query`, the
+rows that match it;
 `history.edit(selector, text)` performs one write. A
 history selector names turns, not positions: turn 1 is the oldest turn of the
 current request, and the newest turn is the one being served, so it is never
 rewritten. An edit records the entry ids it names, so the write survives later
 edits above it.
+
+## Search
+
+`history.read({"query": "llama-swap"})` searches the rows the request carries
+for a case-insensitive literal match. It returns at most 20 `matches`, each with
+the row's `turn`, `role`, a 120-character `preview` around the first hit, and
+its `tokens`. `count` is every match found, so `truncated` is true when more
+exist than the cap returns. Notes and rows an edit dropped are not searched. A
+search only reads: `history.edit` refuses a `query` selector, and the record is
+unchanged.

@@ -1,4 +1,5 @@
-"""The session's history: how full the request is, and one region of it.
+"""The session's history: how full the request is, one region of it, or the
+rows a query matches.
 
 Three coroutines, three jobs, and every call is one host round trip.
 
@@ -10,13 +11,20 @@ Three coroutines, three jobs, and every call is one host round trip.
   ``unpaired_calls`` for the calls a request cannot carry without a result.
 * ``read(selector)``: the exact text of one region, one item per turn, with the
   call's ``tokens`` and a ``truncated`` flag when the text did not fit.
+* ``read({"query": "llama-swap"})``: the rows the request carries whose text
+  contains the query as a case-insensitive literal. Up to 20 ``matches``
+  report ``turn``, ``role``, a 120-character ``preview`` around the first hit,
+  and the row's ``tokens``; ``count`` is every match found, so ``truncated``
+  says more exist than were returned. Notes and dropped rows are not searched,
+  and a search writes nothing.
 * ``edit(selector, text="")``: replace the region with ``text``; empty text
   drops it; ``{"at_end": True}`` appends a note the model never reads.
 
 A selector is a one-key dict: ``{"turn": 12}``, ``{"turns": [12, 19]}``,
-``{"last": 3}``, ``{"label": "checkpoint"}``, and, for ``edit`` only,
-``{"at_end": True}``. Turn 1 is the oldest turn of the current request, and the
-newest turn is the one being served, so no call rewrites it.
+``{"last": 3}``, ``{"label": "checkpoint"}``, ``{"query": "llama-swap"}`` for
+``read`` only, and ``{"at_end": True}`` for ``edit`` only. Turn 1 is the oldest
+turn of the current request, and the newest turn is the one being served, so no
+call rewrites it.
 
 ``edit`` answers with ``action`` (``replaced``, ``dropped``, or ``appended``),
 the resolved ``selector``, and the view's ``before`` and ``after`` size. A

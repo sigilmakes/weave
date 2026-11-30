@@ -59,11 +59,19 @@ class HistorySurfaceTest(unittest.TestCase):
             {"turns": [12, None]},
             {"last": 3},
             {"label": "checkpoint"},
+            {"query": "llama-swap"},
         ):
             asyncio.run(history.read(selector))
         self.assertEqual(
             [payload["selector"] for _, payload in host.calls],
-            [{"turn": 12}, {"turns": [12, 19]}, {"turns": [12, None]}, {"last": 3}, {"label": "checkpoint"}],
+            [
+                {"turn": 12},
+                {"turns": [12, 19]},
+                {"turns": [12, None]},
+                {"last": 3},
+                {"label": "checkpoint"},
+                {"query": "llama-swap"},
+            ],
         )
 
     def test_a_read_answer_is_one_item_per_turn(self):
@@ -80,6 +88,43 @@ class HistorySurfaceTest(unittest.TestCase):
         result = asyncio.run(history.read({"turns": [12, 13]}))
         self.assertEqual([item["turns" if False else "selector"] for item in result["turns"]], [{"turn": 12}, {"turn": 13}])
         self.assertEqual(result["tokens"], 129)
+
+    def test_a_query_is_a_read_selector_and_returns_matches(self):
+        found = {
+            "ok": True,
+            "matches": [
+                {"turn": 12, "role": "tool", "preview": "\u2026 llama-swap \u2026", "tokens": 42},
+            ],
+            "count": 1,
+            "truncated": False,
+        }
+        history, host = history_namespace({"history.read": found})
+        result = asyncio.run(history.read({"query": "llama-swap"}))
+        self.assertIs(result, found)
+        self.assertEqual(result["matches"][0]["turn"], 12)
+        self.assertEqual(result["matches"][0]["role"], "tool")
+        self.assertEqual(result["matches"][0]["tokens"], 42)
+        self.assertEqual(
+            host.calls,
+            [("history.read", {"session": "session-a", "selector": {"query": "llama-swap"}})],
+        )
+
+    def test_an_empty_query_refusal_is_returned_unchanged(self):
+        refusal = {
+            "ok": False,
+            "error": {
+                "kind": "bad-selector",
+                "method": "read",
+                "selector": {"query": ""},
+                "message": "query must be a non-empty string",
+                "fix": None,
+            },
+        }
+        history, host = history_namespace({"history.read": refusal})
+        result = asyncio.run(history.read({"query": ""}))
+        self.assertIs(result, refusal)
+        self.assertEqual(result["error"]["kind"], "bad-selector")
+        self.assertEqual(host.calls[-1][1], {"session": "session-a", "selector": {"query": ""}})
 
     def test_status_findings_feed_read_and_edit_unchanged(self):
         reply = {
