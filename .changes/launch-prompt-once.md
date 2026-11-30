@@ -1,1 +1,0 @@
-- The prompt given on the command line now reaches only the first session the agents view opens: switching to another session, or opening one with `/resume`, no longer resends it.
