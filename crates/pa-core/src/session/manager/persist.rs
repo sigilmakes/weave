@@ -32,10 +32,17 @@ impl SessionManager {
             if let FileEntry::Unknown { rest } = entry {
                 if rest.get("type").and_then(serde_json::Value::as_str) == Some("branch_selection")
                 {
-                    self.leaf_id = rest
-                        .get("selectedLeaf")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
+                    match rest.get("selectedLeaf") {
+                        Some(serde_json::Value::Null) => self.leaf_id = None,
+                        Some(serde_json::Value::String(id))
+                            if self.by_id.contains_key(id.as_str()) =>
+                        {
+                            self.leaf_id = Some(id.clone());
+                        }
+                        // A selection that names an absent entry (a borrowed id,
+                        // or a row from a torn write) never hides the session.
+                        _ => {}
+                    }
                     continue;
                 }
             }
@@ -54,6 +61,9 @@ impl SessionManager {
                     self.label_timestamps_by_id.remove(&payload.target_id);
                 }
             }
+        }
+        if self.composed_dirty {
+            self.rebuild_composed();
         }
     }
 
@@ -123,6 +133,7 @@ impl SessionManager {
                 window.append_entry(entry.clone());
             }
             self.file_entries.push(entry);
+            self.mark_rows_changed();
             changed = true;
         }
         if changed {
@@ -294,6 +305,7 @@ impl SessionManager {
                         continue;
                     }
                     self.file_entries.insert(state.initialized, foreign);
+                    self.mark_rows_changed();
                     foreign_added = true;
                     state.initialized += 1;
                 }
@@ -362,6 +374,7 @@ impl SessionManager {
                         window.append_entry(foreign.clone());
                     }
                     self.file_entries.push(foreign);
+                    self.mark_rows_changed();
                     changed = true;
                 }
             }

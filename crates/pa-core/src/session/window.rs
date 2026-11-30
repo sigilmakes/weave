@@ -552,7 +552,7 @@ impl WindowedSessionStore {
         }
         let Some(FileEntry::Header {
             header: SessionHeader {
-                version: Some(3), ..
+                version: Some(_), ..
             },
         }) = &header
         else {

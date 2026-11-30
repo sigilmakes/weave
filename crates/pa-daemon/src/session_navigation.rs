@@ -500,7 +500,7 @@ mod tests {
         assert!(matches!(
             log.append(
                 &json!({
-                    "type": "session", "version": 3,
+                    "type": "session", "version": 4,
                     "id": path.file_stem().unwrap().to_str().unwrap(), "cwd": cwd,
                     "timestamp": "2026-10-31T00:00:00.000Z"
                 }),

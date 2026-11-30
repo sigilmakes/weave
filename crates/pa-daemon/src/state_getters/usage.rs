@@ -89,8 +89,12 @@ fn subtract_usage(total: &mut Value, usage: &Value) {
 fn unique_attribution_rows(
     all_entries: &[crate::session_store::SessionEntry],
 ) -> impl Iterator<Item = &crate::session_store::SessionEntry> + '_ {
+    let boundary = all_entries
+        .iter()
+        .rposition(|entry| entry.type_ == "context_fork")
+        .map_or(0, |index| index + 1);
     let mut seen = std::collections::HashSet::new();
-    all_entries.iter().filter(move |entry| {
+    all_entries[boundary..].iter().filter(move |entry| {
         entry.type_ == "child_usage_attributed"
             && (entry.id.is_empty() || seen.insert(entry.id.clone()))
     })

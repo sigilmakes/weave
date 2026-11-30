@@ -569,6 +569,7 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
                     role: ContextRole::Notes,
                     after: ContextAnchor::Position(-1),
                 }],
+                note: None,
             },
             action: "appended",
             selector: json!({"at_end": true}),
@@ -643,6 +644,7 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
         entry: ContextEditEntry {
             by: "agent".to_string(),
             changes,
+            note: None,
         },
         action,
         selector: region.selector(),

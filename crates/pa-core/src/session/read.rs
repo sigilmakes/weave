@@ -188,7 +188,7 @@ mod tests {
 
     #[pa_test_scratch::pa_test]
     #[test]
-    fn a_v3_log_loads_and_a_v4_log_is_refused_by_name() {
+    fn a_v3_and_v4_log_load_and_a_v5_log_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
         // An older format is readable: a versionless header is v1, and v2 is
         // v2. Only a newer build's log is refused.
@@ -214,9 +214,20 @@ mod tests {
         ));
 
         let v4 = write_fixture(dir.path(), "format-v4", V4);
-        let text = read_entries(&v4).unwrap_err().to_string();
-        assert!(text.contains("format v4"), "{text}");
-        assert!(text.contains("reads up to v3"), "{text}");
+        let entries = read_entries(&v4).unwrap();
+        assert!(matches!(
+            entries.first(),
+            Some(FileEntry::Header { header }) if header.version == Some(4)
+        ));
+
+        let v5 = write_fixture(
+            dir.path(),
+            "format-v5",
+            "{\"type\":\"session\",\"id\":\"format-v5\",\"version\":5,\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/w\"}\n{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}\n",
+        );
+        let text = read_entries(&v5).unwrap_err().to_string();
+        assert!(text.contains("format v5"), "{text}");
+        assert!(text.contains("reads up to v4"), "{text}");
     }
 
     #[pa_test_scratch::pa_test]
@@ -294,7 +305,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("read.jsonl");
         let mut log = SessionLog::open(dir.path(), "read", std::time::Instant::now()).unwrap();
-        let header = serde_json::json!({"type":"session","id":"read","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"});
+        let header = serde_json::json!({"type":"session","id":"read","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"});
         assert!(matches!(
             log.append(&header, std::time::Instant::now()),
             Outcome::Committed { .. }

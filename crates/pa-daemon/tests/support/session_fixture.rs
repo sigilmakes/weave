@@ -71,7 +71,7 @@ fn bulk_serialization_matches_durable_rows() {
     let path = dir.path().join("representative.jsonl");
     let mut fixture = BulkSessionFixture::new(&path);
     for row in [
-        serde_json::json!({"type":"session","version":3,"id":"s","cwd":"/tmp","timestamp":"2024-01-01T00:00:00.000Z"}),
+        serde_json::json!({"type":"session","version":4,"id":"s","cwd":"/tmp","timestamp":"2024-01-01T00:00:00.000Z"}),
         serde_json::json!({"type":"message","id":"m","parentId":null,"message":{"role":"assistant","content":"世界🚀\nquoted \" text","usage":{"input":1000,"cost":{"total":2}}}}),
         serde_json::json!({"type":"session_info","id":"i","name":"name"}),
     ] {

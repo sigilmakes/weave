@@ -116,6 +116,65 @@ fn open_folds_captured_child_usage_attributions() {
 
 #[pa_test_scratch::pa_test]
 #[test]
+fn a_fork_boundary_keeps_inherited_attributions_out_of_the_child_fold() {
+    let dir = temp_dir();
+    let path = dir.join("child.jsonl");
+    let assistant = |id: &str, parent: &str, input: u64| {
+        json!({
+            "type": "message", "id": id, "parentId": parent,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "message": {
+                "role": "assistant", "content": [{"type": "text", "text": id}],
+                "usage": {"input": input, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                          "totalTokens": input,
+                          "cost": {"input": input, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": input}},
+            },
+        })
+        .to_string()
+    };
+    let attribution = |id: &str, parent: &str, target: &str, aggregate: u64| {
+        json!({
+            "type": "child_usage_attributed", "id": id, "parentId": parent,
+            "timestamp": "2026-01-01T00:00:00Z", "targetId": target,
+            "childUsage": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                           "totalTokens": aggregate,
+                           "cost": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": aggregate}},
+            "aggregateUsage": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                               "totalTokens": aggregate,
+                               "cost": {"input": aggregate, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": aggregate}},
+        })
+        .to_string()
+    };
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "c", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/w"}).to_string(),
+        assistant("a1", "null", 100),
+        attribution("c1", "a1", "a1", 150),
+        json!({"type": "context_fork", "id": "f1", "parentId": "c1",
+               "timestamp": "2026-01-01T00:00:03Z", "parentSessionId": "p",
+               "parentEntryId": "a1", "retention": "shared", "by": "agent"}).to_string(),
+        assistant("a2", "f1", 20),
+        attribution("c2", "a2", "a2", 30),
+    ];
+    write_jsonl_fixture(
+        &path,
+        &lines.join(
+            "
+",
+        ),
+    );
+    let store = SessionFile::open(&path).unwrap();
+    assert_eq!(
+        store.entry("a1").unwrap().fields["message"]["usage"]["input"],
+        json!(100)
+    );
+    assert_eq!(
+        store.entry("a2").unwrap().fields["message"]["usage"]["input"],
+        json!(30)
+    );
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
 fn append_entry_folds_a_live_child_usage_attribution() {
     let mut store = SessionFile::create("/tmp", None, 0);
     store.append_message(&json!({"role": "user", "content": "hi", "timestamp": 1u64}));
@@ -1481,14 +1540,14 @@ fn a_newer_format_log_is_refused_before_it_could_be_repaired() {
     write_jsonl_fixture(
         &path,
         concat!(
-            r#"{"type":"session","version":4,"id":"newer-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            r#"{"type":"session","version":5,"id":"newer-format","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
             "\n",
             r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"newer","timestamp":0}}"#,
             "\n",
         ),
     );
     let error = SessionFile::open(&path).unwrap_err().to_string();
-    assert!(error.contains("format v4"), "{error}");
+    assert!(error.contains("format v5"), "{error}");
     assert!(error.contains("newer build"), "{error}");
     assert!(
         error.contains(&format!(
@@ -1531,8 +1590,8 @@ fn an_older_format_log_reads_but_never_attaches_for_append() {
     let error = SessionFile::open_owned_log(&path).unwrap_err().to_string();
     assert!(
         error.contains(&format!(
-            "format v2; this build appends v{}",
-            pa_core::session::CURRENT_SESSION_VERSION
+            "format v2; appending needs at least v{}",
+            pa_core::session::BASE_SESSION_VERSION
         )),
         "{error}"
     );
@@ -1577,7 +1636,7 @@ fn a_versionless_header_writes_nothing() {
     assert!(
         error.contains(&format!(
             "needs session format v{}; the session log is v1",
-            pa_core::session::CURRENT_SESSION_VERSION
+            pa_core::session::BASE_SESSION_VERSION
         )),
         "{error}"
     );
@@ -1681,14 +1740,14 @@ fn the_roster_lists_a_newer_format_session_as_unopenable() {
     write_jsonl_fixture(
         &path,
         concat!(
-            r#"{"type":"session","version":4,"id":"newer-roster","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            r#"{"type":"session","version":5,"id":"newer-roster","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
             "\n",
             r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"newer","timestamp":0}}"#,
             "\n",
         ),
     );
     let info = read_session_info(&path).expect("a newer log is still listed");
-    assert_eq!(info.format_version, 4);
+    assert_eq!(info.format_version, 5);
     assert!(!info.readable);
     assert!(!info.resumable);
     assert_eq!(list_sessions(&dir).len(), 1);
@@ -1722,5 +1781,163 @@ fn every_creation_path_writes_the_one_session_format_version() {
     assert_eq!(
         line.get("version").and_then(Value::as_u64),
         Some(u64::from(pa_core::session::CURRENT_SESSION_VERSION))
+    );
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_v3_log_refuses_a_v4_edit_row_and_accepts_the_next_v3_row() {
+    let dir = temp_dir();
+    let path = dir.join("v3.jsonl");
+    super::log_reader_tests::write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":3,"id":"v3","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/repo"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hi","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let mut session = SessionFile::open(&path).unwrap();
+    let error = session
+        .persist_entry(
+            "context_edit",
+            json!({"by":"agent","changes":[{"op":"insert","text":"x","after":"start"}]}),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("needs session format v4"),
+        "{error}"
+    );
+    session
+        .persist_entry(
+            "message",
+            json!({"message": {"role":"user","content":"after","timestamp":2u64}}),
+        )
+        .unwrap();
+    assert!(SessionFile::open(&path).is_ok());
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fork_row_with_id_and_timestamp_opens_in_the_daemon_store() {
+    let dir = temp_dir();
+    let path = dir.join("child.jsonl");
+    let content = [
+        r#"{"type":"session","id":"child","version":4,"cwd":"/repo","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"context_fork","id":"f1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","parentSessionId":"p","parentEntryId":"a1","firstKeptEntryId":"u1","retention":"shared","by":"agent"}"#,
+        r#"{"type":"message","id":"own","parentId":"f1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":"kickoff","timestamp":0}}"#,
+    ]
+    .join("\n");
+    super::log_reader_tests::write_jsonl_fixture(&path, &content);
+    let session = SessionFile::open(&path).unwrap();
+    assert_eq!(session.entry("f1").unwrap().type_, "context_fork");
+    assert_eq!(
+        session.entry("own").unwrap().parent_id.as_deref(),
+        Some("f1")
+    );
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_branch_selection_naming_an_absent_entry_keeps_the_last_leaf() {
+    let dir = temp_dir();
+    let path = dir.join("dangling.jsonl");
+    let content = [
+        r#"{"type":"session","id":"s","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":0}}"#,
+        r#"{"type":"branch_selection","id":"b1","parentId":"m1","timestamp":"2026-01-01T00:00:02Z","selectedLeaf":"borrowed-id"}"#,
+    ]
+    .join("\n");
+    super::log_reader_tests::write_jsonl_fixture(&path, &content);
+    let store = SessionFile::open(&path).unwrap();
+    assert_eq!(store.leaf_id.as_deref(), Some("m1"));
+    assert!(SessionFile::open(&path).is_ok());
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_v3_log_attaches_and_appends_an_ordinary_row() {
+    let dir = temp_dir();
+    let path = dir.join("v3-attach.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":3,"id":"v3-attach","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"older","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let mut session = SessionFile::open_owned_log(&path).expect("v3 attaches");
+    session
+        .persist_entry(
+            "message",
+            json!({"message": {"role": "user", "content": "new", "timestamp": 2u64}}),
+        )
+        .expect("an ordinary row appends");
+    let error = session
+        .persist_entry(
+            "context_fork",
+            json!({"parentSessionId": "p", "parentEntryId": "a1", "retention": "shared", "by": "agent"}),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("needs session format v4"),
+        "{error}"
+    );
+    session
+        .persist_entry(
+            "message",
+            json!({"message": {"role": "user", "content": "after refusal", "timestamp": 3u64}}),
+        )
+        .expect("the session stays usable");
+    drop(session);
+    let reopened = SessionFile::open(&path).unwrap();
+    assert_eq!(
+        reopened.header.version,
+        Some(3),
+        "the header never upgrades"
+    );
+    assert_eq!(
+        reopened
+            .entries()
+            .iter()
+            .filter(|entry| entry.type_ == "message")
+            .count(),
+        3
+    );
+    let info = read_session_info(&path).unwrap();
+    assert!(info.resumable, "a v3 log is resumable for ordinary rows");
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fork_from_a_v3_source_declares_v4() {
+    let dir = temp_dir();
+    let source = dir.join("v3-source.jsonl");
+    write_jsonl_fixture(
+        &source,
+        concat!(
+            r#"{"type":"session","version":3,"id":"v3-source","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"from v3","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let forked =
+        pa_core::session::manager::SessionManager::fork_from(&source, &dir, &dir.join("forks"))
+            .expect("a v3 source is forkable");
+    assert_eq!(
+        forked.get_header().and_then(|header| header.version),
+        Some(4),
+        "the fork target is current format"
+    );
+    assert!(
+        forked
+            .get_all_entries()
+            .iter()
+            .any(|entry| matches!(entry, pa_types::session::FileEntry::Message { .. })),
+        "the v3 row copied"
     );
 }

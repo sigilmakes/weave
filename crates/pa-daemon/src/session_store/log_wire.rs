@@ -227,13 +227,13 @@ impl SessionFile {
                     );
                     self.header = header;
                 }
-                Some("branch_selection") => {
-                    self.leaf_id = match row.body.get("selectedLeaf") {
-                        Some(Value::Null) => None,
-                        Some(Value::String(id)) if self.by_id.contains_key(id) => Some(id.clone()),
-                        _ => anyhow::bail!("branch selection names an absent entry"),
-                    };
-                }
+                Some("branch_selection") => match row.body.get("selectedLeaf") {
+                    Some(Value::Null) => self.leaf_id = None,
+                    Some(Value::String(id)) if self.by_id.contains_key(id) => {
+                        self.leaf_id = Some(id.clone());
+                    }
+                    _ => {}
+                },
                 _ => match serde_json::from_value::<SessionEntry>(row.body) {
                     Ok(entry) => {
                         if self.by_id.contains_key(&entry.id) {

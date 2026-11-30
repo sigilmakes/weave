@@ -40,6 +40,12 @@ pub struct RlmSpawnHandle {
     pub name: String,
     pub session_dir: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_messages: Option<usize>,
+    /// The borrowed window was adjusted: clamped to a shorter parent, or
+    /// widened to keep a tool exchange together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_adjusted: bool,
 }
 
 /// `rlm.create_session` handle: one resident depth-0 daemon session.
@@ -133,6 +139,18 @@ pub struct RlmChildResult {
 
 // Requests into the host
 
+/// The parent-context selection on `rlm.spawn`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpawnContext {
+    /// No borrowed prefix.
+    #[default]
+    None,
+    /// The parent's whole live view.
+    Full,
+    /// The last `N` request-visible messages of the parent's live view.
+    Messages(u32),
+}
+
 /// Validated `rlm.spawn` request handed to the child-session host.
 #[derive(Debug, Clone)]
 pub struct RlmSpawnRequest {
@@ -146,6 +164,7 @@ pub struct RlmSpawnRequest {
     /// The parent's in-flight turn request the spawn anchors to (TS
     /// `spawnedByRequestId`): `None` for a spawn outside an active run.
     pub spawned_by_request_id: Option<String>,
+    pub context: SpawnContext,
 }
 
 /// Validated `rlm.create_session` request handed to the host.
@@ -630,7 +649,11 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
 fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmSpawnRequest> {
     const OPERATION: &str = "rlm.spawn";
     let kwargs = kwargs_from_payload(data);
-    reject_unsupported_kwargs(&kwargs, OPERATION, &["name", "model", "thinking"])?;
+    reject_unsupported_kwargs(
+        &kwargs,
+        OPERATION,
+        &["name", "model", "thinking", "context"],
+    )?;
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
     let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
     if let Some(name) = &name {
@@ -641,12 +664,14 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
+    let context = parse_spawn_context(&kwargs, OPERATION)?;
     Ok(RlmSpawnRequest {
         prompt: prompt.to_string(),
         name,
         model,
         thinking,
         spawned_by_request_id: None,
+        context,
     })
 }
 
@@ -669,8 +694,11 @@ fn register_create_session(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
                 reject_unsupported_kwargs(
                     &kwargs,
                     OPERATION,
-                    &["name", "model", "thinking", "cwd"],
+                    &["name", "model", "thinking", "cwd", "context"],
                 )?;
+                if kwargs.contains_key("context") {
+                    anyhow::bail!("rlm.create_session context is not supported yet; use rlm.spawn");
+                }
                 let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
                 let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
                 if let Some(name) = &name {
@@ -829,6 +857,36 @@ fn register_rename(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridg
     );
 }
 
+fn parse_spawn_context(
+    kwargs: &Map<String, Value>,
+    operation: &str,
+) -> anyhow::Result<SpawnContext> {
+    match kwargs.get("context") {
+        None | Some(Value::Null) => Ok(SpawnContext::None),
+        Some(Value::String(value)) => match value.as_str() {
+            "none" => Ok(SpawnContext::None),
+            "full" => Ok(SpawnContext::Full),
+            other => anyhow::bail!(
+                "{operation} context must be none, full, or {{messages: N}}, not {other:?}"
+            ),
+        },
+        Some(Value::Object(object)) if object.len() == 1 && object.contains_key("messages") => {
+            let count = object
+                .get("messages")
+                .and_then(Value::as_u64)
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|count| *count > 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{operation} context messages must be a positive integer")
+                })?;
+            Ok(SpawnContext::Messages(count))
+        }
+        Some(_) => {
+            anyhow::bail!("{operation} context must be none, full, or an object {{messages: N}}")
+        }
+    }
+}
+
 /// Present-but-non-string kwargs fail like the TS normalizers do.
 fn optional_string_kwarg<'a>(
     kwargs: &'a Map<String, Value>,
@@ -903,6 +961,8 @@ mod tests {
                     name: "worker".into(),
                     session_dir: "/tmp/sub-1".into(),
                     model: "p/m".into(),
+                    context_messages: None,
+                    context_adjusted: false,
                 })
             })
         }
@@ -1370,6 +1430,67 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "rlm.spawn name must be a string");
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn spawn_context_round_trips_and_validates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let wiring = wired(dir.path(), Some(host));
+        call(
+            &wiring,
+            "rlm.run",
+            json!({
+                "type": "rlm.run",
+                "prompt": "inherit",
+                "kwargs": { "name": "worker", "context": "full" }
+            }),
+        )
+        .await
+        .unwrap();
+        call(
+            &wiring,
+            "rlm.run",
+            json!({
+                "type": "rlm.run",
+                "prompt": "inherit",
+                "kwargs": { "name": "worker2", "context": {"messages": 3} }
+            }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests[0].context, SpawnContext::Full);
+        assert_eq!(requests[1].context, SpawnContext::Messages(3));
+
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({"prompt": "p", "kwargs": {"overlay": [{"op": "insert", "text": "x"}]}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Unsupported rlm.spawn kwargs: overlay"));
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({"prompt": "p", "kwargs": {"context": "recent"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("none, full"));
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({"prompt": "p", "kwargs": {"context": {"messages": 0}}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("positive integer"));
     }
 
     #[tokio::test]

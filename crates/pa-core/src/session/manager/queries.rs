@@ -9,7 +9,7 @@ impl SessionManager {
     /// attached window contributes only its settings overlay.
     #[must_use]
     pub fn active_context(&self) -> super::SessionContext {
-        let mut context = super::build_session_context(&self.file_entries, self.get_leaf_id());
+        let mut context = super::build_session_context(self.composed_rows(), self.get_leaf_id());
         if let Some(window) = &self.window {
             if !window.full_history() {
                 let settings = window.settings();
@@ -37,6 +37,7 @@ impl SessionManager {
             .map(|window| window.source_path().to_owned())
             .or_else(|| self.session_file.clone().filter(|path| path.exists()));
         let retained = self.file_entries.clone();
+        let prefix = self.borrowed_prefix.clone();
         // Full-history fast path: the retained copy is exactly the file's rows
         // plus the unpersisted tail; without the lease the gate stays closed.
         let fast_path = self
@@ -45,15 +46,41 @@ impl SessionManager {
             .is_some_and(super::window::WindowedSessionStore::retained_whole_file)
             && self.append_ownership == super::window::AppendOwnership::SessionLeaseHeld;
         async move {
+            let attach_prefix =
+                |prefix: Vec<pa_types::session::FileEntry>,
+                 rows: Vec<pa_types::session::FileEntry>| {
+                    if prefix.is_empty() {
+                        return rows;
+                    }
+                    let fork = crate::session::fork::fork_row_on_branch(&rows);
+                    let Some(crate::session::fork::ForkRow::Typed(payload)) = fork else {
+                        let mut joined = prefix;
+                        joined.extend(rows);
+                        return joined;
+                    };
+                    let connect_to = crate::session::fork::last_id(&prefix).map(str::to_owned);
+                    let mut prefix = prefix;
+                    let attached = crate::session::fork::attach(
+                        rows,
+                        connect_to.as_deref(),
+                        &payload.parent_entry_id,
+                    );
+                    prefix.extend(attached);
+                    prefix
+                };
             if fast_path {
-                return Ok(retained);
+                return Ok(attach_prefix(prefix, retained));
             }
-            let Some(path) = path else {
-                return Ok(retained);
-            };
-            let mut entries =
-                tokio::task::spawn_blocking(move || super::super::read::read_entries(&path))
+            let mut entries = match path {
+                Some(path) => {
+                    let read = tokio::task::spawn_blocking(move || {
+                        super::super::read::read_entries(&path)
+                    })
                     .await??;
+                    read
+                }
+                None => Vec::new(),
+            };
             let ids: std::collections::HashSet<String> = entries
                 .iter()
                 .filter_map(|entry| entry.id().map(str::to_owned))
@@ -63,7 +90,7 @@ impl SessionManager {
                     .into_iter()
                     .filter(|entry| entry.id().is_some_and(|id| !ids.contains(id))),
             );
-            Ok(entries)
+            Ok(attach_prefix(prefix, entries))
         }
     }
 
@@ -74,7 +101,7 @@ impl SessionManager {
     ) -> impl std::future::Future<Output = anyhow::Result<Option<pa_types::session::ContextSelection>>>
            + Send
            + 'static {
-        let selection=self.file_entries.iter().rev().find(|entry|matches!(entry,FileEntry::Custom{payload,..} if payload.custom_type==pa_types::session::CONTEXT_SELECTION_CUSTOM_TYPE)).cloned();
+        let selection=self.composed_rows().iter().rev().find(|entry|matches!(entry,FileEntry::Custom{payload,..} if payload.custom_type==pa_types::session::CONTEXT_SELECTION_CUSTOM_TYPE)).cloned();
         let complete = self.window.is_none() || selection.is_some();
         let snapshot = self.history_snapshot();
         async move {
@@ -306,9 +333,11 @@ impl SessionManager {
         );
         let leaf = self.leaf_id.clone();
         self.file_entries = entries;
+        self.mark_rows_changed();
         self.build_index();
         self.leaf_id = leaf;
         self.window = None;
+        self.load_fork();
         Ok(())
     }
     /// Session artifact directory (the agent's artifacts tree, keyed by session id);

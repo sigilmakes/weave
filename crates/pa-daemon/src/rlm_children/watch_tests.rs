@@ -345,6 +345,8 @@ async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
             model: None,
             thinking: None,
             spawned_by_request_id: None,
+
+            context: pa_core::session_engine::rlm_host::SpawnContext::default(),
         })
         .await
         .expect("spawn must succeed against the fake supervisor")

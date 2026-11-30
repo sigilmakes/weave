@@ -237,7 +237,60 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         model: None,
         thinking: None,
         spawned_by_request_id: None,
+        context: pa_core::session_engine::rlm_host::SpawnContext::default(),
     }
+}
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn spawn_with_parent_context_writes_one_fork_row_and_no_copied_prefix() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let socket = dir.path().join("daemon.sock");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let _daemon = spawn_daemon(&socket, &agent_dir);
+    let parent = agent_dir.join("parent.jsonl");
+    std::fs::write(
+        &parent,
+        [
+            r#"{"type":"session","id":"parent-session-uuid","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"parent question","timestamp":0}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let script = write_script(dir.path(), "child answer");
+    let children = children(&socket, &agent_dir, &script, 0);
+    let mut request = spawn_request("worker-fork", "use the parent");
+    request.context = pa_core::session_engine::rlm_host::SpawnContext::Full;
+    let handle = children.spawn(request).await.expect("spawn");
+    let child_dir = agent_dir
+        .join("session-artifacts")
+        .join("parent-session-uuid")
+        .join(&handle.rlm_child_id);
+    let child_file = std::fs::read_dir(&child_dir)
+        .expect("child session dir")
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .expect("child session file");
+    let rows = persisted_rows(&child_file);
+    let fork = rows
+        .iter()
+        .find(|row| row["type"] == "context_fork")
+        .expect("fork row");
+    assert_eq!(fork["parentSessionId"], "parent-session-uuid");
+    assert_eq!(fork["parentEntryId"], "a1");
+    assert!(
+        !rows.iter().any(|row| row["id"] == "u1"),
+        "the parent prefix is borrowed, never copied"
+    );
+    children
+        .delete_subagent(handle.rlm_child_id.clone())
+        .await
+        .ok();
 }
 
 /// Spawn a child through the supervisor, observe it in both rosters, collect its answer,

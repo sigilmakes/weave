@@ -19,6 +19,12 @@ pub(crate) fn new_entry_id(used: &HashMap<String, usize>) -> String {
 /// usage walks must see the same attributed aggregates the live turn did. The
 /// last attribution per target wins; in-memory only.
 pub(super) fn fold_child_usage_attributions(entries: &mut [SessionEntry]) {
+    // A child borrows its parent's prefix; the parent already folded the
+    // attributions before the fork, so the child folds only its own.
+    let boundary = entries
+        .iter()
+        .rposition(|entry| entry.type_ == "context_fork")
+        .map_or(0, |index| index + 1);
     let mut assistant_rows: HashMap<&str, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if entry.type_ == "message"
@@ -33,7 +39,7 @@ pub(super) fn fold_child_usage_attributions(entries: &mut [SessionEntry]) {
         }
     }
     let mut folds: Vec<(usize, Value)> = Vec::new();
-    for entry in entries.iter() {
+    for entry in &entries[boundary..] {
         if entry.type_ != "child_usage_attributed" {
             continue;
         }

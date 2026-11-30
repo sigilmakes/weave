@@ -19,6 +19,9 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    context_messages: int | None = None
+    # The window was clamped to a shorter parent or widened to keep a tool exchange.
+    context_adjusted: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,11 +106,14 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
     model = payload.get("model")
     if not all(isinstance(value, str) and value for value in (child_id, name, session_dir, model)):
         raise RuntimeError("rlm.spawn returned an invalid spawn handle")
+    context_messages = payload.get("context_messages")
     return RLMSpawnHandle(
         rlm_child_id=child_id,
         name=name,
         session_dir=Path(session_dir),
         model=model,
+        context_messages=context_messages if isinstance(context_messages, int) else None,
+        context_adjusted=payload.get("context_adjusted") is True,
     )
 
 
@@ -171,6 +177,7 @@ async def spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    context: str | dict[str, int] | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -178,14 +185,28 @@ async def spawn(
     ``model`` selects a child with an exact ``provider/model`` selector.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
+    ``context`` borrows this session's context without copying it: 'full' keeps the
+    whole live view, ``{"messages": N}`` keeps the last N request-visible messages,
+    and 'none' (the default) starts empty. A child sees that exact contiguous slice;
+    curate with a narrower slice or edit its own view after spawn.
     """
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
+    if context not in (None, "none", "full") and not (
+        isinstance(context, dict)
+        and set(context) == {"messages"}
+        and isinstance(context["messages"], int)
+        and not isinstance(context["messages"], bool)
+        and context["messages"] > 0
+    ):
+        raise ValueError("context must be 'none', 'full', or {'messages': N} with N > 0")
     kwargs: dict[str, Any] = {"name": name}
     if model is not None:
         kwargs["model"] = model
     if thinking is not None:
         kwargs["thinking"] = thinking
+    if context is not None:
+        kwargs["context"] = context
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
@@ -514,8 +535,15 @@ class _RLMNamespace:
         name: str,
         model: str | None = None,
         thinking: str | None = None,
+        context: str | dict[str, int] | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking)
+        return await spawn(
+            prompt,
+            name=name,
+            model=model,
+            thinking=thinking,
+            context=context,
+        )
 
     async def create_session(
         self,

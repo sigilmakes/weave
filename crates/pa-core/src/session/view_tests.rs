@@ -69,6 +69,7 @@ fn edit(id: &str, parent: &str, changes: Vec<ContextChange>) -> FileEntry {
         payload: ContextEditEntry {
             by: "agent".to_string(),
             changes,
+            note: None,
         },
         base: base(id, Some(parent)),
     }

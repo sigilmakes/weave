@@ -15,6 +15,8 @@ impl SessionManager {
         }
         self.file_entries.push(entry);
         let index = self.file_entries.len() - 1;
+        let owned = self.file_entries[index].clone();
+        self.push_composed_own(&owned);
         let entry = self.file_entries[index].clone();
         if let Some(window) = &mut self.window {
             window.append_entry(entry.clone());
@@ -32,7 +34,7 @@ impl SessionManager {
             id: Some(if self.window.is_some() {
                 uuid::Uuid::new_v4().to_string()
             } else {
-                generate_id(&self.by_id)
+                generate_id(&self.by_id, &self.reserved_ids)
             }),
             parent_id: self.leaf_id.clone(),
             timestamp: Some(format_iso_now()),

@@ -769,6 +769,8 @@ impl RlmSubagentHost for InlineHost {
                 name,
                 session_dir: child_node.session_dir.clone(),
                 model: selector,
+                context_messages: None,
+                context_adjusted: false,
             })
         })
     }
@@ -1146,6 +1148,7 @@ impl AgentMessageController for InlineMessages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pa_core::session_engine::rlm_host::SpawnContext;
 
     fn run_options(directory: &std::path::Path) -> crate::mode::RunOptions {
         crate::mode::RunOptions {
@@ -1191,6 +1194,8 @@ mod tests {
             model: None,
             thinking: None,
             spawned_by_request_id: None,
+
+            context: SpawnContext::default(),
         });
         std::future::poll_fn(|context| {
             assert!(spawn.as_mut().poll(context).is_pending());

@@ -154,7 +154,7 @@ fn in_memory_from_header_keeps_metadata_after_verified_window_adoption() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("canonical.jsonl");
     let mut header = canonical_in_memory_header_fixture();
-    header.version = Some(3);
+    header.version = Some(4);
     let expected = serde_json::to_value(&header).unwrap();
     let bytes = format!(
         "  {}\n{}\n",
@@ -480,7 +480,7 @@ fn fork_from_terminates_on_cyclic_git_state_parents() {
     // A hand-written source: a valid header, two git_state rows that
     // parent at each other, and a surviving custom row under one of them.
     let file = dir.join("cyclic.jsonl");
-    let header = "{\"type\":\"session\",\"version\":3,\"id\":\"cyc-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}";
+    let header = "{\"type\":\"session\",\"version\":4,\"id\":\"cyc-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}";
     let git_a = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc01\",\"parentId\":\"cyc02\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
     let git_b = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc02\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
     let custom = "{\"type\":\"custom\",\"customType\":\"survivor\",\"data\":{},\"id\":\"cyc03\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
@@ -568,7 +568,7 @@ fn replay_admitted_user_rows_stays_windowed_and_reuses_only_registered_ids() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let mut rows = vec![serde_json::json!({
-        "type":"session", "id":"session", "version":3, "cwd":"/tmp",
+        "type":"session", "id":"session", "version":4, "cwd":"/tmp",
         "timestamp":"2026-01-01T00:00:00Z",
     })];
     let mut parent = None;
@@ -932,4 +932,356 @@ fn lazy_new_session_never_adopts_a_precreated_target() {
     assert_eq!(std::fs::read(&target).unwrap(), before);
     assert!(manager.append_session_info("cannot overwrite").is_err());
     assert_eq!(std::fs::read(&target).unwrap(), before);
+}
+
+fn fork_parent_fixture() -> String {
+    [
+        r#"{"type":"session","id":"p","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"parent one","timestamp":0}}"#,
+        r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#,
+    ]
+    .join("\n")
+}
+
+fn fork_child_fixture(parent: &Path) -> String {
+    format!(
+        "{}\n{}\n{}\n",
+        r#"{"type":"session","id":"c","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        serde_json::json!({
+            "type": "context_fork",
+            "id": "f1",
+            "parentId": null,
+            "timestamp": "2026-01-01T00:00:03Z",
+            "parentSessionId": "p",
+            "parentSessionPath": parent.to_string_lossy(),
+            "parentEntryId": "a1",
+            "firstKeptEntryId": "u1",
+            "retention": "shared",
+            "by": "agent",
+        }),
+        r#"{"type":"message","id":"own","parentId":"f1","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"child turn","timestamp":0}}"#,
+    )
+}
+
+fn user_message(text: &str) -> AgentMessage {
+    AgentMessage::User(pa_types::ai::UserMessage {
+        content: pa_types::ai::UserContent::Text(text.to_string()),
+        timestamp: 0,
+        rest: pa_types::JsonMap::new(),
+    })
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_shared_fork_composes_the_parent_prefix_and_keeps_it_out_of_the_child_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let mut manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    assert_eq!(manager.retained_entries().len(), 3, "own rows only");
+    assert_eq!(manager.borrowed_rows().len(), 2);
+    assert!(manager.reserved_ids.contains("u1"));
+    assert!(manager.reserved_ids.contains("a1"));
+    assert_eq!(manager.composed_rows().len(), 5);
+    assert_eq!(manager.active_context().messages.len(), 3);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let snapshot = runtime.block_on(manager.history_snapshot()).unwrap();
+    assert_eq!(snapshot.len(), 5);
+    assert_eq!(snapshot.first().and_then(FileEntry::id), Some("u1"));
+    let inputs: Vec<pa_types::session_view::InputRow> = snapshot
+        .iter()
+        .cloned()
+        .map(pa_types::session_view::InputRow::owned)
+        .collect();
+    let view = crate::session::view::from_log(&inputs, Some("own"), &[]);
+    let live_ids: Vec<&str> = view
+        .live
+        .entries
+        .iter()
+        .filter_map(|entry| entry.id.as_deref())
+        .collect();
+    assert_eq!(live_ids, vec!["u1", "a1", "own"]);
+
+    let before = crate::session::read::read_entries(&child).unwrap().len();
+    manager
+        .append_message(user_message("after the fork"))
+        .unwrap();
+    manager.flush_now().unwrap();
+    let after = crate::session::read::read_entries(&child).unwrap();
+    assert_eq!(after.len(), before + 1, "the child log gains one own row");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|entry| entry.id() == Some("u1"))
+            .count(),
+        0,
+        "the borrowed row is never written into the child"
+    );
+    assert_eq!(manager.active_context().messages.len(), 4);
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fork_inherits_the_parents_context_strategy_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    let parent_rows = format!(
+        "{}\n{}\n{}\n{}\n",
+        r#"{"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"parent one","timestamp":0}}"#,
+        r#"{"type":"custom","id":"s1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","customType":"context_strategy_selection","data":{"version":1,"strategy":"policy/tail"}}"#,
+        r#"{"type":"message","id":"a1","parentId":"s1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#,
+    );
+    write_log_fixture(&parent, parent_rows).unwrap();
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let selection = runtime
+        .block_on(manager.context_selection_snapshot())
+        .unwrap()
+        .expect("inherited selection");
+    assert_eq!(selection.strategy, "policy/tail");
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_missing_parent_opens_the_child_and_reports_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("gone.jsonl");
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    assert!(manager.borrowed_rows().is_empty());
+    assert_eq!(
+        manager.fork_status().map(|status| status.unresolved.len()),
+        Some(1)
+    );
+    assert_eq!(manager.active_context().messages.len(), 1);
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_malformed_fork_row_is_unresolved_and_the_session_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let child = dir.path().join("c.jsonl");
+    let content = [
+        r#"{"type":"session","id":"c","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"context_fork","id":"f1","parentId":null,"parentSessionId":"p"}"#,
+        r#"{"type":"message","id":"own","parentId":"f1","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"child turn","timestamp":0}}"#,
+    ]
+    .join("\n");
+    write_log_fixture(&child, content).unwrap();
+
+    let manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    assert!(manager.borrowed_rows().is_empty());
+    assert!(manager
+        .fork_status()
+        .is_some_and(|status| status.unresolved[0].reason.contains("could not be decoded")));
+    assert_eq!(manager.active_context().messages.len(), 1);
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_resumed_fork_reserves_borrowed_ids_before_minting() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let mut manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    let reserved = manager.reserved_ids.clone();
+    assert!(reserved.contains("u1") && reserved.contains("a1"));
+    for _ in 0..64 {
+        let base = manager.next_base().unwrap();
+        let id = base.id.expect("minted id");
+        assert!(!reserved.contains(&id), "minted a borrowed id: {id}");
+    }
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn seed_fork_mints_the_row_identity_then_reopens_with_the_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = sessions.join("p.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+
+    let rows = crate::session::read::read_entries(&parent).unwrap();
+    let plan = crate::session::fork::ContextFork::shared_at_leaf(
+        crate::session::fork::SessionRef::new("p", None),
+    )
+    .plan(&rows, Some("a1"))
+    .expect("plan");
+
+    let mut manager = SessionManager::persisted(dir.path(), &sessions);
+    let child = manager
+        .new_session(&NewSessionOptions::default())
+        .expect("session path");
+    manager.seed_fork(&plan, &[]).unwrap();
+    let fork = manager
+        .retained_entries()
+        .iter()
+        .find_map(|entry| match entry {
+            FileEntry::ContextFork { base, .. } => Some(base.clone()),
+            _ => None,
+        })
+        .expect("fork row");
+    assert!(fork.id.as_deref().is_some_and(|id| !id.is_empty()));
+    assert!(fork.timestamp.as_deref().is_some_and(|ts| !ts.is_empty()));
+    assert_eq!(fork.parent_id, None);
+    manager.append_message(user_message("kickoff")).unwrap();
+    manager.flush_now().unwrap();
+    assert!(crate::session::read::read_entries(&child).is_ok());
+
+    let reopen = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    assert_eq!(reopen.borrowed_rows().len(), 2);
+    assert!(reopen
+        .fork_status()
+        .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
+    assert_eq!(reopen.active_context().messages.len(), 3);
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn composed_input_rows_carry_borrowed_origin_and_unresolved_hops() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    let rows = manager.input_rows();
+    assert_eq!(rows.len(), 5);
+    assert!(matches!(
+        rows[0].origin,
+        pa_types::session_view::Origin::Borrowed { .. }
+    ));
+    assert!(rows[2..]
+        .iter()
+        .all(|row| row.origin == pa_types::session_view::Origin::Owned));
+    assert!(manager.unresolved_forks().is_empty());
+
+    let missing = dir.path().join("missing.jsonl");
+    write_log_fixture(&missing, fork_child_fixture(&dir.path().join("gone.jsonl"))).unwrap();
+    let manager = SessionManager::open(dir.path(), &sessions, &missing).unwrap();
+    assert_eq!(manager.unresolved_forks().len(), 1);
+    assert_eq!(manager.unresolved_forks()[0].session, "p".to_string());
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn adopting_a_child_log_composes_the_parent_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+    let rows = crate::session::read::read_entries(&child).unwrap();
+    let header = rows
+        .iter()
+        .find_map(|entry| match entry {
+            FileEntry::Header { header } => Some(header.clone()),
+            _ => None,
+        })
+        .expect("header");
+    let mut manager =
+        SessionManager::in_memory_from_header(dir.path(), &sessions, header).expect("header");
+    manager.adopt_entries(rows);
+    assert_eq!(manager.borrowed_rows().len(), 2);
+    assert_eq!(manager.active_context().messages.len(), 3);
+    assert!(manager
+        .fork_status()
+        .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = dir.path().join("v3.jsonl");
+    write_log_fixture(
+        &path,
+        [
+            r#"{"type":"session","id":"v3","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":0}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let mut manager = SessionManager::open(dir.path(), &sessions, &path).unwrap();
+    manager.append_message(user_message("still v3")).unwrap();
+    manager.flush_now().unwrap();
+
+    let parent = sessions.join("p.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    let rows = crate::session::read::read_entries(&parent).unwrap();
+    let plan = crate::session::fork::ContextFork::shared_at_leaf(
+        crate::session::fork::SessionRef::new("p", None),
+    )
+    .plan(&rows, Some("a1"))
+    .expect("plan");
+    assert!(manager.seed_fork(&plan, &[]).is_err());
+    let edit = pa_types::session::ContextEditEntry {
+        by: "agent".to_string(),
+        changes: vec![pa_types::session::ContextChange::Insert {
+            text: "prepend".to_string(),
+            role: pa_types::session::ContextRole::User,
+            after: pa_types::session::ContextAnchor::Start,
+        }],
+        note: Some("why".to_string()),
+    };
+    assert!(manager.append_context_edit(edit).is_err());
+    assert_eq!(manager.retained_entries().len(), 3, "header + two messages");
+    let reread = crate::session::read::read_entries(&path).unwrap();
+    assert_eq!(reread.len(), 3);
+
+    let mut v4 = SessionManager::persisted(dir.path(), &sessions);
+    let v4_path = v4
+        .new_session(&NewSessionOptions::default())
+        .expect("v4 session path");
+    v4.seed_fork(&plan, &[]).unwrap();
+    let note = pa_types::session::ContextEditEntry {
+        by: "agent".to_string(),
+        changes: vec![pa_types::session::ContextChange::Insert {
+            text: "prepend".to_string(),
+            role: pa_types::session::ContextRole::User,
+            after: pa_types::session::ContextAnchor::Start,
+        }],
+        note: Some("why".to_string()),
+    };
+    v4.append_context_edit(note).unwrap();
+    v4.flush_now().unwrap();
+    let rows = crate::session::read::read_entries(&v4_path).unwrap();
+    assert!(rows
+        .iter()
+        .any(|entry| matches!(entry, FileEntry::ContextFork { .. })));
+    assert!(rows
+        .iter()
+        .any(|entry| matches!(entry, FileEntry::ContextEdit { .. })));
 }

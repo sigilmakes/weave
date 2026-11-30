@@ -5,12 +5,137 @@
 use super::{
     assert_thinking_supported, bail, create_default_rlm_subagent_session_name, json, now_ms,
     resolve_child_model, rlm_child_label, rlm_depth_limit_error, spawn_name_unavailable_error, Arc,
-    ChildCloseReason, ChildRecord, Context, DaemonCommand, Duration, Instant, Mutex, Path, PathBuf,
-    Result, RlmChildResult, RlmCreateSessionHandle, RlmCreateSessionRequest,
-    RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle, RlmSpawnRequest, RlmSubagentEntry,
-    RlmSubagentHost, SpawnNameReservationGuard, SupervisorChildSessions,
-    SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS, RENAME_TIMEOUT_MS,
+    ChildCloseReason, ChildRecord, Context, DaemonCommand, Duration, Instant, Mutex,
+    ParentIdentity, Path, PathBuf, Result, RlmChildResult, RlmCreateSessionHandle,
+    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle,
+    RlmSpawnRequest, RlmSubagentEntry, RlmSubagentHost, SpawnNameReservationGuard,
+    SupervisorChildSessions, SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS,
+    RENAME_TIMEOUT_MS,
 };
+
+async fn plan_spawn_fork(
+    request: &RlmSpawnRequest,
+    identity: &ParentIdentity,
+) -> Result<Option<pa_types::session::ContextForkConfig>> {
+    if request.context == pa_core::session_engine::rlm_host::SpawnContext::None {
+        return Ok(None);
+    }
+    let parent_file = identity
+        .session_file
+        .clone()
+        .context("rlm.spawn context needs the parent session file")?;
+    let parent_id = identity
+        .session_id
+        .clone()
+        .context("rlm.spawn context needs the parent session id")?;
+    let load_path = PathBuf::from(&parent_file);
+    let sessions_dir = load_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let rows =
+        tokio::task::spawn_blocking(move || pa_core::session::read::read_entries(&load_path))
+            .await
+            .context("the parent session read task join failed")?
+            .context("cannot read the parent session for rlm.spawn context")?;
+    let leaf = pa_core::session::fork::active_leaf(&rows);
+    let source = pa_core::session::fork::FileForkSource::new(sessions_dir);
+    let composed = pa_core::session::fork::compose(&rows, &source);
+    let mut composed_rows: Vec<pa_types::session::FileEntry> = Vec::new();
+    let mut input_rows: Vec<pa_types::session_view::InputRow> = Vec::new();
+    for borrowed in &composed.prefix {
+        input_rows.push(pa_types::session_view::InputRow {
+            entry: borrowed.entry.clone(),
+            origin: pa_types::session_view::Origin::Borrowed {
+                session: borrowed.session.clone(),
+                entry: borrowed.entry.id().unwrap_or_default().to_string(),
+            },
+        });
+        composed_rows.push(borrowed.entry.clone());
+    }
+    for entry in &rows {
+        input_rows.push(pa_types::session_view::InputRow::owned(entry.clone()));
+        composed_rows.push(entry.clone());
+    }
+    let view = pa_core::session::view::from_log(&input_rows, leaf.as_deref(), &[]);
+    let record_rows: Vec<&pa_types::session::FileEntry> = composed_rows
+        .iter()
+        .filter(|entry| !matches!(entry, pa_types::session::FileEntry::Header { .. }))
+        .collect();
+    let archive_sources: std::collections::HashSet<usize> = record_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            pa_types::session::FileEntry::Compaction { payload, .. }
+                if payload.context_archive.as_ref().is_some_and(|archive| {
+                    !matches!(
+                        archive.representation,
+                        pa_types::session::ContextRepresentation::Standard { .. }
+                    )
+                }) && view.rows.get(index).is_some_and(|row| {
+                    matches!(row.place, pa_types::session_view::Place::InView { .. })
+                }) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect();
+    let records = pa_core::session::view::rows_without_header(&composed_rows);
+    let (requested, span_label) = match request.context {
+        pa_core::session_engine::rlm_host::SpawnContext::None => unreachable!("none returned"),
+        pa_core::session_engine::rlm_host::SpawnContext::Full => (usize::MAX, None),
+        pa_core::session_engine::rlm_host::SpawnContext::Messages(count) => {
+            (usize::try_from(count).unwrap_or(usize::MAX), Some(count))
+        }
+    };
+    let Some(window) = pa_core::session::request_window(&records, leaf.as_deref(), requested)
+    else {
+        return Ok(None);
+    };
+    if let Some(archive_source) = archive_sources.iter().min() {
+        let first_source = record_rows
+            .iter()
+            .position(|entry| entry.id() == Some(window.first_kept_entry_id.as_str()))
+            .unwrap_or(0);
+        if first_source <= *archive_source {
+            anyhow::bail!(
+                "rlm.spawn context: the parent's native archive cannot be borrowed; choose a window after it"
+            );
+        }
+    }
+    let actual = window.messages;
+    let first = window.first_kept_entry_id;
+    let last = window.last_entry_id;
+    let clamp = span_label.and_then(|requested| match actual.cmp(&(requested as usize)) {
+        std::cmp::Ordering::Less => Some(format!(
+            "tail of {requested} messages clamped to the parent's {actual}"
+        )),
+        std::cmp::Ordering::Greater => {
+            Some("window widened to keep the tool exchange together".to_string())
+        }
+        std::cmp::Ordering::Equal => None,
+    });
+    let span = pa_core::session::fork::ForkSpan::FromEntry(first);
+    let fork = pa_core::session::fork::ContextFork {
+        parent: pa_core::session::fork::SessionRef::new(
+            parent_id,
+            Some(PathBuf::from(&parent_file)),
+        ),
+        at: pa_core::session::fork::ForkPoint::Entry(last),
+        span,
+        retention: pa_types::session::ForkRetention::Shared,
+        by: pa_types::session::ForkAuthor::Agent,
+    };
+    let plan = fork
+        .plan(&composed_rows, leaf.as_deref())
+        .map_err(|error| anyhow::anyhow!("rlm.spawn context: {error}"))?;
+    Ok(Some(pa_types::session::ContextForkConfig {
+        payload: plan.payload,
+        reserved_ids: plan.reserved_ids,
+        clamp: clamp.or(plan.clamp),
+        messages: Some(actual.min(u32::MAX as usize) as u32),
+    }))
+}
 
 /// Resolve the child model with the daemon `allowedModels` allowlist enforced, refusing loudly with
 /// the typed error; the settings read runs on the blocking pool.
@@ -111,6 +236,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     "rlmDepth": identity.rlm_depth + 1,
                     "createdAt": now_ms(),
                 });
+                let fork = plan_spawn_fork(&request, &identity).await?;
                 let created = this
                     .create_child(
                         &child_id,
@@ -122,6 +248,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         &cwd,
                         &child_dir,
                         request.spawned_by_request_id.as_deref(),
+                        fork.as_ref(),
                         Some(runtime_metadata),
                         &identity,
                         // TS runs `rlm.spawn` children in-process
@@ -132,6 +259,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         Some(pa_types::daemon::launch_env::collect_process_launch_env()),
                     )
                     .await?;
+                let fork_context = fork
+                    .as_ref()
+                    .map(|fork| (fork.messages, fork.clamp.is_some()));
                 let record = ChildRecord {
                     rlm_child_id: child_id.clone(),
                     session_name: created.session_name.clone().unwrap_or_else(|| name.clone()),
@@ -168,10 +298,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 this.children.lock().await.push(Arc::clone(&record));
                 this.refresh_running().await;
                 this.emit_child_update(&record).await;
-                anyhow::Ok((record, created, model))
+                anyhow::Ok((record, created, model, fork_context))
             }
             .await;
-            let (record, created, model) = admission?;
+            let (record, created, model, fork_context) = admission?;
             // TS `spawnMessage`: the kickoff rides prompt admission as
             // the parent's `agent_message` row, so the child renders a
             // parent message and the model reads the
@@ -285,6 +415,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 name,
                 session_dir: created.session_dir,
                 model,
+                context_messages: fork_context
+                    .and_then(|(messages, _)| messages)
+                    .map(|messages| messages as usize),
+                context_adjusted: fork_context.is_some_and(|(_, adjusted)| adjusted),
             })
         })
     }
@@ -744,5 +878,233 @@ mod kickoff_tests {
         std::fs::write(&file, &bytes).unwrap();
         assert!(session_file_carries_spawn_kickoff(path, "spawn:child").is_err());
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod fork_plan_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parent_file(dir: &Path) -> PathBuf {
+        let path = dir.join("p.jsonl");
+        let rows = [
+            json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"one","timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"two","timestamp":0}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        path
+    }
+
+    fn identity(path: &Path) -> ParentIdentity {
+        ParentIdentity {
+            session_id: Some("p".to_string()),
+            session_file: Some(path.to_string_lossy().to_string()),
+            ..ParentIdentity::default()
+        }
+    }
+
+    fn request(context: pa_core::session_engine::rlm_host::SpawnContext) -> RlmSpawnRequest {
+        RlmSpawnRequest {
+            prompt: "task".to_string(),
+            name: Some("worker".to_string()),
+            model: None,
+            thinking: None,
+            spawned_by_request_id: None,
+            context,
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_keep_the_last_n_and_full_keeps_the_view() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = parent_file(dir.path());
+        let identity = identity(&path);
+        let recent = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(2)),
+            &identity,
+        )
+        .await
+        .unwrap()
+        .expect("message fork");
+        assert_eq!(recent.payload.first_kept_entry_id.as_deref(), Some("u2"));
+        assert!(recent.reserved_ids.contains(&"u2".to_string()));
+        assert!(!recent.reserved_ids.contains(&"u1".to_string()));
+        assert_eq!(recent.messages, Some(2));
+        assert!(recent.clamp.is_none());
+        let clamped = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(9)),
+            &identity,
+        )
+        .await
+        .unwrap()
+        .expect("clamped fork");
+        assert_eq!(clamped.messages, Some(4));
+        assert!(clamped
+            .clamp
+            .as_deref()
+            .is_some_and(|clamp| clamp.contains("clamped")));
+
+        let whole = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity,
+        )
+        .await
+        .unwrap()
+        .expect("whole fork");
+        assert_eq!(whole.payload.first_kept_entry_id.as_deref(), Some("u1"));
+        assert_eq!(whole.messages, Some(4), "full reports its count");
+        assert!(whole.reserved_ids.contains(&"u1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_inserted_message_is_a_real_window_boundary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let rows = [
+            json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"one","timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"two","timestamp":0}}),
+            json!({"type":"context_edit","id":"e1","parentId":"u2","timestamp":"2026-01-01T00:00:04Z","by":"agent","changes":[{"op":"insert","text":"inserted","role":"user","after":2}]}),
+            json!({"type":"message","id":"a2","parentId":"e1","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        let full = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("full fork");
+        assert_eq!(full.messages, Some(5), "the inserted message is sent");
+        assert_eq!(full.payload.first_kept_entry_id.as_deref(), Some("u1"));
+        let last_two = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(2)),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("inserted boundary");
+        assert_eq!(last_two.messages, Some(2));
+        assert_eq!(
+            last_two.payload.first_kept_entry_id.as_deref(),
+            Some("e1"),
+            "the boundary is the edit row that produced the inserted message"
+        );
+        assert_eq!(last_two.payload.parent_entry_id, "a2");
+    }
+
+    #[tokio::test]
+    async fn full_ends_at_the_last_view_message_not_a_trailing_bookkeeping_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let mut rows = std::fs::read_to_string(parent_file(dir.path())).unwrap();
+        rows.push_str(
+            r#"{"type":"custom","id":"s1","parentId":"a2","timestamp":"2026-01-01T00:00:05Z","customType":"note","data":{}}
+"#,
+        );
+        std::fs::write(&path, rows).unwrap();
+        let full = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("full fork");
+        assert_eq!(full.payload.parent_entry_id, "a2");
+        assert!(!full.reserved_ids.contains(&"s1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_native_archive_refuses_full_and_allows_a_window_after_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let rows = [
+            r#"{"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#.to_string(),
+            r#"{"type":"message","id":"u0","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"covered","timestamp":0}}"#.to_string(),
+            r#"{"type":"message","id":"a0","parentId":"u0","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#.to_string(),
+            r#"{"type":"compaction","id":"c0","parentId":"a0","timestamp":"2026-01-01T00:00:03Z","summary":"the story so far","firstKeptEntryId":"u1","tokensBefore":10,"contextArchive":{"version":1,"strategy":"standard","compactor":"c","creatorGeneration":"g","preparedLeaf":"a0","coveredEntryIds":["u0"],"representation":{"kind":"responses","provider":"openai","endpoint":"responses","model":"m","archive":"body"}}}"#.to_string(),
+            r#"{"type":"message","id":"u1","parentId":"c0","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"after","timestamp":0}}"#.to_string(),
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#.to_string(),
+        ];
+        std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+        let error = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity(&path),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("native archive"));
+        let after = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(1)),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("message fork after the archive");
+        assert_eq!(after.payload.first_kept_entry_id.as_deref(), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn a_window_on_a_tool_result_takes_the_call_and_says_it_widened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let rows = [
+            json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"run it","timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}],"stopReason":"toolUse","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"t0","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"done"}],"isError":false,"timestamp":0}}),
+            json!({"type":"message","id":"u2","parentId":"t0","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"next","timestamp":0}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        let plan = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(3)),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("tool window");
+        assert_eq!(plan.messages, Some(4));
+        assert_eq!(plan.payload.first_kept_entry_id.as_deref(), Some("a1"));
+        assert!(plan
+            .clamp
+            .as_deref()
+            .is_some_and(|text| text.contains("widened")));
+    }
+
+    #[tokio::test]
+    async fn context_none_plans_no_fork() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = parent_file(dir.path());
+        assert!(plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::None),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .is_none());
     }
 }

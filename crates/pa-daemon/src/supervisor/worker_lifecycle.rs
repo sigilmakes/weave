@@ -291,6 +291,7 @@ impl Supervisor {
             // respawned child keeps its provenance (its ledger
             // re-registers idempotently either way).
             "spawnedByRequestId",
+            "fork",
             "systemPrompt",
             "appendSystemPrompt",
             "skills",

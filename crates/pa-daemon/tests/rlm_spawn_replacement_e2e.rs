@@ -236,6 +236,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         model: None,
         thinking: None,
         spawned_by_request_id: None,
+        context: pa_core::session_engine::rlm_host::SpawnContext::default(),
     }
 }
 

@@ -67,7 +67,8 @@ fn print_mode_json_streams_ts_shaped_events() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(lines[0]["type"], "session");
-    assert_eq!(lines[0]["version"], 3);
+    // A fresh session opens at the current format version.
+    assert_eq!(lines[0]["version"], 4);
     assert!(lines[0]["timestamp"].is_string());
     assert_eq!(lines[0]["rlmDepth"], 0);
     let types: Vec<&str> = lines

@@ -262,7 +262,7 @@ async fn get_context_tree_breaks_own_usage_down_by_model() {
         })
     };
     let lines = [
-        json!({"type": "session", "version": 3, "id": "switched-0001", "timestamp": "2026-09-24T00:00:00.000Z", "cwd": "/tmp"}),
+        json!({"type": "session", "version": 4, "id": "switched-0001", "timestamp": "2026-09-24T00:00:00.000Z", "cwd": "/tmp"}),
         json!({"type": "model_change", "id": "m0", "parentId": null, "timestamp": "2026-09-24T00:00:00.100Z", "provider": "openai", "modelId": "gpt-5.6-sol"}),
         json!({"type": "message", "id": "e1", "parentId": "m0", "timestamp": "2026-09-24T00:00:01.000Z", "message": {"role": "user", "content": "audit the costs"}}),
         json!({"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-09-24T00:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "on it"}], "provider": "openai", "model": "gpt-5.6-sol", "stopReason": "stop", "usage": usage(100_000, 2000, 0, 0, 1200, (0.4, 0.04, 0.0, 0.0, 0.44))}}),
@@ -347,7 +347,7 @@ async fn get_context_tree_omits_the_breakdown_when_an_attribution_exceeds_its_bu
         })
     };
     let lines = [
-        json!({"type": "session", "version": 3, "id": "clamped-0001", "timestamp": "2026-09-25T00:00:00.000Z", "cwd": "/tmp"}),
+        json!({"type": "session", "version": 4, "id": "clamped-0001", "timestamp": "2026-09-25T00:00:00.000Z", "cwd": "/tmp"}),
         json!({"type": "model_change", "id": "m0", "parentId": null, "timestamp": "2026-09-25T00:00:00.100Z", "provider": "openai", "modelId": "gpt-5.6-sol"}),
         json!({"type": "message", "id": "e1", "parentId": "m0", "timestamp": "2026-09-25T00:00:01.000Z", "message": {"role": "user", "content": "audit the mix"}}),
         json!({"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-09-25T00:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "on it"}], "provider": "openai", "model": "gpt-5.6-sol", "stopReason": "stop", "usage": usage(1_000, 100, 1_100)}}),
@@ -406,7 +406,7 @@ async fn get_context_tree_keeps_the_breakdown_when_an_attribution_fits_its_bucke
         })
     };
     let lines = [
-        json!({"type": "session", "version": 3, "id": "fits-0001", "timestamp": "2026-09-25T00:00:00.000Z", "cwd": "/tmp"}),
+        json!({"type": "session", "version": 4, "id": "fits-0001", "timestamp": "2026-09-25T00:00:00.000Z", "cwd": "/tmp"}),
         json!({"type": "model_change", "id": "m0", "parentId": null, "timestamp": "2026-09-25T00:00:00.100Z", "provider": "openai", "modelId": "gpt-5.6-sol"}),
         json!({"type": "message", "id": "e1", "parentId": "m0", "timestamp": "2026-09-25T00:00:01.000Z", "message": {"role": "user", "content": "audit the mix"}}),
         json!({"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-09-25T00:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "on it"}], "provider": "openai", "model": "gpt-5.6-sol", "stopReason": "stop", "usage": usage(1_000, 100, 1_100)}}),
@@ -462,7 +462,7 @@ async fn get_context_tree_lists_persisted_children() {
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 },
     });
     let content = [
-        json!({"type": "session", "version": 3, "id": session_id, "timestamp": "2026-09-22T00:00:00.000Z", "cwd": "/tmp"}),
+        json!({"type": "session", "version": 4, "id": session_id, "timestamp": "2026-09-22T00:00:00.000Z", "cwd": "/tmp"}),
         json!({"type": "message", "id": "e1", "parentId": null, "timestamp": "2026-09-22T00:00:01.000Z", "message": {"role": "user", "content": "hi"}}),
         json!({"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-09-22T00:00:02.000Z", "message": {"role": "assistant", "content": [{ "type": "text", "text": "hello" }], "provider": "prime-inference", "model": "internal/glm-5.3-fast", "usage": usage}}),
     ]
@@ -485,7 +485,7 @@ async fn get_context_tree_lists_persisted_children() {
     let write_session = |dir: &std::path::Path, session: &str, stop: &str| {
         std::fs::create_dir_all(dir).unwrap();
         let mut lines = vec![
-            json!({"type": "session", "version": 3, "id": session, "timestamp": "2026-09-22T00:00:00.000Z", "cwd": "/tmp"}),
+            json!({"type": "session", "version": 4, "id": session, "timestamp": "2026-09-22T00:00:00.000Z", "cwd": "/tmp"}),
         ];
         lines.extend(write_child(stop));
         write_jsonl_fixture(

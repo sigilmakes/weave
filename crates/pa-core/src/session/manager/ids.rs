@@ -3,10 +3,13 @@
 
 use super::{HashMap, Path, PathBuf};
 
-pub(super) fn generate_id(existing: &HashMap<String, usize>) -> String {
+pub(super) fn generate_id(
+    existing: &HashMap<String, usize>,
+    reserved: &std::collections::HashSet<String>,
+) -> String {
     for _ in 0..100 {
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-        if !existing.contains_key(&id) {
+        if !existing.contains_key(&id) && !reserved.contains(&id) {
             return id;
         }
     }

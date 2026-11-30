@@ -1,8 +1,10 @@
 //! Session entry parsing, migration, context reconstruction, and tree.
 pub mod artifacts;
 pub mod discovery;
+pub mod fork;
 mod history;
 pub mod region;
+pub use history::{request_window, RequestWindow};
 pub(crate) use history::{walk_history, HistoryWalk};
 pub use pa_types::session_view::UsageDrift;
 pub mod manager;
@@ -24,7 +26,11 @@ use pa_types::session::{
 };
 
 /// Current on-disk session format version.
-pub const CURRENT_SESSION_VERSION: u32 = 3;
+pub const CURRENT_SESSION_VERSION: u32 = 4;
+
+/// The newest format every ordinary row fits. A row that only a later format
+/// can hold names that version explicitly.
+pub const BASE_SESSION_VERSION: u32 = 3;
 
 /// Why this build refuses a session log's declared format.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -45,7 +51,7 @@ pub enum HeaderGateError {
     /// manager's rows against the file's own rows, so the two formats must be
     /// the same one.
     #[error(
-        "session log is format v{version}; this build appends v{supported} and never rewrites an older log"
+        "session log is format v{version}; appending needs at least v{supported}, and this build never rewrites an older log"
     )]
     NotWritable { version: u32, supported: u32 },
     /// The row belongs to a newer format than the log it would be written to.
@@ -69,19 +75,24 @@ pub fn check_header(header: &SessionHeader) -> Result<u32, HeaderGateError> {
     Ok(version)
 }
 
-/// The writable gate: only a log at exactly this build's format may be
-/// resumed or copied into a new session, because both compare or re-label rows
-/// against a current-format file.
+/// The writable gate: a log at the v3 base or newer may be resumed or copied,
+/// because every row written into it is checked against its own version first.
+/// A v1/v2 log has no stable ids and stays read-only.
+///
+/// A v3 log never contains a v4-only row: every durable write goes through
+/// `SessionManager::persist_entry` or the log-tail funnel, and each checks
+/// `required_version` first. A new v4 payload in an ordinary kind must extend
+/// `required_version` at its write site.
 ///
 /// # Errors
 /// [`HeaderGateError::TooNew`] for a newer log, [`HeaderGateError::NotWritable`]
-/// for an older one.
+/// for a v1/v2 one.
 pub fn check_writable_header(header: &SessionHeader) -> Result<u32, HeaderGateError> {
     let version = check_header(header)?;
-    if version != CURRENT_SESSION_VERSION {
+    if version < BASE_SESSION_VERSION {
         return Err(HeaderGateError::NotWritable {
             version,
-            supported: CURRENT_SESSION_VERSION,
+            supported: BASE_SESSION_VERSION,
         });
     }
     Ok(version)
@@ -99,13 +110,14 @@ pub fn check_writable_header(header: &SessionHeader) -> Result<u32, HeaderGateEr
 #[must_use]
 pub fn required_version(entry: &FileEntry) -> u32 {
     match entry {
+        FileEntry::ContextFork { .. } => 4,
+        FileEntry::ContextEdit { payload, .. } if edit_requires_v4(payload) => 4,
         FileEntry::Header { .. }
         | FileEntry::Message { .. }
         | FileEntry::ThinkingLevelChange { .. }
         | FileEntry::ServiceTierChange { .. }
         | FileEntry::ModelChange { .. }
         | FileEntry::Compaction { .. }
-        | FileEntry::ContextEdit { .. }
         | FileEntry::BranchSummary { .. }
         | FileEntry::Custom { .. }
         | FileEntry::ChildUsageAttributed { .. }
@@ -113,7 +125,8 @@ pub fn required_version(entry: &FileEntry) -> u32 {
         | FileEntry::SessionInfo { .. }
         | FileEntry::SessionState { .. }
         | FileEntry::GitState { .. }
-        | FileEntry::CustomMessage { .. } => CURRENT_SESSION_VERSION,
+        | FileEntry::CustomMessage { .. }
+        | FileEntry::ContextEdit { .. } => BASE_SESSION_VERSION,
         FileEntry::Unknown { .. } => 0,
     }
 }
@@ -136,6 +149,21 @@ pub fn check_row_version(
         return Err(HeaderGateError::RowNeedsNewer { required, version });
     }
     Ok(())
+}
+
+/// Whether a context edit uses a v4-only form: the start anchor or the note.
+#[must_use]
+pub fn edit_requires_v4(payload: &pa_types::session::ContextEditEntry) -> bool {
+    payload.note.is_some()
+        || payload.changes.iter().any(|change| {
+            matches!(
+                change,
+                pa_types::session::ContextChange::Insert {
+                    after: pa_types::session::ContextAnchor::Start,
+                    ..
+                }
+            )
+        })
 }
 
 /// `custom` entry `customType` marking that this session has already drawn
@@ -262,6 +290,12 @@ pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
 /// Fold `child_usage_attributed` aggregates into their target assistant
 /// messages so replayed sessions see the same usage the live turn did.
 fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
+    // Rows before the newest fork came from the parent and were folded there;
+    // attributions about them must not be billed again in the child view.
+    let boundary = entries
+        .iter()
+        .rposition(|entry| matches!(entry, FileEntry::ContextFork { .. }))
+        .map_or(0, |index| index + 1);
     let mut assistant_index: HashMap<String, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if let FileEntry::Message {
@@ -275,7 +309,7 @@ fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
         }
     }
     let mut updates: Vec<(usize, pa_types::ai::Usage)> = Vec::new();
-    for entry in entries.iter() {
+    for entry in &entries[boundary..] {
         if let FileEntry::ChildUsageAttributed { payload, .. } = entry {
             if let Some(&target_index) =
                 Some(payload.target_id.as_str()).and_then(|id| assistant_index.get(id))
@@ -361,6 +395,7 @@ fn entry_base_mut(entry: &mut FileEntry) -> Option<&mut EntryBase> {
         | FileEntry::ModelChange { base, .. }
         | FileEntry::Compaction { base, .. }
         | FileEntry::ContextEdit { base, .. }
+        | FileEntry::ContextFork { base, .. }
         | FileEntry::BranchSummary { base, .. }
         | FileEntry::Custom { base, .. }
         | FileEntry::ChildUsageAttributed { base, .. }
@@ -536,6 +571,7 @@ mod context_tests {
         assert!(text.contains(&format!("reads up to v{current}")), "{text}");
 
         assert!(super::check_writable_header(&header_with(Some(current))).is_ok());
+        assert!(super::check_writable_header(&header_with(Some(3))).is_ok());
         assert!(super::check_writable_header(&header_with(Some(2))).is_err());
         assert!(super::check_writable_header(&header_with(None)).is_err());
     }
@@ -552,11 +588,11 @@ mod context_tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(
             super::required_version(&rows[0]),
-            super::CURRENT_SESSION_VERSION
+            super::BASE_SESSION_VERSION
         );
         assert_eq!(
             super::required_version(&rows[1]),
-            super::CURRENT_SESSION_VERSION
+            super::BASE_SESSION_VERSION
         );
         assert_eq!(
             super::required_version(&rows[2]),
@@ -632,6 +668,36 @@ mod context_tests {
 
     #[pa_test_scratch::pa_test]
     #[test]
+    fn child_usage_before_the_fork_does_not_bill_again() {
+        let content = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            r#"{"type":"session","id":"p","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+            assistant_json("a1", "null", "m", 100),
+            r#"{"type":"child_usage_attributed","id":"c1","parentId":"a1","timestamp":"2026-01-01T00:00:02Z","targetId":"a1","childUsage":{"input":50,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":50,"cost":{"input":50,"output":0,"cacheRead":0,"cacheWrite":0,"total":50}},"aggregateUsage":{"input":150,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":150,"cost":{"input":150,"output":0,"cacheRead":0,"cacheWrite":0,"total":150}}}"#,
+            r#"{"type":"context_fork","id":"f1","parentId":"c1","timestamp":"2026-01-01T00:00:03Z","parentSessionId":"p","parentEntryId":"a1","retention":"shared","by":"agent"}"#,
+            assistant_json("a2", "f1", "m", 20),
+            r#"{"type":"child_usage_attributed","id":"c2","parentId":"a2","timestamp":"2026-01-01T00:00:05Z","targetId":"a2","childUsage":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":10,"cost":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"total":10}},"aggregateUsage":{"input":30,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":30,"cost":{"input":30,"output":0,"cacheRead":0,"cacheWrite":0,"total":30}}}"#,
+        );
+        let entries = parse_session_entries(&content);
+        let usage = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id() == Some(id))
+                .and_then(|entry| match entry {
+                    pa_types::session::FileEntry::Message {
+                        message: AgentMessage::Assistant(assistant),
+                        ..
+                    } => Some(assistant.usage.clone()),
+                    _ => None,
+                })
+                .expect("assistant usage")
+        };
+        assert_eq!(usage("a1").input, 100);
+        assert_eq!(usage("a2").input, 30);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
     fn child_usage_attribution_folds_into_assistant() {
         let content = format!(
             r#"
@@ -651,6 +717,46 @@ mod context_tests {
             assert_eq!(assistant.usage.input, 100);
         } else {
             panic!("assistant entry missing");
+        }
+    }
+
+    #[test]
+    fn required_version_marks_v4_only_shapes() {
+        let parse = |value: serde_json::Value| -> pa_types::session::FileEntry {
+            serde_json::from_value(value).expect("entry")
+        };
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_fork", "id": "f1", "parentSessionId": "p", "parentEntryId": "a1"
+            }))),
+            4
+        );
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_edit", "id": "e1", "by": "agent",
+                "changes": [{"op": "insert", "text": "x", "after": "start"}]
+            }))),
+            4
+        );
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_edit", "id": "e1", "by": "agent", "changes": [], "note": "why"
+            }))),
+            4
+        );
+        for ordinary in [
+            serde_json::json!({"op": "insert", "text": "x"}),
+            serde_json::json!({"op": "insert", "text": "x", "after": -1}),
+            serde_json::json!({"op": "drop", "at": [12, 41]}),
+            serde_json::json!({"op": "replace", "at": 41, "text": "x"}),
+        ] {
+            assert_eq!(
+                super::required_version(&parse(serde_json::json!({
+                    "type": "context_edit", "id": "e1", "by": "agent",
+                    "changes": [ordinary]
+                }))),
+                3
+            );
         }
     }
 }
