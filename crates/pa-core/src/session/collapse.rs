@@ -452,9 +452,9 @@ mod tests {
         )
     }
 
-    fn native_compaction_row(id: &str, parent: &str, first_kept: &str) -> String {
+    fn native_compaction_row(id: &str, parent: &str, first_kept: &str, covered: &str) -> String {
         format!(
-            r#"{{"type":"compaction","id":"{id}","parentId":"{parent}","timestamp":"2024-01-01T00:00:05.000Z","summary":"the story so far","firstKeptEntryId":"{first_kept}","tokensBefore":1234,"contextArchive":{{"version":1,"strategy":"standard","compactor":"c","creatorGeneration":"g","preparedLeaf":"{parent}","coveredEntryIds":["u0"],"representation":{{"kind":"responses","provider":"openai","endpoint":"responses","model":"m","archive":"body"}}}}}}"#
+            r#"{{"type":"compaction","id":"{id}","parentId":"{parent}","timestamp":"2024-01-01T00:00:05.000Z","summary":"the story so far","firstKeptEntryId":"{first_kept}","tokensBefore":1234,"contextArchive":{{"version":1,"strategy":"standard","compactor":"c","creatorGeneration":"g","preparedLeaf":"{parent}","coveredEntryIds":{covered},"representation":{{"kind":"responses","provider":"openai","endpoint":"responses","model":"m","archive":"body"}}}}}}"#
         )
     }
 
@@ -947,7 +947,7 @@ mod tests {
             assistant_row("a0", "u0", r#"[{"type":"text","text":"ok"}]"#),
             user_row("u1", "a0", "two"),
             assistant_row("a1", "u1", r#"[{"type":"text","text":"ok"}]"#),
-            native_compaction_row("c0", "a1", "u1"),
+            native_compaction_row("c0", "a1", "u1", r#"["u0", "a0"]"#),
             user_row("u2", "c0", "three"),
             assistant_row("a2", "u2", r#"[{"type":"text","text":"ok"}]"#),
             user_row("u3", "a2", "four"),
@@ -958,10 +958,27 @@ mod tests {
             walk.entries[0].message.is_none(),
             "a native summary is view-only"
         );
+        let turns = super::super::history::turn_numbers(&walk.entries);
+        assert_eq!(
+            &turns[..3],
+            &[1, 2, 2],
+            "the summary owns turn 1 and the first kept turn opens turn 2"
+        );
         let refused = refusal(plan(&walk, &entries, &json!({"turn": 1, "text": "s"})));
         assert_eq!(refused.kind, "covers-archive");
         assert_eq!(refused.fix, Some(json!({"turns": [2, null]})));
+        let read = super::super::region::read(&walk, &entries, &json!({"turn": 1})).unwrap();
+        assert_eq!(
+            read["turns"].as_array().unwrap().len(),
+            1,
+            "turn 1 is the summary alone"
+        );
+        assert_eq!(read["turns"][0]["text"], "the story so far");
         let plan = plan(&walk, &entries, &json!({"turn": 2, "text": "s"})).unwrap();
-        assert_eq!(plan.turns, vec![[2, 2]], "a span after the summary works");
+        assert_eq!(
+            plan.turns,
+            vec![[2, 2]],
+            "the first turn after the archive collapses"
+        );
     }
 }

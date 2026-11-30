@@ -116,9 +116,10 @@ request figure the next call reports, and the inserted notes the edit kept:
   `no-gain`; so does a span that holds only notes.
 - **The archive stays compaction's.** A span that covers the summary the request
   replays refuses `covers-archive`, and its `fix` is the turns after the
-  summary: `{"turns": [first_turn_after_the_summary, last_addressable]}`. This
-  holds for a portable summary message and for a native archive's view-only
-  summary, which shares turn 1 with the first kept turn behind it.
+  summary: `{"turns": [first_turn_after_the_summary, last_addressable]}`. A
+  portable summary message and a native archive's view-only summary behave the
+  same way: the summary owns turn 1 by itself, and the first kept turn behind it
+  is turn 2.
 - **Pairing.** A pair that would have to reach into the turn being served cannot
   leave together, so the call refuses `pairing` with nothing written.
 - **Staleness.** A message appended between the snapshot and the write makes the
