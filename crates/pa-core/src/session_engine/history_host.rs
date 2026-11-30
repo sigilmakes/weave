@@ -54,6 +54,14 @@ pub fn register_history_handlers(
                 let runtime = bound_runtime(&weak)?;
                 let state = load(&runtime).await?;
                 let selector = selector_of(&payload.data);
+                if payload.data.get("changes").is_some() {
+                    return Ok(region::Refusal::new(
+                        "bad-selector",
+                        "read takes a selector and never writes; drop the `changes` key"
+                            .to_string(),
+                    )
+                    .value("read", &selector));
+                }
                 Ok(region::read(&state.walk, &state.entries, &selector)
                     .unwrap_or_else(|refusal| refusal.value("read", &selector)))
             })
@@ -68,14 +76,8 @@ pub fn register_history_handlers(
                 let runtime = bound_runtime(&weak)?;
                 let requests = upgrade(&weak)?;
                 let selector = selector_of(&payload.data);
-                if payload.data.get("changes").is_some() {
-                    return Ok(region::Refusal::new(
-                        "bad-selector",
-                        "a span edit computes its own changes from the selector; drop the `changes` list".to_string(),
-                    )
-                    .value("edit", &selector));
-                }
-                edit(&requests, &runtime, &selector).await
+                let changes = payload.data.get("changes").is_some();
+                edit(&requests, &runtime, &selector, changes).await
             })
         }),
     );
@@ -189,6 +191,7 @@ async fn edit(
     requests: &Arc<TurnBoundaryRequests>,
     runtime: &TurnBoundaryRuntime,
     selector: &Value,
+    changes: bool,
 ) -> anyhow::Result<Value> {
     for attempt in 0..2 {
         let (snapshot, head) = {
@@ -201,6 +204,16 @@ async fn edit(
             Ok(plan) => plan,
             Err(refusal) => return Ok(refusal.value("edit", selector)),
         };
+        if changes {
+            // The selector was valid, so name the one rule left: the edit
+            // computes its own changes.
+            return Ok(region::Refusal::new(
+                "bad-selector",
+                "a span edit computes its own changes from the selector; drop the `changes` list"
+                    .to_string(),
+            )
+            .value("edit", selector));
+        }
         let mut entry = plan.entry;
         if head.version < 4 {
             if starts_at_the_first_turn(&entry) {
@@ -657,6 +670,38 @@ mod tests {
             before,
             "a refusal writes nothing"
         );
+
+        let no_selector = handler(&handlers, "history.edit")(payload(json!({
+            "changes": [{"op": "drop", "at": "u1"}],
+        })))
+        .await
+        .unwrap();
+        assert_eq!(no_selector["ok"], false);
+        assert_eq!(no_selector["error"]["kind"], "bad-selector");
+        assert!(
+            no_selector["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exactly one key"),
+            "a payload with no selector hears the selector rule first: {no_selector}"
+        );
+
+        let confused_read = handler(&handlers, "history.read")(payload(json!({
+            "selector": {"turn": 1},
+            "changes": [],
+        })))
+        .await
+        .unwrap();
+        assert_eq!(confused_read["ok"], false);
+        assert_eq!(confused_read["error"]["kind"], "bad-selector");
+        assert!(
+            confused_read["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("never writes"),
+            "{confused_read}"
+        );
+
         let runtime = requests.bound().unwrap();
         assert_eq!(edit_rows(&*runtime.session.lock().await), 0);
     }
