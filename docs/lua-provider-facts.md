@@ -55,8 +55,8 @@ taken out of the entry; the rest are pure data, bounded by the fact budget.
 `validate_contribution_name(ContributionKind::Provider, &name)`
 (`crates/pa-core/src/plugins/names.rs:58`). For providers this is
 `validate_name(&name.replace('-', "_"))` — hyphens are replaced with
-underscores *before* validation, so `llama-swap` is legal and becomes
-`llama_swap` only for the purposes of the check; the stored fact name keeps the
+underscores *before* validation, so `local-openai` is legal and becomes
+`local_openai` only for the purposes of the check; the stored fact name keeps the
 original hyphenated string.
 
 The post-replacement name must:
@@ -71,8 +71,8 @@ name "..."`.
 The plugin *declaration* name in settings (the `plugins` map key) is stricter:
 `validate_plugin_name` (`names.rs`) does **not** replace hyphens, so the
 settings key must already be `[a-z0-9_]+` and must not be a reserved name or a
-Python keyword. Use `llama_swap` (or `llamaswap`) as the settings key even
-though the fact `name` may be `llama-swap`.
+Python keyword. Use `local_openai` as the settings key even though the fact
+`name` may be `local-openai`.
 
 ### 1.2 url
 
@@ -285,7 +285,7 @@ from the transport base URL by `CatalogFormat::discovery_url`
   suffix);
 - `Google` additionally appends `?pageSize=1000`.
 
-For the canonical llama-swap fact
+For a canonical keyless local OpenAI fact
 (`url = "http://127.0.0.1:8080/v1"`, `protocol = "openai"`, `auth = "none"`)
 this yields exactly `http://127.0.0.1:8080/v1/models`, format `OpenAi`.
 
@@ -424,7 +424,7 @@ If a fact must pin discovery to a non-derived URL, that is not currently
 expressible as a fact; it would require a new field read in
 `provider_config_from_fact`.
 
-## 6. Is this enough for llama-swap?
+## 6. Is this enough for a keyless local provider?
 
 The fact/discovery half is sufficient. A keyless openai fact with
 `url = "http://127.0.0.1:8080/v1"` and no `models`:
@@ -458,9 +458,9 @@ let Some(api_key) = api_key else {
 ```
 
 A keyless fact produces `ResolvedRequestAuth.api_key = None`
-(`registry.rs:711`), and `get_env_api_key("llama-swap")` is `None` (no env
+(`registry.rs:711`), and `get_env_api_key("local-openai")` is `None` (no env
 mapping for unknown providers, `crates/pa-ai/src/env_api_keys.rs:65`), so the
-guard fires with `No API key for provider: llama-swap` before the
+guard fires with `No API key for provider: local-openai` before the
 `sendAuthorization`-aware `run_stream` path is reached. `run_stream` itself
 already defaults the key to an empty string
 (`stream.rs:590-594`) and `build_headers` already drops the bearer header when
@@ -487,13 +487,13 @@ bearer header for such models. With the fix, the keyless openai fact routes
 
 ## 7. Minimal fact + settings + install
 
-`~/.weave/agent/plugins/llama-swap.lua`:
+`~/.weave/agent/plugins/local-openai.lua`:
 
 ```lua
 return {
   providers = {
     {
-      name = "llama-swap",
+      name = "local-openai",
       url = config.base_url or "http://127.0.0.1:8080/v1",
       protocol = "openai",
       auth = "none",
@@ -518,31 +518,32 @@ declaration names may not contain hyphens):
 ```json
 {
   "plugins": {
-    "llama_swap": {
+    "local_openai": {
       "enabled": true,
-      "path": "plugins/llama-swap.lua",
+      "path": "plugins/local-openai.lua",
       "config": { "base_url": "http://127.0.0.1:8080/v1" }
     }
   }
 }
 ```
 
-The example plugin reads these `config` keys: `base_url` (default
-`http://127.0.0.1:8080/v1`), `api_key` (empty means keyless), `contextWindow`
-and `maxTokens` for the discovered-model defaults, and
-`limits.contextWindow` / `limits.maxTokens` to cap projected metadata.
+The chunk reads `config.base_url` (default `http://127.0.0.1:8080/v1`). The
+`config` object is arbitrary data, so a fuller chunk can also read `api_key` (a
+non-empty value replaces the keyless `auth = "none"`), `contextWindow` and
+`maxTokens` for the discovered-model defaults, and `limits.contextWindow` /
+`limits.maxTokens` to cap projected metadata (see sections 1.6 and 1.7).
 
 Install:
 
-1. Write the Lua chunk to `~/.weave/agent/plugins/llama-swap.lua`.
+1. Write the Lua chunk to `~/.weave/agent/plugins/local-openai.lua`.
 2. Add the `plugins` entry above to `~/.weave/agent/settings.json`.
 3. Run `wv model list` (it builds a fresh registry and reads the facts), or
    restart the daemon so its startup refresh reloads the catalog. `/reload`
    reloads the session host; it does not rebuild the session-free fact catalog.
 
 Relative paths resolve against the agent directory
-(`crates/pa-core/src/plugins/source.rs` `read`), so `plugins/llama-swap.lua`
-resolves to `~/.weave/agent/plugins/llama-swap.lua`. `config.base_url` is the
+(`crates/pa-core/src/plugins/source.rs` `read`), so `plugins/local-openai.lua`
+resolves to `~/.weave/agent/plugins/local-openai.lua`. `config.base_url` is the
 plugin entry's `config` object (default `{}`), so the fact degrades to the
 `127.0.0.1:8080` default when the key is absent.
 
@@ -569,7 +570,7 @@ See section 1.3; it is the single source of truth for `protocol_route`.
 `a_fact_without_models_yields_an_openai_discovery_source_with_configured_defaults`,
 which builds an agent dir with a model-less keyless openai fact, runs
 `ModelRegistry::create_for_agent_dir` with the in-memory auth helper, calls the
-private `prepare_catalog(true)` path, and asserts the `llama-swap`
+private `prepare_catalog(true)` path, and asserts the `local-openai`
 `ResolvedSource` has url `http://127.0.0.1:8080/v1/models`, format `OpenAi`, and
 `UnknownModelPolicy::ConfiguredDefaults` carrying the 32768/8192 text-only
 non-reasoning default. No network.

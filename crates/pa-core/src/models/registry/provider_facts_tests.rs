@@ -167,7 +167,7 @@ fn a_fact_named_after_a_builtin_provider_is_rejected() {
 fn a_fact_without_models_yields_an_openai_discovery_source_with_configured_defaults() {
     let dir = agent_dir(
         r#"return {providers = {
-          {name = "llama-swap", url = "http://127.0.0.1:8080/v1", protocol = "openai",
+          {name = "local-openai", url = "http://127.0.0.1:8080/v1", protocol = "openai",
            auth = "none", defaults = {reasoning = false}}
         }}"#,
     );
@@ -176,7 +176,7 @@ fn a_fact_without_models_yields_an_openai_discovery_source_with_configured_defau
     let source = inputs
         .sources
         .iter()
-        .find(|source| source.id == "llama-swap")
+        .find(|source| source.id == "local-openai")
         .expect("the model-less fact produces a discovery source");
     assert_eq!(source.url, "http://127.0.0.1:8080/v1/models");
     assert_eq!(source.format, pa_models::CatalogFormat::OpenAi);
