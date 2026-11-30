@@ -544,10 +544,47 @@ impl<'de> Deserialize<'de> for ContextChange {
 pub struct ContextEditEntry {
     pub by: String,
     pub changes: Vec<ContextChange>,
-    /// Why the edit exists. Additive: a reader without this field applies the
-    /// changes and drops only the rationale.
+    /// What the edit did, as the writer measured it. Additive: a reader without
+    /// this field applies the changes and drops only the effect record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
+    pub note: Option<ContextEditNote>,
+}
+
+/// The verb an edit performed: a span replaced by text, a span dropped, or a
+/// note appended to the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextEditKind {
+    Collapse,
+    Drop,
+    Note,
+}
+
+/// What an edit's selectors pinned to: record ids, or a view position where an
+/// inserted row has no record identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextAnchorKind {
+    Ids,
+    Position,
+}
+
+/// The effect one recorded context edit had, measured against the pre-edit
+/// view. It names turns, not ids: an edit's selectors are already in `changes`,
+/// and the note is the durable record of what the caller meant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextEditNote {
+    pub kind: ContextEditKind,
+    /// Pre-edit turn bounds, after widening. Empty for an appended note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<u32>,
+    /// The named region was widened to whole turns so a tool pair moved whole.
+    #[serde(default)]
+    pub widened: bool,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub anchor_kind: ContextAnchorKind,
 }
 
 /// Who authored a context fork.
@@ -1364,12 +1401,35 @@ mod tests {
         assert_eq!(payload.note, None);
         let out = serde_json::to_string(&entry(without)).unwrap();
         assert!(!out.contains("note"), "{out}");
-        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[],"note":"why"}"#;
+        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[],"note":{"kind":"collapse","turns":[12,19],"widened":true,"tokensBefore":4182,"tokensAfter":310,"anchorKind":"ids"}}"#;
         let FileEntry::ContextEdit { payload, .. } = entry(with) else {
             panic!("expected a context edit entry");
         };
-        assert_eq!(payload.note.as_deref(), Some("why"));
+        assert_eq!(
+            payload.note,
+            Some(ContextEditNote {
+                kind: ContextEditKind::Collapse,
+                turns: vec![12, 19],
+                widened: true,
+                tokens_before: 4_182,
+                tokens_after: 310,
+                anchor_kind: ContextAnchorKind::Ids,
+            })
+        );
         assert_roundtrips(with);
+    }
+
+    #[test]
+    fn a_reader_that_does_not_model_the_note_still_applies_the_changes() {
+        let row = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[{"op":"drop","at":[1,3]}],"note":{"kind":"drop","turns":[1,2],"tokensBefore":400,"tokensAfter":0,"anchorKind":"position"},"future":true}"#;
+        let FileEntry::ContextEdit { payload, .. } = entry(row) else {
+            panic!("expected a context edit entry");
+        };
+        let note = payload.note.expect("the note it models");
+        assert_eq!(note.kind, ContextEditKind::Drop);
+        assert_eq!(note.anchor_kind, ContextAnchorKind::Position);
+        assert_eq!(note.turns, vec![1, 2]);
+        assert_eq!(payload.changes.len(), 1);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Session entry parsing, migration, context reconstruction, and tree.
 pub mod artifacts;
+pub mod collapse;
 pub mod discovery;
 pub mod fork;
 mod history;
@@ -111,7 +112,9 @@ pub fn check_writable_header(header: &SessionHeader) -> Result<u32, HeaderGateEr
 pub fn required_version(entry: &FileEntry) -> u32 {
     match entry {
         FileEntry::ContextFork { .. } => 4,
-        FileEntry::ContextEdit { payload, .. } if edit_requires_v4(payload) => 4,
+        FileEntry::ContextEdit { payload, .. } if edit_requires_v4(payload) => {
+            CURRENT_SESSION_VERSION
+        }
         FileEntry::Header { .. }
         | FileEntry::Message { .. }
         | FileEntry::ThinkingLevelChange { .. }
@@ -149,6 +152,16 @@ pub fn check_row_version(
         return Err(HeaderGateError::RowNeedsNewer { required, version });
     }
     Ok(())
+}
+
+/// The format a context edit needs, as the writer checks it before it appends.
+#[must_use]
+pub fn edit_version(payload: &pa_types::session::ContextEditEntry) -> u32 {
+    if edit_requires_v4(payload) {
+        CURRENT_SESSION_VERSION
+    } else {
+        BASE_SESSION_VERSION
+    }
 }
 
 /// Whether a context edit uses a v4-only form: the start anchor or the note.
@@ -740,7 +753,9 @@ mod context_tests {
         );
         assert_eq!(
             super::required_version(&parse(serde_json::json!({
-                "type": "context_edit", "id": "e1", "by": "agent", "changes": [], "note": "why"
+                "type": "context_edit", "id": "e1", "by": "agent", "changes": [],
+                "note": {"kind": "drop", "turns": [1, 2], "tokensBefore": 10,
+                         "tokensAfter": 0, "anchorKind": "ids"}
             }))),
             4
         );

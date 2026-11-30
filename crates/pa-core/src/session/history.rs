@@ -650,11 +650,16 @@ impl HistoryWalk {
                         ));
                     }
                     let after_position = self.resolve_anchor(&snapshot, after)?;
+                    // A row prepended at Start takes its turn and sequence from
+                    // the row it precedes, so it is never the newest.
+                    let neighbour = match after_position {
+                        Some(position) => snapshot.get(position),
+                        None => snapshot.first(),
+                    };
                     let entry = inserted_entry(
                         *role,
                         text,
-                        after_position,
-                        &snapshot,
+                        neighbour,
                         self.turn.max(1),
                         timestamp,
                         InsertedRef {
@@ -1044,13 +1049,11 @@ fn check_tool_calls(
 fn inserted_entry(
     role: ContextRole,
     text: &str,
-    anchor: Option<usize>,
-    snapshot: &[HistoryEntry],
+    neighbour: Option<&HistoryEntry>,
     fallback_turn: usize,
     timestamp: u64,
     inserted: InsertedRef,
 ) -> HistoryEntry {
-    let neighbour = anchor.and_then(|position| snapshot.get(position));
     let turn = neighbour.map_or(fallback_turn, |entry| entry.turn);
     let seq = neighbour.map_or(usize::MAX, |entry| entry.seq);
     let inserted = Some(inserted);
@@ -2856,7 +2859,7 @@ mod tests {
     #[pa_test_scratch::pa_test]
     #[test]
     fn a_position_recorded_over_a_hidden_row_names_the_same_row_on_replay() {
-        use crate::session::region;
+        use crate::session::collapse;
         let lines = [
             header(),
             user_row("u0", "", "m0"),
@@ -2870,14 +2873,14 @@ mod tests {
         let mut walk = walk_history(&entries, None);
         assert_eq!(walk.hidden.len(), 1, "the orphan result left the view");
 
-        let first = region::plan(
+        let first = collapse::plan(
             &walk,
             &entries,
             &serde_json::json!({"turn": 3, "text": "x".repeat(40)}),
         )
         .unwrap();
         walk.apply(&first.entry, 0).unwrap();
-        let second = region::plan(
+        let second = collapse::plan(
             &walk,
             &entries,
             &serde_json::json!({"turn": 3, "text": "y".repeat(20)}),

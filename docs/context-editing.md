@@ -82,3 +82,65 @@ match found, so `truncated` is true when more exist than the cap returns. Notes,
 rows an edit dropped, and assistant rows the tool-pair repair leaves out of the
 request are not searched. A search only reads: `history.edit` refuses a `query`
 selector, and the record is unchanged.
+
+## Collapse
+
+`history.edit` on a span is the collapse. The rows the span covers leave the
+request and `text` takes their place; there is no fourth verb, no `summary`
+field, and no dry run.
+
+```python
+await history.status()                      # largest[].selector names reclaimable turns
+await history.read({"turns": [12, 19]})     # what would leave
+await history.edit({"turns": [12, 19], "text": "…"})
+```
+
+The receipt names the pre-edit bounds after widening, both view sizes, the
+request figure the next call reports, and the inserted notes the edit kept:
+
+```python
+{"ok": True, "action": "replaced", "turns": [[12, 19]],
+ "before": {"entries": 42, "estimate": 94382},
+ "after": {"entries": 30, "estimate": 73900},
+ "used_after": 74120, "kept_notes": 0}
+```
+
+- **Whole turns.** A span widens outward to whole turns, and then across a tool
+  call and its result when a queued message split the pair between turns: one
+  side cannot leave without the other. The row's note records `widened: true`.
+- **Text lands at the anchor.** A span that starts at the view root inserts
+  before the first row (`after: "start"`); every other span inserts after the
+  row before it, never at the end of the view.
+- **`text=""` drops.** A rewrite that is not smaller than the span refuses
+  `no-gain`; so does a span that holds only notes.
+- **The archive stays compaction's.** A span that covers the summary the request
+  replays refuses `covers-archive`, and its `fix` is the turns after the
+  summary: `{"turns": [first_turn_after_the_summary, last_addressable]}`.
+- **Pairing.** A pair that would have to reach into the turn being served cannot
+  leave together, so the call refuses `pairing` with nothing written.
+- **Staleness.** A message appended between the snapshot and the write makes the
+  plan address a different view. The call re-plans once; a second change refuses
+  `stale` with nothing written.
+- **Pinning.** Every record-backed boundary is stored as an entry id. A boundary
+  row an earlier edit inserted has no id, so it is stored as a view position and
+  the note says `anchorKind: "position"`. An inserted note inside the span is
+  kept and counted in `kept_notes`.
+- **Turn numbers are derived.** They come from the view on every call and restart
+  at 1 behind an accepted compaction. A receipt names the pre-edit numbers,
+  never `HistoryEntry.turn`.
+
+`{"at_end": True, "text": "…"}` appends a note the request never carries.
+
+The effect is part of the row, so a reader does not have to replay the edit:
+
+```json
+"note": {"kind": "collapse", "turns": [12, 19], "widened": false,
+         "tokensBefore": 4182, "tokensAfter": 310, "anchorKind": "ids"}
+```
+
+`/tree` renders that as `[edit turns 12-19 · 4,182 → 310 · −3,872]`, and keeps
+`[context edit: N changes]` for a row written before notes existed.
+
+A collapse writes the v4 start anchor and the effect note. A session log still
+at v3 refuses that row at the writer, so the call answers `ok: false` with kind
+`refused`, names the session's format, and writes nothing.

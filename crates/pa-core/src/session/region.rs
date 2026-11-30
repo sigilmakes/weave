@@ -1,20 +1,16 @@
-//! The model-facing history surface: one selector vocabulary, one reading, and
-//! one write plan over [`HistoryWalk`].
+//! The model-facing history surface: one selector vocabulary over
+//! [`HistoryWalk`], one reading, one search, and one status.
 //!
 //! A selector is a one-key dict. `read` and `edit` share the same turn keys and
 //! the same turn numbering; `read` alone searches with `query`, and `edit`
-//! alone accepts `at_end` and `text`. Every refusal is a value: nothing here
-//! returns `Err` for a rule the caller broke, and a refusal never touches the
-//! record.
-
-use std::collections::{BTreeMap, HashSet};
+//! alone accepts `at_end` and `text`. An edit's write plan lives in
+//! [`super::collapse`]. Every refusal is a value: nothing here returns `Err`
+//! for a rule the caller broke, and a refusal never touches the record.
+use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use pa_types::session::{
-    AgentMessage, ContextAnchor, ContextChange, ContextEditEntry, ContextRange, ContextRangeEnd,
-    ContextRole, ContextSelector, ContextTarget, FileEntry,
-};
+use pa_types::session::{AgentMessage, FileEntry};
 
 use super::history::{result_ids, strands_row, HistoryEntry, HistoryWalk};
 
@@ -29,7 +25,7 @@ const FINDING_KEY: &str = "largest";
 
 /// Which call is asking, so a key outside that call's set is refused by name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Method {
+pub(crate) enum Method {
     Read,
     Edit,
 }
@@ -53,7 +49,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(kind: &'static str, message: String) -> Self {
+    pub(crate) fn new(kind: &'static str, message: String) -> Self {
         Self {
             kind,
             message,
@@ -61,7 +57,7 @@ impl Refusal {
         }
     }
 
-    fn fixing(mut self, fix: Value) -> Self {
+    pub(crate) fn fixing(mut self, fix: Value) -> Self {
         self.fix = Some(fix);
         self
     }
@@ -97,7 +93,7 @@ impl Refusal {
     }
 }
 
-fn bad_selector(message: String) -> Refusal {
+pub(crate) fn bad_selector(message: String) -> Refusal {
     Refusal::new("bad-selector", message)
 }
 
@@ -115,27 +111,9 @@ enum Selector {
     Query(String),
 }
 
-struct Region {
-    start: usize,
-    end: usize,
-    turns: (u32, u32),
-}
-
-impl Region {
-    fn selector(&self) -> Value {
-        if self.turns.0 == self.turns.1 {
-            json!({"turn": self.turns.0})
-        } else {
-            json!({"turns": [self.turns.0, self.turns.1]})
-        }
-    }
-}
-
-/// One edit the caller asked for, resolved against the view as it stands.
-pub struct Plan {
-    pub entry: ContextEditEntry,
-    pub action: &'static str,
-    pub selector: Value,
+pub(crate) struct Region {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// Turn numbers for the current view: turn 1 is its oldest turn, and a user
@@ -145,7 +123,7 @@ fn turn_numbers(walk: &HistoryWalk) -> Vec<u32> {
 }
 
 /// The newest turn is the one being served, so it is not addressable.
-fn newest_addressable(turns: &[u32]) -> Option<u32> {
+pub(crate) fn newest_addressable(turns: &[u32]) -> Option<u32> {
     turns
         .iter()
         .max()
@@ -262,16 +240,15 @@ fn labels(entries: &[FileEntry]) -> BTreeMap<String, String> {
 
 /// The view position of the summary the request replays, if it carries one.
 ///
-/// A portable summary is a real message and rewriting it would drop the archive
-/// it stands for, so it stays out of reach. A native archive's summary is a
-/// view-only entry with no message, and an edit that drops or replaces it
-/// clears the archive, so leaving it addressable is how that archive is
-/// cleared.
-fn summary_position(walk: &HistoryWalk) -> Option<usize> {
+/// A portable summary is a real message; a native archive's summary is a
+/// view-only entry with no message. Either way the entry carries the accepted
+/// archive row as its source, and rewriting it drops the archive it stands for,
+/// so it stays out of reach.
+pub(crate) fn summary_position(walk: &HistoryWalk) -> Option<usize> {
     let archive = walk.trace().archive_source?;
     walk.entries
         .iter()
-        .rposition(|entry| entry.source == Some(archive) && entry.message.is_some())
+        .rposition(|entry| entry.source == Some(archive))
 }
 
 fn region_of(
@@ -342,15 +319,11 @@ fn region_of(
         .rposition(|turn| *turn == last)
         .map(|position| position + 1)
         .ok_or_else(|| out_of_range(format!("no turn {last} is in the view"), Value::Null))?;
-    Ok(Region {
-        start,
-        end,
-        turns: (first, last),
-    })
+    Ok(Region { start, end })
 }
 
 /// Resolve one selector for an edit, turning a status finding into a refusal.
-fn select_for_edit(
+pub(crate) fn select_for_edit(
     walk: &HistoryWalk,
     entries: &[FileEntry],
     selector: &Value,
@@ -633,213 +606,10 @@ fn snippet(text: &str, hit: usize, width: usize) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Plan the one write a call asks for, pinned to the record's own ids.
-///
-/// # Errors
-///
-/// Returns a refusal for a bad selector, an unaddressable turn, a region that
-/// covers the summary the request replays, a region that separates a tool call
-/// from its result, a rewrite that does not gain, an empty append, or a row
-/// without a record identity.
-pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Result<Plan, Refusal> {
-    let text = match selector.get("text") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(text)) => text.as_str(),
-        Some(_) => return Err(bad_selector("text takes a string".to_string())),
-    };
-    let Some(region) = select_for_edit(walk, entries, selector)? else {
-        if text.is_empty() {
-            return Err(Refusal::new(
-                "empty-edit",
-                "at_end appends text; an empty note would write nothing".to_string(),
-            ));
-        }
-        return Ok(Plan {
-            entry: ContextEditEntry {
-                by: "agent".to_string(),
-                changes: vec![ContextChange::Insert {
-                    text: text.to_string(),
-                    role: ContextRole::Notes,
-                    after: ContextAnchor::Position(-1),
-                }],
-                note: None,
-            },
-            action: "appended",
-            selector: json!({"at_end": true}),
-        });
-    };
-    let turns = turn_numbers(walk);
-    if let Some(summary) = summary_position(walk) {
-        if (region.start..region.end).contains(&summary) {
-            let after = turns[summary] + 1;
-            let refusal = Refusal::new(
-                "covers-summary",
-                "the region covers the compaction summary the request replays; rewriting it would drop the archive it stands for".to_string(),
-            );
-            let addressable = newest_addressable(&turns);
-            return Err(match addressable {
-                Some(addressable) if after <= addressable => {
-                    refusal.fixing(json!({"turns": [after, addressable]}))
-                }
-                _ => refusal,
-            });
-        }
-    }
-    check_pairing(walk, &region, &turns)?;
-    let changes = if text.is_empty() {
-        vec![ContextChange::Drop {
-            at: drop_target(walk, &region, region.start),
-        }]
-    } else {
-        let region_tokens: u64 = walk.entries[region.start..region.end]
-            .iter()
-            .map(|entry| entry.tokens)
-            .sum();
-        let replacement_tokens = (text.chars().count() as u64).div_ceil(4);
-        if replacement_tokens >= region_tokens {
-            return Err(Refusal::new(
-                "no-gain",
-                format!(
-                    "the replacement is not smaller than the region: {replacement_tokens} tokens for {region_tokens}; a rewrite must free more than it adds"
-                ),
-            ));
-        }
-        if region.start == 0 {
-            let mut changes = vec![ContextChange::Replace {
-                at: pin(&walk.entries[0], 0),
-                text: text.to_string(),
-            }];
-            if region.end > 1 {
-                changes.push(ContextChange::Drop {
-                    at: drop_target(walk, &region, 1),
-                });
-            }
-            changes
-        } else {
-            vec![
-                ContextChange::Drop {
-                    at: drop_target(walk, &region, region.start),
-                },
-                ContextChange::Insert {
-                    text: text.to_string(),
-                    role: ContextRole::User,
-                    after: anchor(&walk.entries[region.start - 1], region.start - 1),
-                },
-            ]
-        }
-    };
-    let action = if text.is_empty() {
-        "dropped"
-    } else {
-        "replaced"
-    };
-    Ok(Plan {
-        entry: ContextEditEntry {
-            by: "agent".to_string(),
-            changes,
-            note: None,
-        },
-        action,
-        selector: region.selector(),
-    })
-}
-
-/// A tool call and its result must leave the view together, in either order.
-fn check_pairing(walk: &HistoryWalk, region: &Region, turns: &[u32]) -> Result<(), Refusal> {
-    let inside = |position: usize| (region.start..region.end).contains(&position);
-    let mut calls_inside: HashSet<&str> = HashSet::new();
-    let mut calls_outside: Vec<(&str, u32)> = Vec::new();
-    for (position, entry) in walk.entries.iter().enumerate() {
-        let Some(AgentMessage::Assistant(assistant)) = &entry.message else {
-            continue;
-        };
-        for block in &assistant.content {
-            let pa_types::ai::AssistantContentBlock::ToolCall(call) = block else {
-                continue;
-            };
-            if inside(position) {
-                calls_inside.insert(call.id.as_str());
-            } else {
-                calls_outside.push((call.id.as_str(), turns[position]));
-            }
-        }
-    }
-    let mut widened_end = region.turns.1;
-    let mut widened_start = region.turns.0;
-    for (position, entry) in walk.entries.iter().enumerate() {
-        let Some(AgentMessage::ToolResult(result)) = &entry.message else {
-            continue;
-        };
-        if !inside(position) {
-            if calls_inside.contains(result.tool_call_id.as_str()) {
-                widened_end = widened_end.max(turns[position]);
-            }
-            continue;
-        }
-        if let Some((_, call_turn)) = calls_outside
-            .iter()
-            .find(|(id, _)| *id == result.tool_call_id.as_str())
-        {
-            widened_start = widened_start.min(*call_turn);
-        }
-    }
-    if widened_start == region.turns.0 && widened_end == region.turns.1 {
-        return Ok(());
-    }
-    let refusal = Refusal::new(
-        "pairing",
-        "the region separates a tool call from its result; one side would survive without the other and the provider would refuse every later request".to_string(),
-    );
-    match newest_addressable(turns) {
-        Some(addressable) if widened_end <= addressable => {
-            let selector = if widened_start == widened_end {
-                json!({"turn": widened_start})
-            } else {
-                json!({"turns": [widened_start, widened_end]})
-            };
-            Err(refusal.fixing(selector))
-        }
-        _ => Err(refusal),
-    }
-}
-
-fn drop_target(walk: &HistoryWalk, region: &Region, from: usize) -> ContextTarget {
-    ContextTarget::Range(ContextRange {
-        start: range_end(&walk.entries[from], from),
-        end: match walk.entries.get(region.end) {
-            None => ContextRangeEnd::PathBound,
-            Some(entry) => range_end(entry, region.end),
-        },
-    })
-}
-
-/// A row an earlier edit inserted has no record id, so it is named by position.
-/// Such a row is never inside a retained or borrowed prefix, which is what
-/// makes a view position as durable as an id for it.
-fn pin(entry: &HistoryEntry, position: usize) -> ContextSelector {
-    match entry.id.clone() {
-        Some(id) => ContextSelector::EntryId(id),
-        None => ContextSelector::Position(position as i64),
-    }
-}
-
-fn range_end(entry: &HistoryEntry, position: usize) -> ContextRangeEnd {
-    match entry.id.clone() {
-        Some(id) => ContextRangeEnd::EntryId(id),
-        None => ContextRangeEnd::Position(position as i64),
-    }
-}
-
-fn anchor(entry: &HistoryEntry, position: usize) -> ContextAnchor {
-    match entry.id.clone() {
-        Some(id) => ContextAnchor::EntryId(id),
-        None => ContextAnchor::Position(position as i64),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::collapse;
     use crate::session::{parse_session_entries, walk_history};
 
     fn header() -> String {
@@ -878,12 +648,6 @@ mod tests {
         };
         format!(
             r#"{{"type":"label","id":"{id}","parentId":"{parent}","timestamp":"2024-01-01T00:00:03.000Z","targetId":"{target}","label":{label}}}"#
-        )
-    }
-
-    fn compaction_row(id: &str, parent: &str) -> String {
-        format!(
-            r#"{{"type":"compaction","id":"{id}","parentId":"{parent}","timestamp":"2024-01-01T00:00:05.000Z","summary":"the story so far","firstKeptEntryId":"{parent}","tokensBefore":1234}}"#
         )
     }
 
@@ -986,13 +750,6 @@ mod tests {
         assert_eq!(unknown.kind, "bad-selector");
         assert!(!unknown.message.contains("at_end"), "{}", unknown.message);
 
-        let unknown = refusal(plan(&walk, &entries, &json!({"span": 2})));
-        assert!(
-            unknown.message.contains("at_end"),
-            "an edit refusal names the key it does take: {}",
-            unknown.message
-        );
-
         let weighted = view(&[
             header(),
             user_row("u0", "", "small"),
@@ -1085,146 +842,18 @@ mod tests {
     }
 
     #[test]
-    fn a_region_is_recorded_as_ids_not_positions() {
-        let (entries, walk) = padded(5);
-        let plan = plan(&walk, &entries, &json!({"turns": [2, 3], "text": "tiny"})).unwrap();
-        assert_eq!(plan.action, "replaced");
-        assert_eq!(plan.selector, json!({"turns": [2, 3]}));
-        let drop = &plan.entry.changes[0];
-        let insert = &plan.entry.changes[1];
-        assert!(
-            matches!(
-                drop,
-                ContextChange::Drop {
-                    at: ContextTarget::Range(ContextRange {
-                        start: ContextRangeEnd::EntryId(start),
-                        end: ContextRangeEnd::EntryId(end),
-                    })
-                } if start == "u1" && end == "u3"
-            ),
-            "{drop:?}"
-        );
-        assert!(
-            matches!(
-                insert,
-                ContextChange::Insert {
-                    after: ContextAnchor::EntryId(anchor),
-                    role: ContextRole::User,
-                    ..
-                } if anchor == "u0"
-            ),
-            "{insert:?}"
-        );
-    }
-
-    #[test]
-    fn a_drop_keeps_the_view_smaller_and_never_names_a_position() {
-        let (entries, mut walk) = padded(4);
-        let before = size(&walk);
-        let plan = plan(&walk, &entries, &json!({"turn": 2})).unwrap();
-        assert_eq!(plan.action, "dropped");
-        let counts = walk.apply(&plan.entry, 0).unwrap();
-        assert_eq!(counts.counts.dropped, 1);
-        assert_eq!(walk.entries.len(), 3);
-        let after = size(&walk);
-        assert_eq!(after["entries"], 3);
-        assert!(after["estimate"].as_u64() < before["estimate"].as_u64());
-    }
-
-    #[test]
-    fn the_first_turn_is_replaced_so_no_rows_are_misplaced() {
-        let (entries, mut walk) = padded(4);
-        let plan = plan(&walk, &entries, &json!({"turn": 1, "text": "tiny"})).unwrap();
-        assert_eq!(plan.action, "replaced");
-        assert!(matches!(
-            plan.entry.changes[0],
-            ContextChange::Replace {
-                at: ContextSelector::EntryId(ref id),
-                ..
-            } if id == "u0"
-        ));
-        walk.apply(&plan.entry, 0).unwrap();
-        assert_eq!(walk.entries[0].text, "tiny");
-        assert!(walk.entries[1].text.starts_with("m1"));
-    }
-
-    #[test]
-    fn at_end_appends_a_note_the_request_never_carries() {
-        let (entries, mut walk) = padded(4);
-        let sent = walk.messages().len();
-        let plan = plan(
-            &walk,
-            &entries,
-            &json!({"at_end": true, "text": "STATE: x"}),
-        )
-        .unwrap();
-        assert_eq!(plan.action, "appended");
-        assert_eq!(plan.selector, json!({"at_end": true}));
-        walk.apply(&plan.entry, 0).unwrap();
-        assert_eq!(walk.entries.len(), 5);
-        assert_eq!(walk.entries[4].role, ContextRole::Notes);
-        assert_eq!(walk.messages().len(), sent, "a note is never sent");
-    }
-
-    #[test]
-    fn an_empty_append_and_a_rewrite_that_adds_both_refuse() {
-        let (entries, walk) = padded(4);
-        let empty = refusal(plan(&walk, &entries, &json!({"at_end": true})));
-        assert_eq!(empty.kind, "empty-edit");
-
-        let text = "x".repeat(4_000);
-        let gain = refusal(plan(&walk, &entries, &json!({"turn": 1, "text": text})));
-        assert_eq!(gain.kind, "no-gain");
-        assert!(gain.message.contains("tokens"), "{}", gain.message);
-    }
-
-    #[test]
-    fn a_region_covering_the_compaction_summary_refuses_with_a_usable_fix() {
-        let lines = vec![
-            header(),
-            user_row("u0", "", "old"),
-            user_row("u1", "u0", "kept"),
-            compaction_row("c0", "u1"),
-            user_row("u2", "c0", "after"),
-        ];
-        let (entries, walk) = view(&lines);
-        let covered = refusal(plan(&walk, &entries, &json!({"turns": [1, 2]})));
-        assert_eq!(covered.kind, "covers-summary");
-        let fix = covered.fix.expect("a fix");
-        assert_eq!(fix, json!({"turns": [2, 2]}));
-        let plan = plan(&walk, &entries, &json!({"turns": [2, 2]})).expect("the fix works");
-        assert_eq!(plan.action, "dropped");
-    }
-
-    #[test]
-    fn a_region_that_strands_a_tool_result_refuses_with_a_wider_region() {
-        let call = r#"[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}]"#;
-        let result = r#"{"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"done"}],"isError":false,"timestamp":4}"#;
-        let lines = vec![
-            header(),
-            user_row("u0", "", "run it"),
-            assistant_row("a0", "u0", call),
-            user_row("u1", "a0", "next"),
-            row("t0", "u1", result),
-            user_row("u2", "t0", "after"),
-        ];
-        let (entries, walk) = view(&lines);
-        let stranded = refusal(plan(&walk, &entries, &json!({"turn": 1})));
-        assert_eq!(stranded.kind, "pairing");
-        assert_eq!(stranded.fix, Some(json!({"turns": [1, 2]})));
-        let fix = stranded.fix.unwrap();
-        let plan = plan(&walk, &entries, &fix).expect("the widened region works");
-        assert_eq!(plan.action, "dropped");
-    }
-
-    #[test]
     fn status_counts_sent_entries_and_reports_the_biggest_settled_ones() {
         let mut lines = vec![header()];
         lines.push(user_row("u0", "", &"x".repeat(4_000)));
         lines.push(user_row("u1", "u0", "small"));
         lines.push(user_row("u2", "u1", &"y".repeat(400)));
         let (entries, mut walk) = view(&lines);
-        let plan = plan(&walk, &entries, &json!({"at_end": true, "text": "STATE"})).unwrap();
+        let plan = crate::session::collapse::plan(
+            &walk,
+            &entries,
+            &json!({"at_end": true, "text": "STATE"}),
+        )
+        .unwrap();
         walk.apply(&plan.entry, 0).unwrap();
 
         let status = super::status(&walk, Some(200_000), Some(1_234));
@@ -1258,116 +887,16 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_leaves_the_view_untouched_and_the_next_call_works() {
-        let (entries, mut walk) = padded(4);
-        let texts: Vec<String> = walk
-            .entries
-            .iter()
-            .map(|entry| entry.text.clone())
-            .collect();
-        let refusal = plan(
-            &walk,
-            &entries,
-            &json!({"turn": 2, "text": "z".repeat(2_000)}),
-        )
-        .err()
-        .expect("no gain");
-        assert_eq!(refusal.kind, "no-gain");
-        assert_eq!(
-            walk.entries
-                .iter()
-                .map(|entry| entry.text.clone())
-                .collect::<Vec<_>>(),
-            texts,
-            "a refusal plans nothing, so nothing changed"
-        );
-
-        let plan = plan(&walk, &entries, &json!({"turn": 2, "text": "z"})).unwrap();
-        walk.apply(&plan.entry, 0).unwrap();
-        assert_eq!(walk.entries[1].text, "z");
-    }
-    #[test]
-    fn a_replaced_turn_is_named_by_position_and_rewritten_again() {
-        let (entries, mut walk) = padded(4);
-        let first = plan(
-            &walk,
-            &entries,
-            &json!({"turn": 2, "text": "a".repeat(120)}),
-        )
-        .unwrap();
-        walk.apply(&first.entry, 0).unwrap();
-        assert!(
-            walk.entries[1].id.is_none(),
-            "the row is inserted, not recorded"
-        );
-
-        let again = plan(&walk, &entries, &json!({"turn": 2, "text": "b".repeat(40)})).unwrap();
-        assert_eq!(again.action, "replaced");
-        assert!(
-            matches!(
-                again.entry.changes[0],
-                ContextChange::Drop {
-                    at: ContextTarget::Range(ContextRange {
-                        start: ContextRangeEnd::Position(1),
-                        end: ContextRangeEnd::EntryId(ref id),
-                    }),
-                } if id == "u2"
-            ),
-            "{:?}",
-            again.entry.changes
-        );
-        walk.apply(&again.entry, 0).unwrap();
-        assert_eq!(walk.entries[1].text, "b".repeat(40));
-        assert_eq!(walk.entries.len(), 4);
-    }
-
-    #[test]
-    fn a_replaced_turn_can_be_covered_by_a_span_drop() {
-        let (entries, mut walk) = padded(4);
-        let first = plan(
-            &walk,
-            &entries,
-            &json!({"turn": 2, "text": "a".repeat(120)}),
-        )
-        .unwrap();
-        walk.apply(&first.entry, 0).unwrap();
-
-        let span = plan(&walk, &entries, &json!({"turns": [2, 3]})).unwrap();
-        assert_eq!(span.action, "dropped");
-        assert!(
-            matches!(
-                span.entry.changes[0],
-                ContextChange::Drop {
-                    at: ContextTarget::Range(ContextRange {
-                        start: ContextRangeEnd::Position(1),
-                        ..
-                    }),
-                }
-            ),
-            "{:?}",
-            span.entry.changes
-        );
-        walk.apply(&span.entry, 0).unwrap();
-        assert_eq!(walk.entries.len(), 2);
-        assert_eq!(walk.entries[0].text, format!("m0{}", "x".repeat(200)));
-        assert_eq!(walk.entries[1].text, format!("m3{}", "x".repeat(200)));
-        assert_eq!(
-            walk.hidden.len(),
-            3,
-            "the replaced row and both dropped rows"
-        );
-    }
-
-    #[test]
     fn status_reports_what_the_view_does_not_send() {
         let (entries, mut walk) = padded(4);
-        let plan = plan(&walk, &entries, &json!({"turn": 2})).unwrap();
+        let plan = crate::session::collapse::plan(&walk, &entries, &json!({"turn": 2})).unwrap();
         walk.apply(&plan.entry, 0).unwrap();
         let status = status(&walk, Some(1000), Some(500));
         assert_eq!(status["hidden"], 1);
         assert!(status["hidden_estimate"].as_u64().unwrap() > 0);
         assert_eq!(status["unpaired_calls"], 0);
     }
+
     fn lines_of(texts: &[&str]) -> Vec<String> {
         let mut lines = vec![header()];
         for (index, text) in texts.iter().enumerate() {
@@ -1418,7 +947,7 @@ mod tests {
     #[test]
     fn a_query_searches_only_the_rows_the_request_carries() {
         let (entries, mut walk) = view(&lines_of(&["needle in a turn", "plain", "plain again"]));
-        let note = plan(
+        let note = collapse::plan(
             &walk,
             &entries,
             &json!({"at_end": true, "text": "needle in a note"}),
@@ -1428,7 +957,7 @@ mod tests {
         let found = read(&walk, &entries, &json!({"query": "needle"})).unwrap();
         assert_eq!(found["count"], 1, "a note is never searched");
 
-        let drop = plan(&walk, &entries, &json!({"turn": 1})).unwrap();
+        let drop = collapse::plan(&walk, &entries, &json!({"turn": 1})).unwrap();
         walk.apply(&drop.entry, 0).unwrap();
         let gone = read(&walk, &entries, &json!({"query": "needle"})).unwrap();
         assert_eq!(gone["count"], 0, "a dropped row is not searched");
@@ -1461,7 +990,7 @@ mod tests {
     #[test]
     fn a_query_finds_text_an_edit_inserted() {
         let (entries, mut walk) = padded(4);
-        let plan = plan(
+        let plan = collapse::plan(
             &walk,
             &entries,
             &json!({"turn": 2, "text": "review: 28 frames"}),
@@ -1486,7 +1015,7 @@ mod tests {
         assert_eq!(not_a_string.kind, "bad-selector");
         let two = refusal(read(&walk, &entries, &json!({"query": "x", "turn": 1})));
         assert!(two.message.contains("exactly one"), "{}", two.message);
-        let edit = refusal(plan(&walk, &entries, &json!({"query": "x"})));
+        let edit = refusal(collapse::plan(&walk, &entries, &json!({"query": "x"})));
         assert_eq!(edit.kind, "bad-selector");
         assert!(
             edit.message.contains("query is a read selector"),

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
-use crate::session::{region, walk_history, HistoryWalk};
+use crate::session::{collapse, region, walk_history, HistoryWalk};
 use pa_types::session::FileEntry;
 
 use super::turn_boundary::{TurnBoundaryRequests, TurnBoundaryRuntime};
@@ -175,27 +175,34 @@ fn selector_of(data: &Value) -> Value {
 
 /// One write, planned against the view as it stands and recorded under the ids
 /// it names. A message appended between the snapshot and the append makes the
-/// plan address a different view, so it is re-planned exactly once.
+/// plan address a different view, so it is re-planned exactly once; a second
+/// change refuses with nothing written.
 async fn edit(
     requests: &Arc<TurnBoundaryRequests>,
     runtime: &TurnBoundaryRuntime,
     selector: &Value,
 ) -> anyhow::Result<Value> {
     for attempt in 0..2 {
-        let (snapshot, leaf, retained) = {
+        let (snapshot, head) = {
             let session = runtime.session.lock().await;
-            (
-                session.history_snapshot(),
-                session.get_leaf_id().map(str::to_owned),
-                session.retained_entries().len(),
-            )
+            (session.history_snapshot(), record_head(&session))
         };
         let entries: Vec<FileEntry> = snapshot.await?;
-        let mut walk = walk_history(&entries, leaf.as_deref());
-        let plan = match region::plan(&walk, &entries, selector) {
+        let mut walk = walk_history(&entries, head.leaf.as_deref());
+        let plan = match collapse::plan(&walk, &entries, selector) {
             Ok(plan) => plan,
             Err(refusal) => return Ok(refusal.value("edit", selector)),
         };
+        if crate::session::edit_version(&plan.entry) > head.version {
+            return Ok(region::Refusal::new(
+                "refused",
+                format!(
+                    "this session's log is format v{}; the edit records a v4 row (a start anchor or an effect note), so nothing was written",
+                    head.version
+                ),
+            )
+            .value("edit", selector));
+        }
         let before = region::size(&walk);
         if let Err(message) = walk.apply(&plan.entry, now_millis()) {
             return Ok(region::Refusal::refused(message).value("edit", selector));
@@ -203,10 +210,9 @@ async fn edit(
         let after = region::size(&walk);
         let written = {
             let mut session = runtime.session.lock().await;
-            let unchanged = session.get_leaf_id().map(str::to_owned) == leaf
-                && session.retained_entries().len() == retained;
+            let unchanged = record_head(&session) == head;
             if unchanged {
-                session.append_context_edit(plan.entry)?;
+                session.append_context_edit(plan.entry.clone())?;
             }
             unchanged
         };
@@ -217,15 +223,54 @@ async fn edit(
             return Ok(region::Refusal::stale().value("edit", selector));
         }
         requests.mark_refresh();
+        let used_after = requests
+            .assemble_live_view()
+            .await
+            .ok()
+            .map(|live| live.tokens);
+        let turns: Vec<Value> = plan
+            .turns
+            .iter()
+            .map(|[first, last]| json!([first, last]))
+            .collect();
         return Ok(json!({
             "ok": true,
             "action": plan.action,
-            "selector": plan.selector,
+            "turns": turns,
             "before": before,
             "after": after,
+            "used_after": used_after,
+            "kept_notes": plan.kept_notes,
         }));
     }
     Ok(region::Refusal::stale().value("edit", selector))
+}
+
+/// What the edit's plan was resolved against: the leaf, the row count, the
+/// last row id, and the log's format. Any change makes the plan address a view
+/// that no longer exists.
+#[derive(Debug, PartialEq, Eq)]
+struct RecordHead {
+    leaf: Option<String>,
+    retained: usize,
+    last: Option<String>,
+    version: u32,
+}
+
+fn record_head(session: &crate::session::manager::SessionManager) -> RecordHead {
+    let retained = session.retained_entries();
+    RecordHead {
+        leaf: session.get_leaf_id().map(str::to_owned),
+        retained: retained.len(),
+        last: retained
+            .last()
+            .and_then(|entry| entry.id())
+            .map(str::to_owned),
+        version: session
+            .get_header()
+            .and_then(|header| header.version)
+            .unwrap_or(1),
+    }
 }
 
 fn now_millis() -> u64 {
@@ -562,7 +607,16 @@ mod tests {
         .unwrap();
         assert_eq!(written["ok"], true);
         assert_eq!(written["action"], "replaced");
-        assert_eq!(written["selector"], json!({"turns": [1, 3]}));
+        assert_eq!(written["turns"], json!([[1, 3]]));
+        assert_eq!(written["kept_notes"], 0);
+        assert!(
+            written["used_after"].as_u64().is_some(),
+            "the receipt reports the assembled figure"
+        );
+        let status = handler(&handlers, "history.status")(payload(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status["used"], written["used_after"]);
         assert_eq!(written["before"]["entries"], 10);
         assert_eq!(written["after"]["entries"], 8);
         assert!(
@@ -648,7 +702,7 @@ mod tests {
         .unwrap();
         assert_eq!(written["ok"], true);
         assert_eq!(written["action"], "appended");
-        assert_eq!(written["selector"], json!({"at_end": true}));
+        assert_eq!(written["turns"], json!([]));
 
         let runtime = requests.bound().unwrap();
         let session = runtime.session.lock().await;
@@ -673,6 +727,63 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn v3_session() -> (tempfile::TempDir, SessionManager, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = dir.path().join("v3.jsonl");
+        let first = format!("m0{}", "x".repeat(200));
+        let rows = [
+            r#"{"type":"session","id":"v3","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#.to_string(),
+            format!(r#"{{"type":"message","id":"u0","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{{"role":"user","content":"{first}","timestamp":0}}}}"#),
+            r#"{"type":"message","id":"u1","parentId":"u0","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":"m1","timestamp":0}}"#.to_string(),
+            r#"{"type":"message","id":"u2","parentId":"u1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"m2","timestamp":0}}"#.to_string(),
+        ];
+        std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+        let session = SessionManager::open(dir.path(), &sessions, &path).unwrap();
+        (dir, session, path)
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_v3_log_refuses_the_v4_write_as_a_value_and_keeps_the_file() {
+        let (_dir, session, file) = v3_session();
+        let before = std::fs::read(&file).unwrap();
+        let (_requests, handlers, _session, _tmp) = registered(session);
+        let refused = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turn": 1, "text": "s"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["kind"], "refused");
+        assert_eq!(refused["error"]["method"], "edit");
+        assert!(
+            refused["error"]["message"].as_str().unwrap().contains("v3"),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "a refused write leaves the log byte-identical"
+        );
+    }
+
+    #[test]
+    fn a_head_that_moved_is_not_the_head_the_plan_saw() {
+        let (_dir, mut session, _file) = session_with(4);
+        let head = record_head(&session);
+        session
+            .append_message(AgentMessage::User(UserMessage {
+                content: UserContent::Text("later".to_string()),
+                timestamp: 0,
+                rest: pa_types::JsonMap::new(),
+            }))
+            .unwrap();
+        assert_ne!(record_head(&session), head);
+        assert_eq!(record_head(&session).last.as_deref(), session.get_leaf_id());
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ Three coroutines, three jobs, and every call is one host round trip.
   ``count`` is every match found, so ``truncated`` says more exist than were
   returned. Notes, dropped rows, and assistant rows the request leaves out are
   not searched, and a search writes nothing.
-* ``edit(selector, text="")``: replace the region with ``text``; empty text
+* ``edit(selector, text="")``: replace the span with ``text``; empty text
   drops it; ``{"at_end": True}`` appends a note the model never reads.
 
 A selector is a one-key dict: ``{"turn": 12}``, ``{"turns": [12, 19]}``,
@@ -28,7 +28,9 @@ turn of the current request, and the newest turn is the one being served, so no
 call rewrites it.
 
 ``edit`` answers with ``action`` (``replaced``, ``dropped``, or ``appended``),
-the resolved ``selector``, and the view's ``before`` and ``after`` size. A
+``turns``, the pre-edit turn bounds it edited after widening, the view's
+``before`` and ``after`` size, ``used_after``, the request figure the next
+status reports, and ``kept_notes``, inserted notes the edit left in place. A
 refusal is data too: ``{"ok": False, "error": {"kind", "method", "selector",
 "message", "fix"}}``, where ``fix``, when present, is a selector the same call
 accepts. A refusal writes nothing.

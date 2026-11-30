@@ -157,6 +157,48 @@ fn format_tool_call(theme: &Theme, name: &str, arguments: &Value) -> Line {
     vec![theme.fg_span(ThemeColor::Muted, text)]
 }
 
+/// One line for a context edit: what it did to the view when the row records
+/// it, and the change count for a row written before notes existed.
+fn context_edit_line(payload: &pa_types::session::ContextEditEntry) -> String {
+    let Some(note) = &payload.note else {
+        return format!("[context edit: {} changes]", payload.changes.len());
+    };
+    match note.kind {
+        pa_types::session::ContextEditKind::Note => {
+            format!(
+                "[edit note \u{00b7} {} tokens]",
+                thousands(note.tokens_after)
+            )
+        }
+        pa_types::session::ContextEditKind::Collapse | pa_types::session::ContextEditKind::Drop => {
+            let turns = match note.turns.as_slice() {
+                [first, last] if first != last => format!("turns {first}-{last}"),
+                [turn, ..] => format!("turn {turn}"),
+                [] => "no turns".to_string(),
+            };
+            let freed = note.tokens_before.saturating_sub(note.tokens_after);
+            format!(
+                "[edit {turns} \u{00b7} {} \u{2192} {} \u{00b7} \u{2212}{}]",
+                thousands(note.tokens_before),
+                thousands(note.tokens_after),
+                thousands(freed)
+            )
+        }
+    }
+}
+
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// The flat row's content spans (TS `getEntryDisplayText`).
 pub fn entry_display_text<S: std::hash::BuildHasher + Default>(
     theme: &Theme,
@@ -243,10 +285,9 @@ pub fn entry_display_text<S: std::hash::BuildHasher + Default>(
             ThemeColor::BorderAccent,
             format!("[compaction: {}k tokens]", payload.tokens_before / 1000),
         )],
-        FileEntry::ContextEdit { payload, .. } => vec![color(
-            ThemeColor::BorderAccent,
-            format!("[context edit: {} changes]", payload.changes.len()),
-        )],
+        FileEntry::ContextEdit { payload, .. } => {
+            vec![color(ThemeColor::BorderAccent, context_edit_line(payload))]
+        }
         FileEntry::ContextFork { payload, .. } => vec![color(
             ThemeColor::BorderAccent,
             format!(
@@ -413,4 +454,65 @@ pub fn searchable_text(node: &TreeNodeData) -> String {
         _ => {}
     }
     parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pa_types::session::{
+        ContextAnchorKind, ContextEditEntry, ContextEditKind, ContextEditNote,
+    };
+
+    fn edit(note: Option<ContextEditNote>) -> ContextEditEntry {
+        ContextEditEntry {
+            by: "agent".to_string(),
+            changes: Vec::new(),
+            note,
+        }
+    }
+
+    fn note(kind: ContextEditKind, turns: Vec<u32>, before: u64, after: u64) -> ContextEditNote {
+        ContextEditNote {
+            kind,
+            turns,
+            widened: false,
+            tokens_before: before,
+            tokens_after: after,
+            anchor_kind: ContextAnchorKind::Ids,
+        }
+    }
+
+    #[test]
+    fn a_collapse_row_renders_the_effect_it_recorded() {
+        let payload = edit(Some(note(
+            ContextEditKind::Collapse,
+            vec![12, 19],
+            4_182,
+            310,
+        )));
+        assert_eq!(
+            context_edit_line(&payload),
+            "[edit turns 12-19 \u{00b7} 4,182 \u{2192} 310 \u{00b7} \u{2212}3,872]"
+        );
+    }
+
+    #[test]
+    fn a_single_turn_and_a_drop_render_too() {
+        let turn = edit(Some(note(ContextEditKind::Drop, vec![7], 1_000, 0)));
+        assert_eq!(
+            context_edit_line(&turn),
+            "[edit turn 7 \u{00b7} 1,000 \u{2192} 0 \u{00b7} \u{2212}1,000]"
+        );
+        let appended = edit(Some(note(ContextEditKind::Note, Vec::new(), 0, 310)));
+        assert_eq!(
+            context_edit_line(&appended),
+            "[edit note \u{00b7} 310 tokens]"
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_note_keeps_the_change_count() {
+        let payload = edit(None);
+        assert_eq!(context_edit_line(&payload), "[context edit: 0 changes]");
+    }
 }
