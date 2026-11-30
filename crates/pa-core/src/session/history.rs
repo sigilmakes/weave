@@ -1144,7 +1144,7 @@ fn take_unpaired_results(entries: &mut Vec<HistoryEntry>) -> Vec<HistoryEntry> {
 }
 
 /// The result ids a view carries.
-fn result_ids(entries: &[HistoryEntry]) -> HashSet<&str> {
+pub(super) fn result_ids(entries: &[HistoryEntry]) -> HashSet<&str> {
     entries
         .iter()
         .filter_map(|entry| match entry.message.as_ref() {
@@ -1195,7 +1195,7 @@ fn sent_messages(entries: &[HistoryEntry]) -> Vec<AgentMessage> {
 /// Whether the repair leaves an assistant row out of the request: every block
 /// it carries is a call with no result. A row with no blocks is kept, so that
 /// an imported empty row counts the same in the request and in `sent_count`.
-fn strands_row(assistant: &AssistantMessage, results: &HashSet<&str>) -> bool {
+pub(super) fn strands_row(assistant: &AssistantMessage, results: &HashSet<&str>) -> bool {
     !assistant.content.is_empty()
         && assistant
             .content

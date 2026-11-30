@@ -1,10 +1,11 @@
 //! The model-facing history surface: one selector vocabulary, one reading, and
 //! one write plan over [`HistoryWalk`].
 //!
-//! A selector is a one-key dict. `read` and `edit` share the same keys and the
-//! same turn numbering; `edit` alone accepts `at_end` and `text`. Every refusal
-//! is a value: nothing here returns `Err` for a rule the caller broke, and a
-//! refusal never touches the record.
+//! A selector is a one-key dict. `read` and `edit` share the same turn keys and
+//! the same turn numbering; `read` alone searches with `query`, and `edit`
+//! alone accepts `at_end` and `text`. Every refusal is a value: nothing here
+//! returns `Err` for a rule the caller broke, and a refusal never touches the
+//! record.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,14 +16,15 @@ use pa_types::session::{
     ContextRole, ContextSelector, ContextTarget, FileEntry,
 };
 
-use super::history::{HistoryEntry, HistoryWalk};
+use super::history::{result_ids, strands_row, HistoryEntry, HistoryWalk};
 
 /// Characters of turn text one `read` call returns before it reports a cut.
 pub const READ_CHAR_LIMIT: usize = 64 * 1024;
 
 const LARGEST_LIMIT: usize = 8;
 const PREVIEW_LIMIT: usize = 120;
-const SELECTOR_KEYS: [&str; 5] = ["turn", "turns", "last", "label", "at_end"];
+const SEARCH_MATCH_LIMIT: usize = 20;
+const SELECTOR_KEYS: [&str; 6] = ["turn", "turns", "last", "label", "at_end", "query"];
 const FINDING_KEY: &str = "largest";
 
 /// Which call is asking, so a key outside that call's set is refused by name.
@@ -35,7 +37,7 @@ pub enum Method {
 impl Method {
     fn keys(self) -> &'static str {
         match self {
-            Self::Read => "turn, turns, last, label",
+            Self::Read => "turn, turns, last, label, query",
             Self::Edit => "turn, turns, last, label, at_end",
         }
     }
@@ -110,6 +112,7 @@ enum Selector {
     Label(String),
     End,
     Largest(u32),
+    Query(String),
 }
 
 struct Region {
@@ -216,6 +219,12 @@ fn selector_of(selector: &Value, method: Method) -> Result<Selector, Refusal> {
             .filter(|label| !label.is_empty())
             .map(|label| Selector::Label(label.to_string()))
             .ok_or_else(|| bad_selector("label takes one non-empty string".to_string())),
+        "query" => value
+            .as_str()
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(|query| Selector::Query(query.to_string()))
+            .ok_or_else(|| bad_selector("query must be a non-empty string".to_string())),
         _ => match value.as_bool() {
             Some(true) => Ok(Selector::End),
             _ => Err(bad_selector("at_end takes true".to_string())),
@@ -307,9 +316,9 @@ fn region_of(
             }
             (turn, turn)
         }
-        Selector::End | Selector::Largest(_) => {
+        Selector::End | Selector::Largest(_) | Selector::Query(_) => {
             return Err(bad_selector(
-                "at_end is an append point and largest is a finding; neither is a region"
+                "at_end is an append point, largest is a finding, and query is a search; none is a region"
                     .to_string(),
             ));
         }
@@ -340,45 +349,39 @@ fn region_of(
     })
 }
 
-/// Resolve one selector for a call, turning a status finding into a refusal.
-fn select(
+/// Resolve one selector for an edit, turning a status finding into a refusal.
+fn select_for_edit(
     walk: &HistoryWalk,
     entries: &[FileEntry],
     selector: &Value,
-    method: Method,
 ) -> Result<Option<Region>, Refusal> {
-    let parsed = selector_of(selector, method)?;
-    if method == Method::Read {
-        if selector.get("text").is_some() {
-            return Err(bad_selector(format!(
-                "read does not take text; its selector keys are {}",
-                Method::Read.keys()
-            )));
-        }
-        if let Selector::End = parsed {
-            return Err(bad_selector(
-                "read names a region; at_end is an edit selector".to_string(),
-            ));
+    match selector_of(selector, Method::Edit)? {
+        Selector::End => Ok(None),
+        Selector::Largest(count) => Err(largest_refusal(walk, count)),
+        Selector::Query(_) => Err(bad_selector(format!(
+            "query is a read selector; edit takes {}",
+            Method::Edit.keys()
+        ))),
+        parsed => {
+            let turns = turn_numbers(walk);
+            region_of(walk, entries, &turns, &parsed).map(Some)
         }
     }
-    if let Selector::Largest(count) = parsed {
-        let turns = turn_numbers(walk);
-        let mut ranked = ranked_entries(walk, &turns);
-        ranked.truncate(count as usize);
-        let refusal = bad_selector(
-            "largest is a status finding, not a region; pass one of the turn selectors it reports"
-                .to_string(),
-        );
-        return Err(match ranked.first() {
-            Some((_, turn)) => refusal.fixing(json!({"turn": turn})),
-            None => refusal,
-        });
-    }
-    if matches!(parsed, Selector::End) {
-        return Ok(None);
-    }
+}
+
+/// A status finding names turns; it is never a region.
+fn largest_refusal(walk: &HistoryWalk, count: u32) -> Refusal {
     let turns = turn_numbers(walk);
-    region_of(walk, entries, &turns, &parsed).map(Some)
+    let mut ranked = ranked_entries(walk, &turns);
+    ranked.truncate(count as usize);
+    let refusal = bad_selector(
+        "largest is a status finding, not a region; pass one of the turn selectors it reports"
+            .to_string(),
+    );
+    match ranked.first() {
+        Some((_, turn)) => refusal.fixing(json!({"turn": turn})),
+        None => refusal,
+    }
 }
 
 /// Settled entries carrying request weight, biggest first.
@@ -466,19 +469,37 @@ fn preview(entry: &HistoryEntry, summary: bool) -> String {
     format!("{kind} \u{00b7} {flat}")
 }
 
-/// The exact text of one region, one item per turn.
+/// The exact text of one region, one item per turn, or the rows a query
+/// matches.
 ///
 /// # Errors
 ///
 /// Returns a refusal for a selector outside the settled turns, a key this call
 /// does not take, or a status finding.
 pub fn read(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Result<Value, Refusal> {
-    let Some(region) = select(walk, entries, selector, Method::Read)? else {
-        return Err(bad_selector(
+    if selector.get("text").is_some() {
+        return Err(bad_selector(format!(
+            "read does not take text; its selector keys are {}",
+            Method::Read.keys()
+        )));
+    }
+    match selector_of(selector, Method::Read)? {
+        Selector::Query(query) => Ok(search(walk, &query)),
+        Selector::End => Err(bad_selector(
             "read names a region; at_end is an edit selector".to_string(),
-        ));
-    };
+        )),
+        Selector::Largest(count) => Err(largest_refusal(walk, count)),
+        parsed => read_region(walk, entries, &parsed),
+    }
+}
+
+fn read_region(
+    walk: &HistoryWalk,
+    entries: &[FileEntry],
+    parsed: &Selector,
+) -> Result<Value, Refusal> {
     let turns = turn_numbers(walk);
+    let region = region_of(walk, entries, &turns, parsed)?;
     let mut items: Vec<Value> = Vec::new();
     let mut tokens = 0u64;
     let mut chars = 0usize;
@@ -540,6 +561,78 @@ pub fn read(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
     }))
 }
 
+/// The rows the request carries whose text contains `query`, up to
+/// [`SEARCH_MATCH_LIMIT`] of them.
+fn search(walk: &HistoryWalk, query: &str) -> Value {
+    let turns = turn_numbers(walk);
+    let results = result_ids(&walk.entries);
+    let mut count = 0usize;
+    let mut matches: Vec<Value> = Vec::new();
+    for (position, entry) in walk.entries.iter().enumerate() {
+        if entry.message.is_none() {
+            continue;
+        }
+        if let Some(AgentMessage::Assistant(assistant)) = entry.message.as_ref() {
+            if strands_row(assistant, &results) {
+                continue;
+            }
+        }
+        let Some(hit) = find_hit(&entry.text, query) else {
+            continue;
+        };
+        count += 1;
+        if matches.len() == SEARCH_MATCH_LIMIT {
+            continue;
+        }
+        matches.push(json!({
+            "turn": turns[position],
+            "role": entry.role.as_str(),
+            "preview": snippet(&entry.text, hit, query.chars().count()),
+            "tokens": entry.tokens,
+        }));
+    }
+    json!({
+        "ok": true,
+        "matches": matches,
+        "count": count,
+        "truncated": count > SEARCH_MATCH_LIMIT,
+    })
+}
+
+/// The char index of the first case-insensitive literal match, if any.
+fn find_hit(text: &str, query: &str) -> Option<usize> {
+    let offset = text.to_lowercase().find(&query.to_lowercase())?;
+    let mut folded = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        let width: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        if offset < folded + width {
+            return Some(index);
+        }
+        folded += width;
+    }
+    None
+}
+
+/// Up to [`PREVIEW_LIMIT`] chars of a row around its first hit, whole chars
+/// only.
+fn snippet(text: &str, hit: usize, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let hit_end = (hit + width.max(1)).min(chars.len());
+    let budget = PREVIEW_LIMIT - usize::from(hit > 0) - usize::from(hit_end < chars.len());
+    let start = hit.saturating_sub(budget / 3);
+    let end = (start + budget).min(chars.len());
+    let start = end.saturating_sub(budget);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('\u{2026}');
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Plan the one write a call asks for, pinned to the record's own ids.
 ///
 /// # Errors
@@ -554,7 +647,7 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
         Some(Value::String(text)) => text.as_str(),
         Some(_) => return Err(bad_selector("text takes a string".to_string())),
     };
-    let Some(region) = select(walk, entries, selector, Method::Edit)? else {
+    let Some(region) = select_for_edit(walk, entries, selector)? else {
         if text.is_empty() {
             return Err(Refusal::new(
                 "empty-edit",
@@ -1274,5 +1367,195 @@ mod tests {
         assert_eq!(status["hidden"], 1);
         assert!(status["hidden_estimate"].as_u64().unwrap() > 0);
         assert_eq!(status["unpaired_calls"], 0);
+    }
+    fn lines_of(texts: &[&str]) -> Vec<String> {
+        let mut lines = vec![header()];
+        for (index, text) in texts.iter().enumerate() {
+            let parent = if index == 0 {
+                String::new()
+            } else {
+                format!("u{}", index - 1)
+            };
+            lines.push(user_row(&format!("u{index}"), &parent, text));
+        }
+        lines
+    }
+
+    #[test]
+    fn a_query_matches_every_row_whatever_its_case() {
+        let lines = lines_of(&[
+            "The Llama-Swap proxy serves the fleet",
+            "nothing here",
+            "llama-swap again",
+        ]);
+        let (entries, walk) = view(&lines);
+        let found = read(&walk, &entries, &json!({"query": "LLAMA-swap"})).unwrap();
+        assert_eq!(found["ok"], true);
+        assert_eq!(found["count"], 2);
+        assert_eq!(found["truncated"], false);
+        let padded = read(&walk, &entries, &json!({"query": "  LLAMA-swap  "})).unwrap();
+        assert_eq!(padded["count"], 2, "padding is not part of the query");
+        let matches = found["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["turn"], 1);
+        assert_eq!(matches[0]["role"], "user");
+        assert!(matches[0]["tokens"].as_u64().unwrap() > 0);
+        assert!(
+            matches[0]["preview"]
+                .as_str()
+                .unwrap()
+                .contains("Llama-Swap"),
+            "{}",
+            matches[0]["preview"]
+        );
+        assert_eq!(matches[1]["turn"], 3);
+        assert_eq!(matches[1]["preview"], "llama-swap again");
+
+        let padded = read(&walk, &entries, &json!({"query": "  LLAMA-SWAP  "})).unwrap();
+        assert_eq!(padded["count"], 2, "surrounding whitespace is ignored");
+    }
+
+    #[test]
+    fn a_query_searches_only_the_rows_the_request_carries() {
+        let (entries, mut walk) = view(&lines_of(&["needle in a turn", "plain", "plain again"]));
+        let note = plan(
+            &walk,
+            &entries,
+            &json!({"at_end": true, "text": "needle in a note"}),
+        )
+        .unwrap();
+        walk.apply(&note.entry, 0).unwrap();
+        let found = read(&walk, &entries, &json!({"query": "needle"})).unwrap();
+        assert_eq!(found["count"], 1, "a note is never searched");
+
+        let drop = plan(&walk, &entries, &json!({"turn": 1})).unwrap();
+        walk.apply(&drop.entry, 0).unwrap();
+        let gone = read(&walk, &entries, &json!({"query": "needle"})).unwrap();
+        assert_eq!(gone["count"], 0, "a dropped row is not searched");
+        assert_eq!(gone["matches"], json!([]));
+        assert_eq!(gone["truncated"], false);
+    }
+
+    #[test]
+    fn a_query_skips_an_assistant_row_the_request_does_not_send() {
+        let mut lines = vec![header()];
+        lines.push(user_row("u0", "", "run it"));
+        lines.push(assistant_row(
+            "a0",
+            "u0",
+            r#"[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}]"#,
+        ));
+        lines.push(user_row("u1", "a0", "later"));
+        let (entries, walk) = view(&lines);
+        let status = status(&walk, Some(1000), Some(500));
+        assert_eq!(status["messages"], 2);
+        assert_eq!(status["unpaired_calls"], 1);
+        let found = read(&walk, &entries, &json!({"query": "tool call"})).unwrap();
+        assert_eq!(
+            found["count"], 0,
+            "an assistant row the request drops is not searched"
+        );
+        assert_eq!(found["matches"], json!([]));
+    }
+
+    #[test]
+    fn a_query_finds_text_an_edit_inserted() {
+        let (entries, mut walk) = padded(4);
+        let plan = plan(
+            &walk,
+            &entries,
+            &json!({"turn": 2, "text": "review: 28 frames"}),
+        )
+        .unwrap();
+        walk.apply(&plan.entry, 0).unwrap();
+        let found = read(&walk, &entries, &json!({"query": "28 FRAMES"})).unwrap();
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["matches"][0]["turn"], 2);
+        assert_eq!(found["matches"][0]["role"], "user");
+    }
+
+    #[test]
+    fn an_empty_query_refuses_by_name_and_an_edit_never_searches() {
+        let (entries, walk) = chain(3);
+        for query in ["", "   ", "\n\t"] {
+            let refusal = refusal(read(&walk, &entries, &json!({"query": query})));
+            assert_eq!(refusal.kind, "bad-selector");
+            assert_eq!(refusal.message, "query must be a non-empty string");
+        }
+        let not_a_string = refusal(read(&walk, &entries, &json!({"query": 12})));
+        assert_eq!(not_a_string.kind, "bad-selector");
+        let two = refusal(read(&walk, &entries, &json!({"query": "x", "turn": 1})));
+        assert!(two.message.contains("exactly one"), "{}", two.message);
+        let edit = refusal(plan(&walk, &entries, &json!({"query": "x"})));
+        assert_eq!(edit.kind, "bad-selector");
+        assert!(
+            edit.message.contains("query is a read selector"),
+            "{}",
+            edit.message
+        );
+    }
+
+    #[test]
+    fn a_query_caps_its_matches_and_reports_how_many_it_found() {
+        let texts: Vec<String> = (0..25).map(|index| format!("match {index}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let (entries, walk) = view(&lines_of(&refs));
+        let found = read(&walk, &entries, &json!({"query": "match"})).unwrap();
+        assert_eq!(
+            found["matches"].as_array().unwrap().len(),
+            SEARCH_MATCH_LIMIT
+        );
+        assert_eq!(found["count"], 25);
+        assert_eq!(found["truncated"], true);
+
+        let texts: Vec<String> = (0..SEARCH_MATCH_LIMIT)
+            .map(|index| format!("hit {index}"))
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let (entries, walk) = view(&lines_of(&refs));
+        let exact = read(&walk, &entries, &json!({"query": "hit"})).unwrap();
+        assert_eq!(
+            exact["matches"].as_array().unwrap().len(),
+            SEARCH_MATCH_LIMIT
+        );
+        assert_eq!(exact["count"], SEARCH_MATCH_LIMIT);
+        assert_eq!(exact["truncated"], false);
+    }
+
+    #[test]
+    fn a_preview_keeps_whole_chars_around_the_hit() {
+        let body = format!("{} needle {}", "\u{e9}".repeat(300), "\u{fc}".repeat(300));
+        let (entries, walk) = view(&lines_of(&[&body, "tail"]));
+        let found = read(&walk, &entries, &json!({"query": "NEEDLE"})).unwrap();
+        let preview = found["matches"][0]["preview"].as_str().unwrap();
+        assert!(preview.chars().count() <= PREVIEW_LIMIT, "{preview}");
+        assert!(preview.contains("needle"), "{preview}");
+        assert!(
+            preview.starts_with('\u{2026}') && preview.ends_with('\u{2026}'),
+            "both sides are cut: {preview}"
+        );
+
+        let short = view(&lines_of(&["needle only"]));
+        let short = read(&short.1, &short.0, &json!({"query": "needle"})).unwrap();
+        assert_eq!(short["matches"][0]["preview"], "needle only");
+        assert_eq!(short["count"], 1);
+    }
+    #[test]
+    fn a_query_skips_a_row_the_request_never_sends() {
+        let call = r#"[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}]"#;
+        let lines = vec![
+            header(),
+            user_row("u0", "", "before"),
+            assistant_row("a0", "u0", call),
+            user_row("u1", "a0", "after"),
+        ];
+        let (entries, walk) = view(&lines);
+        assert_eq!(walk.unpaired_calls(), 1);
+        let found = read(&walk, &entries, &json!({"query": "bash"})).unwrap();
+        assert_eq!(
+            found["count"], 0,
+            "a row carrying only unpaired calls is not sent, so it is not searched"
+        );
+        assert_eq!(found["matches"], json!([]));
     }
 }
