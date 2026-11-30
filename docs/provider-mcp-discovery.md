@@ -220,7 +220,7 @@ mapping is fixed code selected by data; changing a mapping is adapter work.
 | `anthropic` | `data[]`, `id`, `display_name` to name; metadata-poor. |
 | `google` | `models[]`, `name` minus leading `models/`, `displayName`, `inputTokenLimit`, `outputTokenLimit`; reject explicit lack of `generateContent`. |
 | `codex` | `models[]`, `slug`, `display_name`, `context_window`, `input_modalities`, supported reasoning levels; non-list visibility denies admission. |
-| `openrouter` | `data[]`, `id`, `name`, `context_length`, `top_provider.max_completion_tokens`, architecture modalities, reasoning parameters, pricing prompt/completion/input_cache_read/input_cache_write. Per-token prices become per-million prices. |
+| `openrouter` | `data[]`, `id`, `name`, `context_length`, `top_provider.max_completion_tokens`, architecture modalities, reasoning parameters, pricing prompt/completion/input_cache_read/input_cache_write. `meta.llamaswap.reasoning` is an accepted reasoning extension for llama-swap's OpenRouter-shaped catalog. Per-token prices become per-million prices. |
 | `ollama` | Installed native listing and detail owner; normalize to listed IDs, capabilities and model_info, not an OpenAI list. |
 | `prime-inference` | Installed public/private owner; entitlement filtering and native parameter/effort mapping stay code. Never interpret catalog fields as route/auth authority. |
 

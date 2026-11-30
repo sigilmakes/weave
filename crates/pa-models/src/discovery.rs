@@ -731,12 +731,16 @@ fn normalize_google_row(row: &serde_json::Value, metadata: &mut Metadata) {
 
 fn normalize_openrouter_row(row: &serde_json::Value, metadata: &mut Metadata) {
     metadata.reasoning = row
-        .get("supported_parameters")
-        .and_then(serde_json::Value::as_array)
-        .map(|parameters| {
-            parameters.iter().any(|parameter| {
-                matches!(parameter.as_str(), Some("reasoning" | "reasoning_effort"))
-            })
+        .pointer("/meta/llamaswap/reasoning")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| {
+            row.get("supported_parameters")
+                .and_then(serde_json::Value::as_array)
+                .map(|parameters| {
+                    parameters.iter().any(|parameter| {
+                        matches!(parameter.as_str(), Some("reasoning" | "reasoning_effort"))
+                    })
+                })
         });
     metadata.name = string(row.get("name"));
     metadata.context = positive(row.get("context_length"));

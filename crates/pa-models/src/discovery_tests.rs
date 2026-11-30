@@ -604,6 +604,22 @@ fn discovery_route_rejects_embedded_userinfo_and_fragments() {
 }
 
 #[test]
+fn openrouter_reads_llamaswap_reasoning_metadata() {
+    let rows = normalize_rows(
+        CatalogFormat::OpenRouter,
+        &json!({"data":[
+            {"id":"llama", "supported_parameters":["tools"], "meta":{"llamaswap":{"reasoning":true}}},
+            {"id":"off", "supported_parameters":["reasoning"], "meta":{"llamaswap":{"reasoning":false}}},
+            {"id":"parameters", "supported_parameters":["reasoning_effort"]}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(rows[0].reasoning, Some(true));
+    assert_eq!(rows[1].reasoning, Some(false));
+    assert_eq!(rows[2].reasoning, Some(true));
+}
+
+#[test]
 fn openrouter_complete_published_metadata_admits_unknown_but_id_only_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let owner = ProviderCatalog::new(Some(dir.path().into()));
