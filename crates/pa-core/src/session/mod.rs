@@ -124,8 +124,8 @@ pub fn required_version(entry: &FileEntry) -> u32 {
         | FileEntry::SessionInfo { .. }
         | FileEntry::SessionState { .. }
         | FileEntry::GitState { .. }
-        | FileEntry::CustomMessage { .. } => BASE_SESSION_VERSION,
-        FileEntry::ContextEdit { .. } => BASE_SESSION_VERSION,
+        | FileEntry::CustomMessage { .. }
+        | FileEntry::ContextEdit { .. } => BASE_SESSION_VERSION,
         FileEntry::Unknown { .. } => 0,
     }
 }

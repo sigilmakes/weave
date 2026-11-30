@@ -79,12 +79,12 @@ impl SessionManager {
     pub(crate) fn load_fork(&mut self) {
         let source = FileForkSource::new(self.session_dir.clone());
         let composed = compose(&self.file_entries, &source);
-        self.install_composition(composed);
+        self.install_composition(&composed);
     }
 
     /// Install a composition computed elsewhere (the in-process seed path and
     /// tests). Ids are reserved before any further row is minted.
-    pub fn install_composition(&mut self, composed: Composed) {
+    pub fn install_composition(&mut self, composed: &Composed) {
         self.borrowed_prefix = composed
             .prefix
             .iter()
@@ -141,7 +141,7 @@ impl SessionManager {
                 entry: entry.clone(),
             });
         }
-        self.install_composition(composed);
+        self.install_composition(&composed);
         self.reserved_ids.extend(plan.reserved_ids.iter().cloned());
         self.reserved_ids.extend(
             ancestor_prefix

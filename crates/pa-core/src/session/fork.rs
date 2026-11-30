@@ -375,6 +375,10 @@ impl std::error::Error for ForkError {}
 
 /// One session's own rows, read without composing.
 pub trait ForkSource: Send + Sync {
+    /// # Errors
+    ///
+    /// Returns [`ForkError::ParentUnreadable`] when the session's rows cannot
+    /// be located or read.
     fn rows(&self, session: &SessionRef) -> Result<Vec<FileEntry>, ForkError>;
 }
 
@@ -509,7 +513,7 @@ pub fn compose(own: &[FileEntry], source: &dyn ForkSource) -> Composed {
         &mut visited,
         1,
         &mut composed,
-        own_id_set(own),
+        &own_id_set(own),
     );
     composed
 }
@@ -520,7 +524,7 @@ fn compose_hop(
     visited: &mut HashSet<String>,
     depth: usize,
     composed: &mut Composed,
-    own_ids: HashSet<String>,
+    own_ids: &HashSet<String>,
 ) {
     let payload = match fork {
         ForkRow::Malformed { id, reason } => {
@@ -541,7 +545,7 @@ fn compose_hop(
     if depth > MAX_FORK_DEPTH {
         composed.unresolved.push(UnresolvedFork {
             session: payload.parent_session_id.clone(),
-            missing: payload.parent_entry_id.clone(),
+            missing: payload.parent_entry_id,
             reason: format!("context fork chain exceeds {MAX_FORK_DEPTH} hops"),
         });
         return;
@@ -554,7 +558,7 @@ fn compose_hop(
     {
         composed.unresolved.push(UnresolvedFork {
             session: payload.parent_session_id.clone(),
-            missing: payload.parent_entry_id.clone(),
+            missing: payload.parent_entry_id,
             reason: "context fork names an invalid parent session".to_string(),
         });
         return;
@@ -563,15 +567,14 @@ fn compose_hop(
         payload.parent_session_id.clone(),
         payload.parent_session_path.as_ref().map(PathBuf::from),
     );
-    let identity = session
-        .path
-        .as_ref()
-        .map(|path| path.to_string_lossy().to_string())
-        .unwrap_or_else(|| session.session_id.clone());
-    if !visited.insert(identity.clone()) {
+    let identity = session.path.as_ref().map_or_else(
+        || session.session_id.clone(),
+        |path| path.to_string_lossy().to_string(),
+    );
+    if !visited.insert(identity) {
         composed.unresolved.push(UnresolvedFork {
-            session: session.session_id.clone(),
-            missing: payload.parent_entry_id.clone(),
+            session: session.session_id,
+            missing: payload.parent_entry_id,
             reason: "context fork cycle".to_string(),
         });
         return;
@@ -581,11 +584,10 @@ fn compose_hop(
         Err(error) => {
             composed.unresolved.push(UnresolvedFork {
                 session: session.session_id.clone(),
-                missing: session
-                    .path
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().to_string())
-                    .unwrap_or_else(|| payload.parent_session_path.clone().unwrap_or_default()),
+                missing: session.path.as_ref().map_or_else(
+                    || payload.parent_session_path.clone().unwrap_or_default(),
+                    |path| path.to_string_lossy().to_string(),
+                ),
                 reason: error.to_string(),
             });
             return;
@@ -594,8 +596,8 @@ fn compose_hop(
     let version = header_version(&rows);
     if version.is_none_or(|version| version < MIN_FORK_PARENT_VERSION) {
         composed.unresolved.push(UnresolvedFork {
-            session: session.session_id.clone(),
-            missing: payload.parent_entry_id.clone(),
+            session: session.session_id,
+            missing: payload.parent_entry_id,
             reason: format!(
                 "parent format v{} cannot be borrowed (needs v{MIN_FORK_PARENT_VERSION}+)",
                 version.map_or_else(|| "?".to_string(), |version| version.to_string())
@@ -606,8 +608,8 @@ fn compose_hop(
     let leaf = active_leaf(&rows);
     let Some(path) = path_to_entry(&rows, &payload.parent_entry_id) else {
         composed.unresolved.push(UnresolvedFork {
-            session: session.session_id.clone(),
-            missing: payload.parent_entry_id.clone(),
+            session: session.session_id,
+            missing: payload.parent_entry_id,
             reason: format!(
                 "pinned entry is not on the parent path to {}",
                 leaf.as_deref().unwrap_or("<no leaf>")
@@ -626,14 +628,7 @@ fn compose_hop(
         .and_then(|id| path.iter().position(|index| rows[*index].id() == Some(id)))
         .unwrap_or(0);
     if let Some(parent_fork) = parent_fork {
-        compose_hop(
-            parent_fork,
-            source,
-            visited,
-            depth + 1,
-            composed,
-            own_ids.clone(),
-        );
+        compose_hop(parent_fork, source, visited, depth + 1, composed, own_ids);
     }
     let start = payload
         .first_kept_entry_id
