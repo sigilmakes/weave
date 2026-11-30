@@ -106,9 +106,14 @@ async fn plan_spawn_fork(
     let actual = window.messages;
     let first = window.first_kept_entry_id;
     let last = window.last_entry_id;
-    let clamp = span_label.and_then(|requested| {
-        (actual < requested as usize)
-            .then(|| format!("tail of {requested} messages clamped to the parent's {actual}"))
+    let clamp = span_label.and_then(|requested| match actual.cmp(&(requested as usize)) {
+        std::cmp::Ordering::Less => Some(format!(
+            "tail of {requested} messages clamped to the parent's {actual}"
+        )),
+        std::cmp::Ordering::Greater => {
+            Some("window widened to keep the tool exchange together".to_string())
+        }
+        std::cmp::Ordering::Equal => None,
     });
     let span = pa_core::session::fork::ForkSpan::FromEntry(first);
     let fork = pa_core::session::fork::ContextFork {
@@ -1054,6 +1059,40 @@ mod fork_plan_tests {
         .unwrap()
         .expect("message fork after the archive");
         assert_eq!(after.payload.first_kept_entry_id.as_deref(), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn a_window_on_a_tool_result_takes_the_call_and_says_it_widened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let rows = [
+            json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"run it","timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}],"stopReason":"toolUse","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"t0","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"done"}],"isError":false,"timestamp":0}}),
+            json!({"type":"message","id":"u2","parentId":"t0","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"next","timestamp":0}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        let plan = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(3)),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("tool window");
+        assert_eq!(plan.messages, Some(4));
+        assert_eq!(plan.payload.first_kept_entry_id.as_deref(), Some("a1"));
+        assert!(plan
+            .clamp
+            .as_deref()
+            .is_some_and(|text| text.contains("widened")));
     }
 
     #[tokio::test]

@@ -317,7 +317,23 @@ impl HistoryWalk {
                 Some(index)
             })
             .collect();
-        let start = sent.len().saturating_sub(count);
+        let mut start = sent.len().saturating_sub(count);
+        if let Some(AgentMessage::ToolResult(result)) = sent
+            .get(start)
+            .and_then(|index| self.entries[*index].message.as_ref())
+        {
+            let kept = &sent[start..];
+            let call_kept = kept
+                .iter()
+                .any(|index| has_tool_call(&self.entries[*index], result.tool_call_id.as_str()));
+            if !call_kept {
+                if let Some(pair) = sent[..start].iter().rposition(|index| {
+                    has_tool_call(&self.entries[*index], result.tool_call_id.as_str())
+                }) {
+                    start = pair;
+                }
+            }
+        }
         let kept = &sent[start..];
         let first = window_entry_id(&self.entries[*kept.first()?])?;
         let last = window_entry_id(&self.entries[*kept.last()?])?;
@@ -1185,6 +1201,16 @@ fn strands_row(assistant: &AssistantMessage, results: &HashSet<&str>) -> bool {
             .content
             .iter()
             .all(|block| unpaired(block, results))
+}
+
+fn has_tool_call(entry: &HistoryEntry, id: &str) -> bool {
+    matches!(
+        entry.message.as_ref(),
+        Some(AgentMessage::Assistant(assistant))
+            if assistant.content.iter().any(|block| {
+                matches!(block, AssistantContentBlock::ToolCall(call) if call.id == id)
+            })
+    )
 }
 
 fn window_entry_id(entry: &HistoryEntry) -> Option<String> {
@@ -2935,6 +2961,32 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn request_window_keeps_a_tool_call_with_its_result() {
+        let lines = [
+            header(),
+            user_row("u1", "", "run it"),
+            assistant_row("a1", "u1", &serde_json::json!([tool_call_block("call-1")])),
+            tool_result_row("t0", "a1", "call-1", "done"),
+            user_row("u2", "t0", "next"),
+            assistant_row(
+                "a2",
+                "u2",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let window = request_window(&entries, Some("a2"), 3).expect("tool window");
+        assert_eq!(
+            window.first_kept_entry_id, "a1",
+            "a window starting on a result takes its call"
+        );
+        assert_eq!(window.messages, 4, "the request carries call and result");
+        let later = request_window(&entries, Some("a2"), 2).expect("later window");
+        assert_eq!(later.first_kept_entry_id, "u2");
+        assert_eq!(later.messages, 2);
+    }
+
     #[test]
     fn request_window_resolves_inserted_and_dropped_views_to_record_rows() {
         let lines = [
