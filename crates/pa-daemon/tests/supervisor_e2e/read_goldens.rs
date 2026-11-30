@@ -79,7 +79,8 @@ fn session_stats_and_header_match_live_daemon_goldens() {
     );
     let header = &header["data"]["header"];
     assert_eq!(header["type"], "session");
-    assert_eq!(header["version"], 3);
+    // A fresh session opens at the current format version.
+    assert_eq!(header["version"], 4);
     assert_eq!(header["id"], session_uuid.as_str());
     assert_eq!(header["cwd"], dir.path().to_string_lossy().to_string());
     assert!(header["timestamp"]
