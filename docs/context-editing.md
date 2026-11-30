@@ -80,8 +80,10 @@ ignored. It returns at most 20 `matches`, each with the row's `turn`, `role`, a
 120-character `preview` around the first hit, and its `tokens`. `count` is every
 match found, so `truncated` is true when more exist than the cap returns. Notes,
 rows an edit dropped, and assistant rows the tool-pair repair leaves out of the
-request are not searched. A search only reads: `history.edit` refuses a `query`
-selector, and the record is unchanged.
+request are not searched. A native archive's summary is a view-only entry with
+no message, so `{"turn": 1}` returns it while a query cannot match it. A search
+only reads: `history.edit` refuses a `query` selector, and the record is
+unchanged.
 
 ## Collapse
 
@@ -119,7 +121,9 @@ request figure the next call reports, and the inserted notes the edit kept:
   summary: `{"turns": [first_turn_after_the_summary, last_addressable]}`. A
   portable summary message and a native archive's view-only summary behave the
   same way: the summary owns turn 1 by itself, and the first kept turn behind it
-  is turn 2.
+  is turn 2, unless the first kept row is not a user message and so belongs to
+  turn 1 with the summary. Because both kinds refuse, no edit can clear an
+  archive; a further compaction is the only change that does.
 - **Pairing.** A pair that would have to reach into the turn being served cannot
   leave together, so the call refuses `pairing` with nothing written.
 - **Staleness.** A message appended between the snapshot and the write makes the
