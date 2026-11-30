@@ -12,11 +12,12 @@ Three coroutines, three jobs, and every call is one host round trip.
 * ``read(selector)``: the exact text of one region, one item per turn, with the
   call's ``tokens`` and a ``truncated`` flag when the text did not fit.
 * ``read({"query": "llama-swap"})``: the rows the request carries whose text
-  contains the query as a case-insensitive literal. Up to 20 ``matches``
-  report ``turn``, ``role``, a 120-character ``preview`` around the first hit,
-  and the row's ``tokens``; ``count`` is every match found, so ``truncated``
-  says more exist than were returned. Notes and dropped rows are not searched,
-  and a search writes nothing.
+  contains the query as a case-insensitive literal; surrounding whitespace in
+  the query is ignored. Up to 20 ``matches`` report ``turn``, ``role``, a
+  120-character ``preview`` around the first hit, and the row's ``tokens``;
+  ``count`` is every match found, so ``truncated`` says more exist than were
+  returned. Notes, dropped rows, and assistant rows the request leaves out are
+  not searched, and a search writes nothing.
 * ``edit(selector, text="")``: replace the region with ``text``; empty text
   drops it; ``{"at_end": True}`` appends a note the model never reads.
 

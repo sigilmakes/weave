@@ -13,7 +13,7 @@ The kernel is your workspace. Assignments persist across restarts when the snaps
 Your context is a view assembled from the recorded session. `history.status`, `history.read`, and `history.edit` are coroutines: await them, or nothing happens.
 
 - `history.status()`: the tokens the next request carries (`used`), the model's `window`, the view's own `estimate`, `messages`, how many messages it sends, `largest`, the biggest settled turns, each with a selector, and `hidden`, the rows the view leaves out.
-- `history.read(selector)`: the exact text of one region, one item per turn, or, with `{"query": "text"}`, up to 20 matching rows, each with `turn`, `role`, a `preview`, and `tokens`.
+- `history.read(selector)`: the exact text of one region, one item per turn, or, with `{"query": "text"}`, up to 20 matching rows, each with `turn`, `role`, a `preview`, and `tokens`; a query is a case-insensitive literal and its surrounding whitespace is ignored.
 - `history.edit(selector, text=None)`: replace the region with `text`; empty text drops it; `{"at_end": True}` appends a note the model never reads.
 
 A selector is a dict with exactly one key: `{"turn": 12}`, `{"turns": [12, 19]}`, `{"last": 3}`, `{"label": "checkpoint"}`, `{"query": "text"}` to search, or, for `edit` only, `{"at_end": True}`. Turn 1 is the oldest turn of the current request, and the newest turn is your own, so no call rewrites it.

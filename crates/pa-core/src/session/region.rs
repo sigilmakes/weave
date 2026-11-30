@@ -16,7 +16,7 @@ use pa_types::session::{
     ContextRole, ContextSelector, ContextTarget, FileEntry,
 };
 
-use super::history::{HistoryEntry, HistoryWalk};
+use super::history::{result_ids, strands_row, HistoryEntry, HistoryWalk};
 
 /// Characters of turn text one `read` call returns before it reports a cut.
 pub const READ_CHAR_LIMIT: usize = 64 * 1024;
@@ -221,7 +221,8 @@ fn selector_of(selector: &Value, method: Method) -> Result<Selector, Refusal> {
             .ok_or_else(|| bad_selector("label takes one non-empty string".to_string())),
         "query" => value
             .as_str()
-            .filter(|query| !query.trim().is_empty())
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
             .map(|query| Selector::Query(query.to_string()))
             .ok_or_else(|| bad_selector("query must be a non-empty string".to_string())),
         _ => match value.as_bool() {
@@ -564,11 +565,17 @@ fn read_region(
 /// [`SEARCH_MATCH_LIMIT`] of them.
 fn search(walk: &HistoryWalk, query: &str) -> Value {
     let turns = turn_numbers(walk);
+    let results = result_ids(&walk.entries);
     let mut count = 0usize;
     let mut matches: Vec<Value> = Vec::new();
     for (position, entry) in walk.entries.iter().enumerate() {
         if entry.message.is_none() {
             continue;
+        }
+        if let Some(AgentMessage::Assistant(assistant)) = entry.message.as_ref() {
+            if strands_row(assistant, &results) {
+                continue;
+            }
         }
         let Some(hit) = find_hit(&entry.text, query) else {
             continue;
@@ -1384,6 +1391,8 @@ mod tests {
         assert_eq!(found["ok"], true);
         assert_eq!(found["count"], 2);
         assert_eq!(found["truncated"], false);
+        let padded = read(&walk, &entries, &json!({"query": "  LLAMA-swap  "})).unwrap();
+        assert_eq!(padded["count"], 2, "padding is not part of the query");
         let matches = found["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0]["turn"], 1);
@@ -1399,6 +1408,9 @@ mod tests {
         );
         assert_eq!(matches[1]["turn"], 3);
         assert_eq!(matches[1]["preview"], "llama-swap again");
+
+        let padded = read(&walk, &entries, &json!({"query": "  LLAMA-SWAP  "})).unwrap();
+        assert_eq!(padded["count"], 2, "surrounding whitespace is ignored");
     }
 
     #[test]
@@ -1420,6 +1432,28 @@ mod tests {
         assert_eq!(gone["count"], 0, "a dropped row is not searched");
         assert_eq!(gone["matches"], json!([]));
         assert_eq!(gone["truncated"], false);
+    }
+
+    #[test]
+    fn a_query_skips_an_assistant_row_the_request_does_not_send() {
+        let mut lines = vec![header()];
+        lines.push(user_row("u0", "", "run it"));
+        lines.push(assistant_row(
+            "a0",
+            "u0",
+            r#"[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}]"#,
+        ));
+        lines.push(user_row("u1", "a0", "later"));
+        let (entries, walk) = view(&lines);
+        let status = status(&walk, Some(1000), Some(500));
+        assert_eq!(status["messages"], 2);
+        assert_eq!(status["unpaired_calls"], 1);
+        let found = read(&walk, &entries, &json!({"query": "tool call"})).unwrap();
+        assert_eq!(
+            found["count"], 0,
+            "an assistant row the request drops is not searched"
+        );
+        assert_eq!(found["matches"], json!([]));
     }
 
     #[test]
@@ -1503,5 +1537,23 @@ mod tests {
         let short = read(&short.1, &short.0, &json!({"query": "needle"})).unwrap();
         assert_eq!(short["matches"][0]["preview"], "needle only");
         assert_eq!(short["count"], 1);
+    }
+    #[test]
+    fn a_query_skips_a_row_the_request_never_sends() {
+        let call = r#"[{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}]"#;
+        let lines = vec![
+            header(),
+            user_row("u0", "", "before"),
+            assistant_row("a0", "u0", call),
+            user_row("u1", "a0", "after"),
+        ];
+        let (entries, walk) = view(&lines);
+        assert_eq!(walk.unpaired_calls(), 1);
+        let found = read(&walk, &entries, &json!({"query": "bash"})).unwrap();
+        assert_eq!(
+            found["count"], 0,
+            "a row carrying only unpaired calls is not sent, so it is not searched"
+        );
+        assert_eq!(found["matches"], json!([]));
     }
 }

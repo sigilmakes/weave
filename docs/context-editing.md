@@ -75,9 +75,10 @@ edits above it.
 ## Search
 
 `history.read({"query": "llama-swap"})` searches the rows the request carries
-for a case-insensitive literal match. It returns at most 20 `matches`, each with
-the row's `turn`, `role`, a 120-character `preview` around the first hit, and
-its `tokens`. `count` is every match found, so `truncated` is true when more
-exist than the cap returns. Notes and rows an edit dropped are not searched. A
-search only reads: `history.edit` refuses a `query` selector, and the record is
-unchanged.
+for a case-insensitive literal match; surrounding whitespace in the query is
+ignored. It returns at most 20 `matches`, each with the row's `turn`, `role`, a
+120-character `preview` around the first hit, and its `tokens`. `count` is every
+match found, so `truncated` is true when more exist than the cap returns. Notes,
+rows an edit dropped, and assistant rows the tool-pair repair leaves out of the
+request are not searched. A search only reads: `history.edit` refuses a `query`
+selector, and the record is unchanged.
