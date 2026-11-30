@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pa_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+use pa_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost, SpawnContext};
 use pa_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
 use pa_daemon::supervisor_link::SupervisorLink;
 use pa_tui::subagents::{count_descendants, SessionIdentity};
@@ -223,7 +223,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         model: None,
         thinking: None,
         spawned_by_request_id: None,
-        context: Default::default(),
+        context: SpawnContext::default(),
     }
 }
 
