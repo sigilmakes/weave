@@ -57,3 +57,16 @@ A view that carries its own state — paths, pids, commit ids, settled decisions
 in a leading block can drop the middle of a long session and stay coherent after
 resume. Dropping rows that carry invariants loses those facts on the next
 replay: the record has them, the view does not.
+
+## Model surface
+
+The model reaches this surface through three coroutines. `history.status()`
+reports the request's `used` tokens, the window, the view estimate, how many
+messages the request sends, the largest settled turns, and how many rows the
+view hides; `history.read(selector)`
+returns the exact text of one region, one item per turn;
+`history.edit(selector, text)` performs one write. A
+history selector names turns, not positions: turn 1 is the oldest turn of the
+current request, and the newest turn is the one being served, so it is never
+rewritten. An edit records the entry ids it names, so the write survives later
+edits above it.

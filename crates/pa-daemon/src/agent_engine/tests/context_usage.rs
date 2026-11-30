@@ -2,7 +2,7 @@ use super::*;
 
 #[pa_test_scratch::pa_test]
 #[test]
-fn stats_and_attach_follow_history_index_before_and_after_an_edit() {
+fn stats_and_attach_follow_history_status_before_and_after_an_edit() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -25,6 +25,9 @@ fn stats_and_attach_follow_history_index_before_and_after_an_edit() {
         "usage": {"input": 9000, "output": 10, "cacheRead": 0, "cacheWrite": 0,
             "totalTokens": 9010, "cost": {"input": 0, "output": 0,
             "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+    }));
+    store.append_message(&json!({
+        "role": "user", "content": "second request", "timestamp": 3,
     }));
     store.rewrite().unwrap();
     let entries = store.branch_file_entries();
@@ -66,15 +69,16 @@ fn stats_and_attach_follow_history_index_before_and_after_an_edit() {
         let mut figures = Vec::new();
         for edited in [false, true] {
             if edited {
-                handlers.get("history.edit").unwrap().clone()(
+                let receipt = handlers.get("history.edit").unwrap().clone()(
                     pa_core::kernel::shared::HostRequestPayload {
-                        data: json!({"changes": [{"op": "drop", "at": 0}]}),
+                        data: json!({"selector": {"turn": 1}}),
                     },
                 )
                 .await
                 .unwrap();
+                assert_eq!(receipt["ok"], true, "{receipt}");
             }
-            let index = handlers.get("history.index").unwrap().clone()(
+            let history_status = handlers.get("history.status").unwrap().clone()(
                 pa_core::kernel::shared::HostRequestPayload { data: json!({}) },
             )
             .await
@@ -82,13 +86,13 @@ fn stats_and_attach_follow_history_index_before_and_after_an_edit() {
             let stats = worker.dispatch("get_session_stats", &json!({})).await;
             assert!(stats.success, "{stats:?}");
             let usage = stats.data.unwrap()["contextUsage"].clone();
-            assert_eq!(usage["tokens"], index["live_tokens"]);
+            assert_eq!(usage["tokens"], history_status["used"]);
             assert!(usage.get("unavailable").is_none());
             let attach = worker.dispatch("get_connection_state", &json!({})).await;
             assert_eq!(attach.data.unwrap()["contextUsage"], usage);
             let tree = worker.dispatch("get_context_tree", &json!({})).await;
             assert_eq!(tree.data.unwrap()["contextUsage"], usage);
-            figures.push(index["live_tokens"].as_u64().unwrap());
+            figures.push(history_status["used"].as_u64().unwrap());
         }
         assert!(
             figures[1] < figures[0],

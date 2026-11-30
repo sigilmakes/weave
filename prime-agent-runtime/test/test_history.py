@@ -9,146 +9,138 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from rlm.history import Entry, HistoryEntries, HistoryNamespace, IndexRow  # noqa: E402
+from rlm.history import HistoryNamespace  # noqa: E402
 
 
-class Recorder:
-    def __init__(self, replies):
-        self.replies = replies
+class FakeHost:
+    """One recorded call per host round trip, and the answer the host would give."""
+
+    def __init__(self, replies=None):
+        self.replies = replies or {}
         self.calls = []
 
     async def __call__(self, kind, payload):
         self.calls.append((kind, payload))
-        return self.replies[kind]
+        return self.replies.get(kind, {"ok": True})
+
+    @property
+    def writes(self):
+        return [call for call in self.calls if call[0] == "history.edit"]
 
 
-def history_namespace(replies):
-    recorder = Recorder(replies)
-    return HistoryNamespace("session-a", transport=recorder), recorder
+def history_namespace(replies=None):
+    host = FakeHost(replies)
+    return HistoryNamespace("session-a", transport=host), host
 
 
-ENTRY = {"id": "a1b2c3d4", "turn": 3, "role": "user", "tokens": 40, "text": "hello"}
+STATUS = {
+    "ok": True,
+    "used": 92151,
+    "window": 300000,
+    "estimate": 94000,
+    "messages": 812,
+    "largest": [{"selector": {"turn": 37}, "tokens": 41208, "preview": "tool \u00b7 frames"}],
+}
 
 
-class HistoryNamespaceTest(unittest.TestCase):
-    def test_one_selector_encodes_position_id_and_region(self):
-        history, recorder = history_namespace(
-            {"history.get": {"entries": [ENTRY], "total": 1, "shown": 1}}
-        )
+class HistorySurfaceTest(unittest.TestCase):
+    def test_status_returns_the_figures_the_host_reports(self):
+        history, host = history_namespace({"history.status": STATUS})
+        status = asyncio.run(history.status())
+        self.assertEqual(status, STATUS)
+        self.assertEqual(status["messages"], 812, "the count reaches the model unchanged")
+        self.assertEqual(host.calls, [("history.status", {"session": "session-a"})])
 
-        asyncio.run(history.get(-1))
-        asyncio.run(history.get("a1b2c3d4"))
-        asyncio.run(history.get(slice(12, 41)))
-        asyncio.run(history.get(slice(-20, None)))
-        asyncio.run(history.get(slice(None, 40)))
-        selectors = [payload["selector"] for _, payload in recorder.calls]
-        self.assertEqual(selectors, [
-            {"kind": "position", "value": -1},
-            {"kind": "id", "value": "a1b2c3d4"},
-            {"kind": "range", "start": 12, "end": 41},
-            {"kind": "range", "start": -20, "end": None},
-            {"kind": "range", "start": None, "end": 40},
-        ])
-        self.assertTrue(all(kind == "history.get" for kind, _ in recorder.calls))
-
-    def test_get_returns_a_list_and_reports_the_remainder(self):
-        history, _ = history_namespace(
-            {"history.get": {"entries": [ENTRY] * 10, "total": 45, "shown": 10}}
-        )
-        got = asyncio.run(history.get(slice(0, 45), limit=10))
-        self.assertIsInstance(got, list)
-        self.assertIsInstance(got, HistoryEntries)
-        self.assertEqual(len(got), 10)
-        self.assertEqual(got.remainder, 35)
-        self.assertIn("35 more", got.note)
-        self.assertEqual(got[0], Entry(id="a1b2c3d4", turn=3, role="user", tokens=40, text="hello"))
-
-    def test_edit_encodes_regions_and_defaults_the_anchor(self):
-        history, recorder = history_namespace(
-            {"history.edit": {"status": "dropped 29, replaced 1, inserted 1 \u2014 live 89,005 / 200,000"}}
-        )
-        status = asyncio.run(history.edit([
-            {"op": "drop", "at": slice(12, 41)},
-            {"op": "replace", "at": 41, "text": "review"},
-            {"op": "insert", "text": "STATE", "role": "notes"},
-            {"op": "insert", "text": "later", "role": "user", "after": "a1b2c3d4"},
-        ]))
-        self.assertEqual(status, "dropped 29, replaced 1, inserted 1 \u2014 live 89,005 / 200,000")
-        self.assertEqual(recorder.calls[0][1]["changes"], [
-            {"op": "drop", "at": [12, 41]},
-            {"op": "replace", "at": 41, "text": "review"},
-            {"op": "insert", "text": "STATE", "role": "notes", "after": -1},
-            {"op": "insert", "text": "later", "role": "user", "after": "a1b2c3d4"},
-        ])
-
-    def test_edit_rejects_a_replace_region_before_the_round_trip(self):
-        history, recorder = history_namespace({"history.edit": {"status": "unused"}})
-        with self.assertRaises(TypeError):
-            asyncio.run(history.edit([{"op": "replace", "at": slice(0, 2), "text": "x"}]))
-        with self.assertRaises(TypeError):
-            asyncio.run(history.edit([{"op": "drop", "at": slice(0, 2, 1)}]))
-        with self.assertRaises(TypeError):
-            asyncio.run(history.get(1.5))
-        self.assertEqual(recorder.calls, [])
-
-    def test_index_parses_the_totals_and_rows(self):
-        history, _ = history_namespace({"history.index": {
-            "entries": 615,
-            "live_tokens": 89_000,
-            "window": 200_000,
-            "over_by": 0,
-            "hidden": 29,
-            "hidden_tokens": 4_100,
-            "skipped_edits": 1,
-            "shown": 1,
-            "rows": [{"id": "a1b2c3d4", "turn": 12, "role": "assistant", "tokens": 4_100,
-                      "share": 0.046, "preview": "review: 28 frames"}],
-        }})
-        index = asyncio.run(history.index("tokens", limit=5, role="assistant", query="frames"))
-        self.assertEqual(index.entries, 615)
-        self.assertEqual(index.live_tokens, 89_000)
-        self.assertEqual(index.over_by, 0)
-        self.assertEqual(index.hidden, 29)
-        self.assertEqual(index.skipped_edits, 1)
-        self.assertEqual(index.shown, 1)
-        self.assertEqual(index.rows[0], IndexRow(
-            id="a1b2c3d4", turn=12, role="assistant", tokens=4_100, share=0.046,
-            preview="review: 28 frames",
-        ))
-
-    def test_path_previews_entries_and_reports_the_remainder(self):
-        second = {"turn": 4, "role": "notes", "tokens": 2, "text": "STATE", "truncated": False}
-        cut = {"id": "b2", "turn": 5, "role": "user", "tokens": 90,
-               "text": "x" * 200, "truncated": True}
-        history, recorder = history_namespace({"history.path": {
-            "entries": [ENTRY, second, cut], "total": 12, "shown": 3, "skipped_edits": 2,
-        }})
-        entries = asyncio.run(history.path(limit=3))
-        self.assertEqual([entry.role for entry in entries], ["user", "notes", "user"])
-        self.assertIsNone(entries[1].id, "an inserted entry has no id")
-        self.assertFalse(entries[0].truncated)
-        self.assertTrue(entries[2].truncated, "the entry came back cut")
-        self.assertEqual(entries.remainder, 9)
-        self.assertEqual(entries.skipped_edits, 2)
-        self.assertEqual(recorder.calls[0][1], {"session": "session-a", "limit": 3})
-
-    def test_a_row_without_an_id_is_an_inserted_entry(self):
-        history, _ = history_namespace({"history.index": {
-            "entries": 2, "live_tokens": 10, "window": 100, "over_by": 0,
-            "hidden": 0, "hidden_tokens": 0, "skipped_edits": 0, "shown": 1,
-            "rows": [{"turn": 2, "role": "notes", "tokens": 4, "share": 0.4, "preview": "STATE"}],
-        }})
-        index = asyncio.run(history.index())
-        self.assertIsNone(index.rows[0].id)
-        self.assertEqual(index.rows[0].preview, "STATE")
-
-    def test_an_insert_without_a_role_leaves_the_role_to_the_host(self):
-        history, recorder = history_namespace({"history.edit": {"status": "inserted 1"}})
-        asyncio.run(history.edit([{"op": "insert", "text": "STATE"}]))
+    def test_one_selector_round_trips_unchanged(self):
+        history, host = history_namespace({"history.read": {"ok": True, "turns": [], "tokens": 0, "truncated": False}})
+        for selector in (
+            {"turn": 12},
+            {"turns": [12, 19]},
+            {"turns": [12, None]},
+            {"last": 3},
+            {"label": "checkpoint"},
+        ):
+            asyncio.run(history.read(selector))
         self.assertEqual(
-            recorder.calls[0][1]["changes"],
-            [{"op": "insert", "text": "STATE", "after": -1}],
+            [payload["selector"] for _, payload in host.calls],
+            [{"turn": 12}, {"turns": [12, 19]}, {"turns": [12, None]}, {"last": 3}, {"label": "checkpoint"}],
         )
+
+    def test_a_read_answer_is_one_item_per_turn(self):
+        read = {
+            "ok": True,
+            "turns": [
+                {"selector": {"turn": 12}, "text": "one", "tokens": 41},
+                {"selector": {"turn": 13}, "text": "two", "tokens": 88},
+            ],
+            "tokens": 129,
+            "truncated": False,
+        }
+        history, _ = history_namespace({"history.read": read})
+        result = asyncio.run(history.read({"turns": [12, 13]}))
+        self.assertEqual([item["turns" if False else "selector"] for item in result["turns"]], [{"turn": 12}, {"turn": 13}])
+        self.assertEqual(result["tokens"], 129)
+
+    def test_status_findings_feed_read_and_edit_unchanged(self):
+        reply = {
+            "ok": True,
+            "action": "replaced",
+            "selector": {"turn": 37},
+            "before": {"entries": 42, "estimate": 92151},
+            "after": {"entries": 30, "estimate": 73900},
+        }
+        history, host = history_namespace({"history.status": STATUS, "history.edit": reply, "history.read": STATUS})
+        status = asyncio.run(history.status())
+        selector = status["largest"][0]["selector"]
+        asyncio.run(history.read(selector))
+        asyncio.run(history.edit(selector, text="3 dumps, same schema"))
+        self.assertEqual(
+            [payload["selector"] for _, payload in host.calls[1:]],
+            [{"turn": 37}, {"turn": 37, "text": "3 dumps, same schema"}],
+        )
+
+    def test_edit_puts_text_in_the_one_selector_dict(self):
+        history, host = history_namespace({"history.edit": {"ok": True, "action": "appended", "selector": {"at_end": True}}})
+        asyncio.run(history.edit({"at_end": True}, text="STATE: reading"))
+        asyncio.run(history.edit({"turn": 4, "text": "dropped"}))
+        self.assertEqual(
+            [payload["selector"] for _, payload in host.calls],
+            [{"at_end": True, "text": "STATE: reading"}, {"turn": 4, "text": "dropped"}],
+        )
+
+    def test_a_refusal_is_returned_rather_than_raised_and_writes_nothing(self):
+        refusal = {
+            "ok": False,
+            "error": {
+                "kind": "out-of-range",
+                "method": "edit",
+                "selector": {"turn": 99},
+                "message": "turn 99 is not addressable",
+                "fix": {"turns": [1, 4]},
+            },
+        }
+        history, host = history_namespace({"history.edit": refusal})
+        result = asyncio.run(history.edit({"turn": 99}, text="x"))
+        self.assertIs(result, refusal)
+        self.assertEqual(result["error"]["fix"], {"turns": [1, 4]})
+        self.assertEqual(len(host.writes), 1)
+
+    def test_a_selector_that_is_not_a_dict_never_reaches_the_host(self):
+        history, host = history_namespace()
+        for call in (
+            lambda: asyncio.run(history.read(12)),
+            lambda: asyncio.run(history.read(slice(12, 19))),
+            lambda: asyncio.run(history.read("a1b2c3d4")),
+            lambda: asyncio.run(history.edit({"turn": 4}, text=5)),
+        ):
+            with self.assertRaises(TypeError):
+                call()
+        self.assertEqual(host.calls, [])
+
+    def test_a_reply_outside_the_result_shape_raises(self):
+        history, _ = history_namespace({"history.status": {"status": "error"}})
+        with self.assertRaises(RuntimeError):
+            asyncio.run(history.status())
 
 
 class HistorySnapshotTest(unittest.TestCase):

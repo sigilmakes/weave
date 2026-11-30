@@ -49,6 +49,10 @@ pub(crate) struct InsertedRef {
 }
 
 /// What one applied edit removed, replaced, and inserted.
+///
+/// Counts what the edit named. A row the pairing repair removes afterwards, a
+/// result stranded by a dropped call, is not counted; `Applied.after.entries`
+/// counts what the view holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditCounts {
     pub dropped: usize,
@@ -77,6 +81,8 @@ pub struct Applied {
 pub(crate) enum HiddenBy {
     Edit(usize),
     Compaction(usize),
+    /// The row's tool call is not in the view, so the provider would refuse it.
+    Unpaired,
 }
 
 /// The outcome of one recorded edit row, as the walk applied it.
@@ -217,18 +223,53 @@ pub fn walk_history(entries: &[FileEntry], leaf_id: Option<&str>) -> HistoryWalk
     for index in path {
         walk.visit(entries, index);
     }
+    walk.drop_unpaired_results();
     walk
 }
 
 impl HistoryWalk {
+    /// The tokens the request carries after the repair `messages` makes: by
+    /// construction the figure a sent-entry sum gets wrong, because a row can
+    /// stay in the view while some or all of it is not sent.
+    #[must_use]
+    pub fn sent_estimate(&self) -> u64 {
+        sent_estimate_of(&self.entries)
+    }
+
+    /// A tool result whose call is not in the view is an orphan: a provider
+    /// rejects the whole request for one unknown `tool_call_id`, and a row
+    /// imported from another build can lose its call and keep its result. The
+    /// result stays in the record and leaves the view.
+    fn drop_unpaired_results(&mut self) {
+        let unpaired = take_unpaired_results(&mut self.entries);
+        for entry in &unpaired {
+            if let Some(source) = entry.source {
+                self.trace.hidden_by.insert(source, HiddenBy::Unpaired);
+            }
+        }
+        self.hidden.extend(unpaired);
+    }
+
+    /// Assistant tool calls the view carries with no result beside them: a tool
+    /// still running, a turn that ended, or a row whose result was lost. One
+    /// such call is enough for a provider to refuse every later request.
+    #[must_use]
+    pub fn unpaired_calls(&self) -> usize {
+        unpaired_calls_of(&self.entries)
+    }
+
     /// The messages the request is built from: notes never cross to the
-    /// provider.
+    /// provider, and an unpaired tool call is left out of its row rather than
+    /// sent alone, which is the one repair a provider cannot refuse.
     #[must_use]
     pub fn messages(&self) -> Vec<AgentMessage> {
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.message.clone())
-            .collect()
+        sent_messages(&self.entries)
+    }
+
+    /// How many messages the request carries, counted without building them.
+    #[must_use]
+    pub fn message_count(&self) -> usize {
+        sent_count(&self.entries)
     }
 
     /// A record-backed entry by id, live or dropped from the live view.
@@ -441,7 +482,9 @@ impl HistoryWalk {
 
     /// Apply one edit to the live view. Every selector resolves against the
     /// view as it stood before this call, so no change can invalidate another.
-    /// Nothing is mutated when the edit is rejected.
+    /// A tool result whose call already left the view is removed first, which
+    /// is what makes a recorded position resolve to the row the plan counted;
+    /// an edit that is rejected leaves the rest of the view as it was.
     ///
     /// # Errors
     ///
@@ -450,6 +493,11 @@ impl HistoryWalk {
     /// the current path, a range spanning branches, an unknown op, or a key the
     /// op does not use.
     pub fn apply(&mut self, edit: &ContextEditEntry, timestamp: u64) -> Result<Applied, String> {
+        // A position the planner recorded counts rows of the view it planned
+        // against, so a row the repair hides must be gone before one resolves:
+        // during a replay the walk is still building and the hide would
+        // otherwise happen after the edit already moved past it.
+        self.drop_unpaired_results();
         let snapshot = self.entries.clone();
         let before = view_size(&snapshot);
         let before_turns = turn_numbers(&snapshot);
@@ -652,6 +700,16 @@ impl HistoryWalk {
             // gone with it and no provider observation describes what remains.
             anchor_lost = true;
         }
+        // The edit can strand a result by removing the only call that answered
+        // it. That row cannot be sent, so it leaves the view here rather than at
+        // the end of the walk, and this edit's own size says so.
+        let stranded = take_unpaired_results(&mut view);
+        for entry in &stranded {
+            if let Some(source) = entry.source {
+                self.trace.hidden_by.insert(source, HiddenBy::Unpaired);
+            }
+        }
+        hidden.extend(stranded);
         let after = view_size(&view);
         touched.sort_by_key(|(position, tie, _)| (*position, *tie));
         for position in &dropped {
@@ -794,16 +852,17 @@ impl HistoryWalk {
     }
 }
 
-/// The live view size: entry count and token estimate.
+/// The live view size: entry count and the tokens the request would carry.
 fn view_size(entries: &[HistoryEntry]) -> Size {
     Size {
         entries: u32::try_from(entries.len()).unwrap_or(u32::MAX),
-        estimate: entries
-            .iter()
-            .filter(|entry| entry.message.is_some())
-            .map(|entry| entry.tokens)
-            .sum(),
+        estimate: sent_estimate_of(entries),
     }
+}
+
+/// The tokens a view of these entries would send, after the tool-pair repair.
+fn sent_estimate_of(entries: &[HistoryEntry]) -> u64 {
+    sent_messages(entries).iter().map(estimate_tokens).sum()
 }
 
 /// View-relative turn numbers: start at 1 and advance on each user-role entry.
@@ -972,6 +1031,116 @@ fn normalize_bound(position: i64, len: usize) -> Option<usize> {
         position
     };
     (0..=len_i64).contains(&index).then_some(index as usize)
+}
+
+fn unpaired(block: &AssistantContentBlock, results: &HashSet<&str>) -> bool {
+    matches!(block, AssistantContentBlock::ToolCall(call) if !results.contains(call.id.as_str()))
+}
+
+/// The ids of the tool calls a view carries.
+fn call_ids(entries: &[HistoryEntry]) -> HashSet<String> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry.message.as_ref() {
+            Some(AgentMessage::Assistant(assistant)) => Some(assistant),
+            _ => None,
+        })
+        .flat_map(|assistant| assistant.content.iter())
+        .filter_map(|block| match block {
+            AssistantContentBlock::ToolCall(call) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Take the results whose calls are gone out of a view, in view order.
+fn take_unpaired_results(entries: &mut Vec<HistoryEntry>) -> Vec<HistoryEntry> {
+    let calls = call_ids(entries);
+    let mut unpaired = Vec::new();
+    entries.retain(|entry| {
+        let Some(AgentMessage::ToolResult(result)) = entry.message.as_ref() else {
+            return true;
+        };
+        if calls.contains(result.tool_call_id.as_str()) {
+            return true;
+        }
+        unpaired.push(entry.clone());
+        false
+    });
+    unpaired
+}
+
+/// The result ids a view carries.
+fn result_ids(entries: &[HistoryEntry]) -> HashSet<&str> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry.message.as_ref() {
+            Some(AgentMessage::ToolResult(result)) => Some(result.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tool calls a view carries with no result beside them.
+fn unpaired_calls_of(entries: &[HistoryEntry]) -> usize {
+    let results = result_ids(entries);
+    entries
+        .iter()
+        .filter_map(|entry| match entry.message.as_ref() {
+            Some(AgentMessage::Assistant(assistant)) => Some(assistant),
+            _ => None,
+        })
+        .flat_map(|assistant| assistant.content.iter())
+        .filter(|block| unpaired(block, &results))
+        .count()
+}
+
+/// The messages a view of these entries sends: notes stay behind, and a call
+/// whose result is gone leaves its row rather than going out alone.
+fn sent_messages(entries: &[HistoryEntry]) -> Vec<AgentMessage> {
+    let results = result_ids(entries);
+    entries
+        .iter()
+        .filter_map(|entry| entry.message.as_ref())
+        .filter_map(|message| match message {
+            AgentMessage::Assistant(assistant) if strands_row(assistant, &results) => None,
+            AgentMessage::Assistant(assistant)
+                if assistant
+                    .content
+                    .iter()
+                    .any(|block| unpaired(block, &results)) =>
+            {
+                let mut kept = assistant.clone();
+                kept.content.retain(|block| !unpaired(block, &results));
+                Some(AgentMessage::Assistant(kept))
+            }
+            _ => Some(message.clone()),
+        })
+        .collect()
+}
+
+/// Whether the repair leaves an assistant row out of the request: every block
+/// it carries is a call with no result. A row with no blocks is kept, so that
+/// an imported empty row counts the same in the request and in `sent_count`.
+fn strands_row(assistant: &AssistantMessage, results: &HashSet<&str>) -> bool {
+    !assistant.content.is_empty()
+        && assistant
+            .content
+            .iter()
+            .all(|block| unpaired(block, results))
+}
+
+/// The number of messages `sent_messages` returns, counted without cloning.
+fn sent_count(entries: &[HistoryEntry]) -> usize {
+    let results = result_ids(entries);
+    entries
+        .iter()
+        .filter(|entry| match entry.message.as_ref() {
+            None => false,
+            Some(AgentMessage::Assistant(assistant)) => !strands_row(assistant, &results),
+            Some(_) => true,
+        })
+        .count()
 }
 
 fn text_tokens(text: &str) -> u64 {
@@ -2371,5 +2540,332 @@ mod tests {
         assert_eq!(notes.len(), 1, "a note is not a covered record");
         assert!(notes[0].id.is_none());
         assert_eq!(walk.messages().len(), 2, "summary plus the kept row");
+    }
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn an_edit_that_drops_a_call_sizes_the_view_it_leaves() {
+        let content = serde_json::json!([text_block("running it"), tool_call_block("call-1")]);
+        let lines = [
+            header(),
+            user_row("u0", "", "go"),
+            assistant_row("a0", "u0", &content),
+            tool_result_row("t0", "a0", "call-1", "done"),
+            user_row("u1", "t0", "next"),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let mut walk = walk_history(&entries, None);
+        assert_eq!(
+            walk.unpaired_calls(),
+            0,
+            "the pair is whole before the edit"
+        );
+
+        let applied = walk
+            .apply(&edit(vec![ContextChange::Drop { at: point(1) }]), 0)
+            .unwrap();
+        assert_eq!(applied.counts.dropped, 1);
+        assert_eq!(
+            applied.after.estimate,
+            walk.sent_estimate(),
+            "the receipt sizes the view it leaves, not the one it passed through"
+        );
+        assert!(
+            walk.hidden
+                .iter()
+                .any(|entry| entry.id.as_deref() == Some("t0")),
+            "the stranded result left the view"
+        );
+        assert_eq!(
+            applied.after.entries,
+            u32::try_from(walk.entries.len()).unwrap()
+        );
+    }
+
+    fn tool_call_block(id: &str) -> serde_json::Value {
+        serde_json::json!({"type": "toolCall", "id": id, "name": "bash", "arguments": {}})
+    }
+
+    fn tool_result_row(id: &str, parent: &str, call: &str, text: &str) -> String {
+        serde_json::json!({
+            "type": "message",
+            "id": id,
+            "parentId": parent,
+            "timestamp": "2024-01-01T00:00:04.000Z",
+            "message": {"role": "toolResult", "toolCallId": call, "toolName": "bash",
+                "content": [{"type": "text", "text": text}], "isError": false, "timestamp": 4}
+        })
+        .to_string()
+    }
+
+    fn entry_sum(walk: &HistoryWalk) -> u64 {
+        walk.entries
+            .iter()
+            .filter(|entry| entry.message.is_some())
+            .map(|entry| entry.tokens)
+            .sum()
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_paired_tool_result_stays_in_the_view() {
+        let content =
+            serde_json::json!([{"type":"toolCall","id":"call-1","name":"bash","arguments":{}}]);
+        let lines = [
+            header(),
+            user_row("u0", "", "run it"),
+            assistant_row("a0", "u0", &content),
+            tool_result_row("t0", "a0", "call-1", "done"),
+            user_row("u1", "t0", "next"),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let walk = walk_history(&entries, None);
+        assert_eq!(
+            walk.messages()
+                .iter()
+                .filter(|message| matches!(message, AgentMessage::ToolResult(_)))
+                .count(),
+            1
+        );
+        assert!(walk.hidden.is_empty());
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn an_imported_row_that_loses_its_call_leaves_its_result_out_of_the_view() {
+        let lines = [
+            header(),
+            user_row("u0", "", "run it"),
+            assistant_row(
+                "a0",
+                "u0",
+                &serde_json::json!([text_block("no call survived")]),
+            ),
+            tool_result_row("t0", "a0", "call-1", "done"),
+            user_row("u1", "t0", "next"),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let mut walk = walk_history(&entries, None);
+        assert!(
+            walk.entries
+                .iter()
+                .all(|entry| !matches!(&entry.message, Some(AgentMessage::ToolResult(_)))),
+            "an unpaired result is not sent"
+        );
+        assert!(
+            walk.hidden
+                .iter()
+                .any(|entry| entry.id.as_deref() == Some("t0")),
+            "the record still holds the result"
+        );
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["run it", "no call survived", "next"],
+            "the session still opens and reads"
+        );
+        walk.apply(&edit(vec![ContextChange::Drop { at: point(0) }]), 0)
+            .unwrap();
+        assert_eq!(texts(&walk.messages()), vec!["no call survived", "next"]);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_tool_call_without_its_result_leaves_the_request_and_keeps_its_text() {
+        let content = serde_json::json!([text_block("running it"), tool_call_block("call-1")]);
+        let lines = [
+            header(),
+            user_row("u0", "", "go"),
+            assistant_row("a0", "u0", &content),
+            user_row("u1", "a0", "next"),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let walk = walk_history(&entries, None);
+        assert_eq!(walk.unpaired_calls(), 1);
+        let messages = walk.messages();
+        assert_eq!(texts(&messages), vec!["go", "running it", "next"]);
+        let AgentMessage::Assistant(assistant) = &messages[1] else {
+            panic!("the assistant row stays");
+        };
+        assert_eq!(assistant.content.len(), 1, "the call block is left out");
+        assert!(
+            matches!(&assistant.content[0], AssistantContentBlock::Text(text) if text.text == "running it")
+        );
+        assert_eq!(
+            walk.entries
+                .iter()
+                .filter(|entry| matches!(&entry.message, Some(AgentMessage::Assistant(_))))
+                .count(),
+            1,
+            "the view keeps the row it cannot send"
+        );
+        assert!(walk.hidden.is_empty(), "nothing left the view");
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_bare_unpaired_tool_call_row_leaves_the_request_entirely() {
+        let content = serde_json::json!([tool_call_block("call-1")]);
+        let lines = [
+            header(),
+            user_row("u0", "", "go"),
+            assistant_row("a0", "u0", &content),
+            user_row("u1", "a0", "next"),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let walk = walk_history(&entries, None);
+        assert_eq!(texts(&walk.messages()), vec!["go", "next"]);
+        assert_eq!(walk.unpaired_calls(), 1);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn sent_estimate_counts_what_the_repair_actually_sends() {
+        let unpaired = |content: serde_json::Value| {
+            let lines = [
+                header(),
+                user_row("u0", "", "go"),
+                assistant_row("a0", "u0", &content),
+                user_row("u1", "a0", "next"),
+            ];
+            walk_history(&parse_session_entries(&lines.join("\n")), None)
+        };
+
+        let kept = unpaired(serde_json::json!([
+            text_block("running it"),
+            tool_call_block("call-1")
+        ]));
+        assert!(
+            kept.sent_estimate() < entry_sum(&kept),
+            "the call had weight"
+        );
+
+        let bare = unpaired(serde_json::json!([tool_call_block("call-1")]));
+        assert!(
+            bare.sent_estimate() < entry_sum(&bare),
+            "the whole row is left out"
+        );
+
+        let lines = [
+            header(),
+            user_row("u0", "", "go"),
+            assistant_row("a0", "u0", &serde_json::json!([tool_call_block("call-1")])),
+            tool_result_row("t0", "a0", "call-1", "done"),
+            user_row("u1", "t0", "next"),
+        ];
+        let paired = walk_history(&parse_session_entries(&lines.join("\n")), None);
+        assert_eq!(
+            paired.sent_estimate(),
+            entry_sum(&paired),
+            "nothing to repair"
+        );
+        assert_eq!(paired.unpaired_calls(), 0);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_position_recorded_over_a_hidden_row_names_the_same_row_on_replay() {
+        use crate::session::region;
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            assistant_row("a0", "u0", &serde_json::json!([text_block("no call")])),
+            tool_result_row("t0", "a0", "call-1", "ttt"),
+            user_row("u1", "t0", &format!("m1{}", "x".repeat(200))),
+            user_row("u2", "u1", &format!("m2{}", "x".repeat(200))),
+            user_row("u3", "u2", &format!("m3{}", "x".repeat(200))),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let mut walk = walk_history(&entries, None);
+        assert_eq!(walk.hidden.len(), 1, "the orphan result left the view");
+
+        let first = region::plan(
+            &walk,
+            &entries,
+            &serde_json::json!({"turn": 3, "text": "x".repeat(40)}),
+        )
+        .unwrap();
+        walk.apply(&first.entry, 0).unwrap();
+        let second = region::plan(
+            &walk,
+            &entries,
+            &serde_json::json!({"turn": 3, "text": "y".repeat(20)}),
+        )
+        .unwrap();
+        assert!(
+            format!("{:?}", second.entry.changes).contains("Position(3)"),
+            "the record names the rewritten row by position: {:?}",
+            second.entry.changes
+        );
+        walk.apply(&second.entry, 0).unwrap();
+        let promised: Vec<String> = walk
+            .entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect();
+
+        let mut record = lines.to_vec();
+        for (id, changes) in [("e1", &first.entry), ("e2", &second.entry)] {
+            record.push(edit_row(
+                id,
+                if id == "e1" { "u3" } else { "e1" },
+                &serde_json::to_value(&changes.changes).unwrap(),
+            ));
+        }
+        let replay = walk_history(&parse_session_entries(&record.join("\n")), None);
+        let replayed: Vec<String> = replay
+            .entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect();
+        assert_eq!(
+            replayed, promised,
+            "replay sees the view the receipt promised"
+        );
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn message_count_is_the_number_of_messages_the_request_sends() {
+        let calling = serde_json::json!([text_block("running"), tool_call_block("call-1")]);
+        let bare = serde_json::json!([tool_call_block("call-9")]);
+        let shapes: Vec<Vec<String>> = vec![
+            vec![
+                header(),
+                user_row("u0", "", "one"),
+                assistant_row("a0", "u0", &serde_json::json!([text_block("two")])),
+            ],
+            // A row imported with no blocks at all: the repair keeps it, so it
+            // is one message in the request and one in the count.
+            vec![
+                header(),
+                user_row("u0", "", "one"),
+                assistant_row("a0", "u0", &serde_json::json!([])),
+                user_row("u1", "a0", "two"),
+            ],
+            vec![
+                header(),
+                user_row("u0", "", "go"),
+                assistant_row("a0", "u0", &calling),
+                tool_result_row("t0", "a0", "call-1", "done"),
+                user_row("u1", "t0", "next"),
+            ],
+            // A call with no result and a result with no call: the repair keeps
+            // the assistant's text and drops both loose ends.
+            vec![
+                header(),
+                user_row("u0", "", "go"),
+                assistant_row("a0", "u0", &calling),
+                tool_result_row("t0", "a0", "call-1", "orphan"),
+                assistant_row("a1", "t0", &bare),
+                user_row("u1", "a1", "next"),
+            ],
+        ];
+        for lines in shapes {
+            let walk = walk_history(&parse_session_entries(&lines.join("\n")), None);
+            assert_eq!(
+                walk.message_count(),
+                walk.messages().len(),
+                "the count agrees with the request the repair builds"
+            );
+        }
     }
 }

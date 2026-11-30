@@ -2,7 +2,8 @@
 pub mod artifacts;
 pub mod discovery;
 mod history;
-pub(crate) use history::{walk_history, HistoryEntry, HistoryWalk};
+pub mod region;
+pub(crate) use history::{walk_history, HistoryWalk};
 pub use pa_types::session_view::UsageDrift;
 pub mod manager;
 pub mod manager_ext;

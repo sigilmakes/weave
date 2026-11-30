@@ -144,6 +144,7 @@ fn place_of(
             super::history::HiddenBy::Compaction(source) => Place::Covered {
                 by: row_id(entries, source),
             },
+            super::history::HiddenBy::Unpaired => Place::Unpaired,
         };
     }
     if on_path.contains(&index) {
@@ -181,12 +182,7 @@ fn live_view(
             seq: entry.seq,
         })
         .collect();
-    let estimate = walk
-        .entries
-        .iter()
-        .filter(|entry| entry.message.is_some())
-        .map(|entry| entry.tokens)
-        .sum();
+    let estimate = walk.sent_estimate();
     let hidden_estimate = walk
         .hidden
         .iter()
@@ -219,6 +215,7 @@ fn live_view(
         anchor_lost: walk.usage_drift.anchor_lost,
         hidden: u32::try_from(walk.hidden.len()).unwrap_or(u32::MAX),
         hidden_estimate,
+        unpaired_calls: u32::try_from(walk.unpaired_calls()).unwrap_or(u32::MAX),
         skipped_edits: u32::try_from(walk.skipped_edits).unwrap_or(u32::MAX),
         active_leaf,
         archive,

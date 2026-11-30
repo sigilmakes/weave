@@ -546,3 +546,83 @@ fn a_header_row_is_stripped_before_projection() {
     assert_eq!(ids(&view), vec!["u1", "a1"]);
     assert_eq!(view.rows[0].place, Place::InView { position: 0 });
 }
+
+fn tool_row(id: &str, parent: Option<&str>, call: &str, text: &str) -> FileEntry {
+    FileEntry::Message {
+        message: serde_json::from_value(json!({
+            "role": "toolResult",
+            "toolCallId": call,
+            "toolName": "bash",
+            "content": [{"type": "text", "text": text}],
+            "isError": false,
+            "timestamp": 0
+        }))
+        .expect("tool result message"),
+        base: base(id, parent),
+    }
+}
+
+fn calling_assistant(id: &str, parent: Option<&str>, text: &str, call: &str) -> FileEntry {
+    let usage = json!({
+        "input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0,
+        "totalTokens": 15,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+    });
+    FileEntry::Message {
+        message: serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "toolCall", "id": call, "name": "bash", "arguments": {}}
+            ],
+            "api": "test",
+            "provider": "test",
+            "model": "test",
+            "usage": usage,
+            "stopReason": "toolUse",
+            "timestamp": 0
+        }))
+        .expect("assistant message"),
+        base: base(id, parent),
+    }
+}
+
+#[test]
+fn the_live_estimate_agrees_with_the_request_after_a_tool_pair_repair() {
+    let entries = vec![
+        user("u1", None, "one"),
+        // A call whose result is gone: the request leaves the block out.
+        calling_assistant("a1", Some("u1"), "calling", "call-1"),
+        // A result whose call is gone: the view leaves the row out.
+        tool_row("t1", Some("a1"), "call-9", "orphan"),
+        user("u2", Some("t1"), "two"),
+    ];
+    let walk = crate::session::walk_history(&entries, None);
+    let view = project(entries);
+    assert_eq!(walk.unpaired_calls(), 1);
+    assert_eq!(walk.hidden.len(), 1, "the orphan result is not in the view");
+    assert_eq!(view.live.estimate, walk.sent_estimate());
+    assert_eq!(view.live.hidden, walk.hidden.len() as u32);
+    assert_eq!(view.live.unpaired_calls, 1);
+    let places: Vec<&Place> = view.rows.iter().map(|row| &row.place).collect();
+    assert_eq!(
+        places,
+        vec![
+            &Place::InView { position: 0 },
+            &Place::InView { position: 1 },
+            &Place::Unpaired,
+            &Place::InView { position: 2 },
+        ],
+        "the orphan is named for what it is, not lumped in with bookkeeping"
+    );
+    assert!(
+        view.live.estimate
+            < view
+                .live
+                .entries
+                .iter()
+                .map(|entry| entry.tokens)
+                .sum::<u64>(),
+        "the reply's own text stays; the call block does not"
+    );
+}
