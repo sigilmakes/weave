@@ -427,7 +427,6 @@ impl Worker {
                     true,
                 );
                 let _ = store.append_session_state("active");
-                append_fork_overlay(&mut store, fresh_fork.as_ref());
                 if fold_name {
                     if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
                         store.append_session_info(name);
@@ -798,21 +797,6 @@ fn append_fork_row(store: &mut SessionFile, fork: Option<&pa_types::session::Con
     };
     if let Ok(payload) = serde_json::to_value(&fork.payload) {
         store.append_entry("context_fork", payload);
-    }
-}
-
-fn append_fork_overlay(
-    store: &mut SessionFile,
-    fork: Option<&pa_types::session::ContextForkConfig>,
-) {
-    let Some(fork) = fork else {
-        return;
-    };
-    if fork.overlay.is_empty() {
-        return;
-    }
-    if let Ok(changes) = serde_json::to_value(&fork.overlay) {
-        store.append_entry("context_edit", json!({"by": "agent", "changes": changes}));
     }
 }
 

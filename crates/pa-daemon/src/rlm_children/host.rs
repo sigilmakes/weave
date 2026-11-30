@@ -29,40 +29,140 @@ async fn plan_spawn_fork(
         .clone()
         .context("rlm.spawn context needs the parent session id")?;
     let load_path = PathBuf::from(&parent_file);
+    let sessions_dir = load_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let rows =
         tokio::task::spawn_blocking(move || pa_core::session::read::read_entries(&load_path))
             .await
             .context("the parent session read task join failed")?
             .context("cannot read the parent session for rlm.spawn context")?;
     let leaf = pa_core::session::fork::active_leaf(&rows);
-    let span = match request.context {
-        pa_core::session_engine::rlm_host::SpawnContext::None => {
-            unreachable!("the early return covers none")
-        }
-        pa_core::session_engine::rlm_host::SpawnContext::Parent => {
-            pa_core::session::fork::ForkSpan::Whole
-        }
-        pa_core::session_engine::rlm_host::SpawnContext::Recent => {
-            pa_core::session::fork::ForkSpan::TailTurns(2)
+    let source = pa_core::session::fork::FileForkSource::new(sessions_dir);
+    let composed = pa_core::session::fork::compose(&rows, &source);
+    let mut composed_rows: Vec<pa_types::session::FileEntry> = Vec::new();
+    let mut input_rows: Vec<pa_types::session_view::InputRow> = Vec::new();
+    for borrowed in &composed.prefix {
+        input_rows.push(pa_types::session_view::InputRow {
+            entry: borrowed.entry.clone(),
+            origin: pa_types::session_view::Origin::Borrowed {
+                session: borrowed.session.clone(),
+                entry: borrowed.entry.id().unwrap_or_default().to_string(),
+            },
+        });
+        composed_rows.push(borrowed.entry.clone());
+    }
+    for entry in &rows {
+        input_rows.push(pa_types::session_view::InputRow::owned(entry.clone()));
+        composed_rows.push(entry.clone());
+    }
+    let view = pa_core::session::view::from_log(&input_rows, leaf.as_deref(), &[]);
+    let record_rows: Vec<&pa_types::session::FileEntry> = composed_rows
+        .iter()
+        .filter(|entry| !matches!(entry, pa_types::session::FileEntry::Header { .. }))
+        .collect();
+    let archive_sources: std::collections::HashSet<usize> = record_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            pa_types::session::FileEntry::Compaction { payload, .. }
+                if payload.context_archive.as_ref().is_some_and(|archive| {
+                    !matches!(
+                        archive.representation,
+                        pa_types::session::ContextRepresentation::Standard { .. }
+                    )
+                }) && view.rows.get(index).is_some_and(|row| {
+                    matches!(row.place, pa_types::session_view::Place::InView { .. })
+                }) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect();
+    let visible: Vec<&pa_types::session_view::ViewEntry> = view
+        .live
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.role,
+                pa_types::session::ContextRole::User
+                    | pa_types::session::ContextRole::Assistant
+                    | pa_types::session::ContextRole::Tool
+            ) && entry.id.is_some()
+                && !entry
+                    .source
+                    .is_some_and(|source| archive_sources.contains(&(source as usize)))
+        })
+        .collect();
+    let (start, actual) = match request.context {
+        pa_core::session_engine::rlm_host::SpawnContext::None => unreachable!("none returned"),
+        pa_core::session_engine::rlm_host::SpawnContext::Full => (0, visible.len()),
+        pa_core::session_engine::rlm_host::SpawnContext::Messages(count) => {
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            (
+                visible.len().saturating_sub(count),
+                count.min(visible.len()),
+            )
         }
     };
+    let kept = &visible[start..];
+    let (Some(first), Some(last)) = (
+        kept.first().and_then(|entry| entry.id.clone()),
+        kept.last().and_then(|entry| entry.id.clone()),
+    ) else {
+        return Ok(None);
+    };
+    if let Some(archive_source) = archive_sources.iter().min() {
+        let first_source = kept
+            .first()
+            .and_then(|entry| entry.source)
+            .map(|source| source as usize)
+            .unwrap_or(0);
+        if first_source <= *archive_source {
+            anyhow::bail!(
+                "rlm.spawn context: the parent's native archive cannot be borrowed; choose a window after it"
+            );
+        }
+    }
+    let clamp = matches!(
+        request.context,
+        pa_core::session_engine::rlm_host::SpawnContext::Messages(_)
+    )
+    .then(|| {
+        let requested = match request.context {
+            pa_core::session_engine::rlm_host::SpawnContext::Messages(count) => count,
+            _ => 0,
+        };
+        (actual < requested as usize)
+            .then(|| format!("tail of {requested} messages clamped to the parent's {actual}"))
+    })
+    .flatten();
+    let span = pa_core::session::fork::ForkSpan::FromEntry(first);
     let fork = pa_core::session::fork::ContextFork {
         parent: pa_core::session::fork::SessionRef::new(
             parent_id,
             Some(PathBuf::from(&parent_file)),
         ),
-        at: pa_core::session::fork::ForkPoint::Leaf,
+        at: pa_core::session::fork::ForkPoint::Entry(last),
         span,
         retention: pa_types::session::ForkRetention::Shared,
         by: pa_types::session::ForkAuthor::Agent,
     };
     let plan = fork
-        .plan(&rows, leaf.as_deref())
+        .plan(&composed_rows, leaf.as_deref())
         .map_err(|error| anyhow::anyhow!("rlm.spawn context: {error}"))?;
     Ok(Some(pa_types::session::ContextForkConfig {
         payload: plan.payload,
         reserved_ids: plan.reserved_ids,
-        overlay: request.overlay.clone(),
+        clamp: clamp.or(plan.clamp),
+        messages: matches!(
+            request.context,
+            pa_core::session_engine::rlm_host::SpawnContext::Messages(_)
+        )
+        .then_some(actual as u32),
     }))
 }
 
@@ -188,6 +288,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         Some(pa_types::daemon::launch_env::collect_process_launch_env()),
                     )
                     .await?;
+                let fork_context = fork
+                    .as_ref()
+                    .map(|fork| (fork.messages, fork.clamp.is_some()));
                 let record = ChildRecord {
                     rlm_child_id: child_id.clone(),
                     session_name: created.session_name.clone().unwrap_or_else(|| name.clone()),
@@ -224,10 +327,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 this.children.lock().await.push(Arc::clone(&record));
                 this.refresh_running().await;
                 this.emit_child_update(&record).await;
-                anyhow::Ok((record, created, model))
+                anyhow::Ok((record, created, model, fork_context))
             }
             .await;
-            let (record, created, model) = admission?;
+            let (record, created, model, fork_context) = admission?;
             // TS `spawnMessage`: the kickoff rides prompt admission as
             // the parent's `agent_message` row, so the child renders a
             // parent message and the model reads the
@@ -341,6 +444,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 name,
                 session_dir: created.session_dir,
                 model,
+                context_messages: fork_context
+                    .and_then(|(messages, _)| messages)
+                    .map(|messages| messages as usize),
+                context_clamped: fork_context.is_some_and(|(_, clamped)| clamped),
             })
         })
     }
@@ -813,9 +920,9 @@ mod fork_plan_tests {
         let rows = [
             json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
             json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"one","timestamp":0}}),
-            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
             json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"two","timestamp":0}}),
-            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
         ];
         std::fs::write(
             &path,
@@ -843,27 +950,41 @@ mod fork_plan_tests {
             thinking: None,
             spawned_by_request_id: None,
             context,
-            overlay: Vec::new(),
         }
     }
 
     #[tokio::test]
-    async fn recent_keeps_the_last_two_turns_and_parent_keeps_the_view() {
+    async fn messages_keep_the_last_n_and_full_keeps_the_view() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = parent_file(dir.path());
         let identity = identity(&path);
         let recent = plan_spawn_fork(
-            &request(pa_core::session_engine::rlm_host::SpawnContext::Recent),
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(2)),
             &identity,
         )
         .await
         .unwrap()
-        .expect("recent fork");
-        assert_eq!(recent.payload.first_kept_entry_id.as_deref(), Some("u1"));
-        assert!(recent.reserved_ids.contains(&"u1".to_string()));
+        .expect("message fork");
+        assert_eq!(recent.payload.first_kept_entry_id.as_deref(), Some("u2"));
+        assert!(recent.reserved_ids.contains(&"u2".to_string()));
+        assert!(!recent.reserved_ids.contains(&"u1".to_string()));
+        assert_eq!(recent.messages, Some(2));
+        assert!(recent.clamp.is_none());
+        let clamped = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(9)),
+            &identity,
+        )
+        .await
+        .unwrap()
+        .expect("clamped fork");
+        assert_eq!(clamped.messages, Some(4));
+        assert!(clamped
+            .clamp
+            .as_deref()
+            .is_some_and(|clamp| clamp.contains("clamped")));
 
         let whole = plan_spawn_fork(
-            &request(pa_core::session_engine::rlm_host::SpawnContext::Parent),
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
             &identity,
         )
         .await
@@ -871,6 +992,57 @@ mod fork_plan_tests {
         .expect("whole fork");
         assert_eq!(whole.payload.first_kept_entry_id.as_deref(), Some("u1"));
         assert!(whole.reserved_ids.contains(&"u1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn full_ends_at_the_last_view_message_not_a_trailing_bookkeeping_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let mut rows = std::fs::read_to_string(parent_file(dir.path())).unwrap();
+        rows.push_str(
+            r#"{"type":"custom","id":"s1","parentId":"a2","timestamp":"2026-01-01T00:00:05Z","customType":"note","data":{}}
+"#,
+        );
+        std::fs::write(&path, rows).unwrap();
+        let full = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("full fork");
+        assert_eq!(full.payload.parent_entry_id, "a2");
+        assert!(!full.reserved_ids.contains(&"s1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_native_archive_refuses_full_and_allows_a_window_after_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let rows = [
+            r#"{"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#.to_string(),
+            r#"{"type":"message","id":"u0","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"covered","timestamp":0}}"#.to_string(),
+            r#"{"type":"message","id":"a0","parentId":"u0","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#.to_string(),
+            r#"{"type":"compaction","id":"c0","parentId":"a0","timestamp":"2026-01-01T00:00:03Z","summary":"the story so far","firstKeptEntryId":"u1","tokensBefore":10,"contextArchive":{"version":1,"strategy":"standard","compactor":"c","creatorGeneration":"g","preparedLeaf":"a0","coveredEntryIds":["u0"],"representation":{"kind":"responses","provider":"openai","endpoint":"responses","model":"m","archive":"body"}}}"#.to_string(),
+            r#"{"type":"message","id":"u1","parentId":"c0","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"after","timestamp":0}}"#.to_string(),
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#.to_string(),
+        ];
+        std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+        let error = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity(&path),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("native archive"));
+        let after = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(1)),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("message fork after the archive");
+        assert_eq!(after.payload.first_kept_entry_id.as_deref(), Some("a1"));
     }
 
     #[tokio::test]

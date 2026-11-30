@@ -371,7 +371,6 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
             spawned_by_request_id: None,
 
             context: Default::default(),
-            overlay: Vec::new(),
         })
         .await
         .expect("spawn child");

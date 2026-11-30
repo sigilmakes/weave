@@ -2,6 +2,7 @@
 //! for `rename_saved_session`, `delete_saved_session`, and
 //! `list_agent_peers`; the worker arms the selector forms forward to.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
@@ -107,6 +108,62 @@ pub(crate) fn delete_session_file(path: &Path) -> Value {
     delete_session_file_after_file_removed(path, &|_| {})
 }
 
+/// The child sessions whose fork borrows the target.
+fn fork_children_of(session_path: &std::path::Path, sessions_dir: &std::path::Path) -> Vec<String> {
+    let target_id = std::fs::File::open(session_path).ok().and_then(|file| {
+        std::io::BufReader::new(file)
+            .lines()
+            .next()
+            .and_then(Result::ok)
+            .and_then(|line| serde_json::from_str::<pa_types::session::FileEntry>(&line).ok())
+            .and_then(|entry| match entry {
+                pa_types::session::FileEntry::Header { header } => Some(header.id),
+                _ => None,
+            })
+    });
+    let canonical = std::fs::canonicalize(session_path).ok();
+    let Ok(read_dir) = std::fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            || std::fs::canonicalize(&path).ok().as_ref() == canonical.as_ref()
+        {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let borrows = std::io::BufReader::new(file).lines().any(|line| {
+            let Ok(line) = line else {
+                return false;
+            };
+            let Ok(pa_types::session::FileEntry::ContextFork { payload, .. }) =
+                serde_json::from_str::<pa_types::session::FileEntry>(&line)
+            else {
+                return false;
+            };
+            Some(payload.parent_session_id.as_str()) == target_id.as_deref()
+                || payload
+                    .parent_session_path
+                    .as_deref()
+                    .is_some_and(|parent| std::fs::canonicalize(parent).ok() == canonical)
+        });
+        if borrows {
+            children.push(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("<unknown>")
+                    .to_string(),
+            );
+        }
+    }
+    children.sort();
+    children
+}
+
 /// `deleteSessionFile` with its `afterFileRemoved` hook: the hook runs
 /// once the file is gone but BEFORE the artifact partition's removal (the
 /// job-cancel hook needs the partition registered on the store).
@@ -114,6 +171,18 @@ pub(crate) fn delete_session_file_after_file_removed(
     path: &Path,
     after_file_removed: &dyn Fn(&Path),
 ) -> Value {
+    let sessions_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let children = fork_children_of(path, sessions_dir);
+    if !children.is_empty() {
+        return json!({
+            "ok": false,
+            "error": format!(
+                "Cannot delete a session borrowed by {}: {}",
+                if children.len() == 1 { "a child" } else { "child sessions" },
+                children.join(", ")
+            ),
+        });
+    }
     let trash = StdCommand::new("trash").arg("--").arg(path).output();
     let removed_by_trash = match trash {
         Ok(output) => output.status.success() || !path.exists(),
@@ -541,59 +610,6 @@ impl Supervisor {
         }
     }
 
-    /// The child sessions whose fork borrows the target. Deleting a parent
-    /// would leave every child with an unresolved prefix, so a delete that
-    /// would strand a child is refused while the target is still readable.
-    fn fork_children_of(
-        session_path: &std::path::Path,
-        sessions_dir: &std::path::Path,
-    ) -> Vec<String> {
-        let target_id = pa_core::session::read::read_entries(session_path)
-            .ok()
-            .and_then(|rows| {
-                rows.into_iter().find_map(|entry| match entry {
-                    pa_types::session::FileEntry::Header { header } => Some(header.id),
-                    _ => None,
-                })
-            });
-        let canonical = std::fs::canonicalize(session_path).ok();
-        let Ok(read_dir) = std::fs::read_dir(sessions_dir) else {
-            return Vec::new();
-        };
-        let mut children = Vec::new();
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
-                || std::fs::canonicalize(&path).ok().as_ref() == canonical.as_ref()
-            {
-                continue;
-            }
-            let Ok(rows) = pa_core::session::read::read_entries(&path) else {
-                continue;
-            };
-            let borrows = rows.iter().any(|row| match row {
-                pa_types::session::FileEntry::ContextFork { payload, .. } => {
-                    Some(payload.parent_session_id.as_str()) == target_id.as_deref()
-                        || payload
-                            .parent_session_path
-                            .as_deref()
-                            .is_some_and(|parent| std::fs::canonicalize(parent).ok() == canonical)
-                }
-                _ => false,
-            });
-            if borrows {
-                children.push(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("<unknown>")
-                        .to_string(),
-                );
-            }
-        }
-        children.sort();
-        children
-    }
-
     /// `delete_saved_session` selector-less: refuse the active session, let a live connected worker
     /// own the delete, tombstone the ledger, delete the file, drop the roster row.
     pub(crate) async fn handle_delete_saved_session(
@@ -689,7 +705,7 @@ impl Supervisor {
             );
         }
         let sessions_dir = self.sessions_dir_path();
-        let fork_children = Self::fork_children_of(
+        let fork_children = fork_children_of(
             Path::new(session_path),
             sessions_dir.as_deref().unwrap_or(&self.options.agent_dir),
         );
@@ -1282,11 +1298,12 @@ mod fork_delete_guard_tests {
                        "parentEntryId":"a1","retention":"shared","by":"agent"}),
             ],
         );
-        assert_eq!(
-            Supervisor::fork_children_of(&parent, &dir),
-            vec!["c.jsonl".to_string()]
-        );
-        assert!(Supervisor::fork_children_of(&child, &dir).is_empty());
+        assert_eq!(fork_children_of(&parent, &dir), vec!["c.jsonl".to_string()]);
+        assert!(fork_children_of(&child, &dir).is_empty());
+        let refused = delete_session_file_after_file_removed(&parent, &|_| {});
+        assert_eq!(refused["ok"], false);
+        assert!(refused["error"].as_str().unwrap().contains("borrowed by"));
+        assert!(parent.exists(), "the delete choke point leaves the parent");
         std::fs::remove_dir_all(dir).ok();
     }
 }

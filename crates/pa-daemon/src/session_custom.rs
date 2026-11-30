@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_writes_the_fork_row_before_the_prefix_and_overlay_after() {
+    async fn create_writes_the_fork_row_before_the_creation_prefix() {
         let dir = std::env::temp_dir().join(format!("pa-worker-fork-{}", uuid::Uuid::new_v4()));
         let sessions = dir.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -955,7 +955,6 @@ mod tests {
                         "retention": "shared",
                         "by": "agent",
                         "reservedIds": ["u1", "a1"],
-                        "overlay": [{"op": "insert", "text": "hello"}],
                     },
                 }),
             )
@@ -976,12 +975,8 @@ mod tests {
             .iter()
             .position(|kind| *kind == "context_fork")
             .expect("fork row");
-        let overlay_at = kinds
-            .iter()
-            .position(|kind| *kind == "context_edit")
-            .expect("overlay row");
         assert_eq!(fork_at, 0, "the fork row leads the creation prefix");
-        assert!(overlay_at > fork_at + 1, "the overlay follows the prefix");
+        assert!(!kinds.iter().any(|kind| *kind == "context_edit"));
         assert!(!kinds.iter().any(|kind| *kind == "message"));
         let fork = store.entries()[fork_at].clone();
         assert!(!fork.id.is_empty());

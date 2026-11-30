@@ -994,6 +994,19 @@ fn a_shared_fork_composes_the_parent_prefix_and_keeps_it_out_of_the_child_file()
     let snapshot = runtime.block_on(manager.history_snapshot()).unwrap();
     assert_eq!(snapshot.len(), 5);
     assert_eq!(snapshot.first().and_then(FileEntry::id), Some("u1"));
+    let inputs: Vec<pa_types::session_view::InputRow> = snapshot
+        .iter()
+        .cloned()
+        .map(pa_types::session_view::InputRow::owned)
+        .collect();
+    let view = crate::session::view::from_log(&inputs, Some("own"), &[]);
+    let live_ids: Vec<&str> = view
+        .live
+        .entries
+        .iter()
+        .filter_map(|entry| entry.id.as_deref())
+        .collect();
+    assert_eq!(live_ids, vec!["u1", "a1", "own"]);
 
     let before = crate::session::read::read_entries(&child).unwrap().len();
     manager
@@ -1011,6 +1024,33 @@ fn a_shared_fork_composes_the_parent_prefix_and_keeps_it_out_of_the_child_file()
         "the borrowed row is never written into the child"
     );
     assert_eq!(manager.active_context().messages.len(), 4);
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fork_inherits_the_parents_context_strategy_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let parent = dir.path().join("p.jsonl");
+    let parent_rows = format!(
+        "{}\n{}\n{}\n{}\n",
+        r#"{"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+        r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"parent one","timestamp":0}}"#,
+        r#"{"type":"custom","id":"s1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","customType":"context_strategy_selection","data":{"version":1,"strategy":"policy/tail"}}"#,
+        r#"{"type":"message","id":"a1","parentId":"s1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[],"api":"test","provider":"test","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0}}"#,
+    );
+    write_log_fixture(&parent, parent_rows).unwrap();
+    let child = dir.path().join("c.jsonl");
+    write_log_fixture(&child, fork_child_fixture(&parent)).unwrap();
+
+    let manager = SessionManager::open(dir.path(), &sessions, &child).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let selection = runtime
+        .block_on(manager.context_selection_snapshot())
+        .unwrap()
+        .expect("inherited selection");
+    assert_eq!(selection.strategy, "policy/tail");
 }
 
 #[pa_test_scratch::pa_test]
@@ -1176,4 +1216,72 @@ fn adopting_a_child_log_composes_the_parent_prefix() {
     assert!(manager
         .fork_status()
         .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = dir.path().join("v3.jsonl");
+    write_log_fixture(
+        &path,
+        [
+            r#"{"type":"session","id":"v3","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":0}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let mut manager = SessionManager::open(dir.path(), &sessions, &path).unwrap();
+    manager.append_message(user_message("still v3")).unwrap();
+    manager.flush_now().unwrap();
+
+    let parent = sessions.join("p.jsonl");
+    write_log_fixture(&parent, fork_parent_fixture()).unwrap();
+    let rows = crate::session::read::read_entries(&parent).unwrap();
+    let plan = crate::session::fork::ContextFork::shared_at_leaf(
+        crate::session::fork::SessionRef::new("p", None),
+    )
+    .plan(&rows, Some("a1"))
+    .expect("plan");
+    assert!(manager.seed_fork(&plan, &[]).is_err());
+    let edit = pa_types::session::ContextEditEntry {
+        by: "agent".to_string(),
+        changes: vec![pa_types::session::ContextChange::Insert {
+            text: "prepend".to_string(),
+            role: pa_types::session::ContextRole::User,
+            after: pa_types::session::ContextAnchor::Start,
+        }],
+        note: Some("why".to_string()),
+    };
+    assert!(manager.append_context_edit(edit).is_err());
+    assert_eq!(manager.retained_entries().len(), 3, "header + two messages");
+    let reread = crate::session::read::read_entries(&path).unwrap();
+    assert_eq!(reread.len(), 3);
+
+    let mut v4 = SessionManager::persisted(dir.path(), &sessions);
+    let v4_path = v4
+        .new_session(&NewSessionOptions::default())
+        .expect("v4 session path");
+    v4.seed_fork(&plan, &[]).unwrap();
+    let note = pa_types::session::ContextEditEntry {
+        by: "agent".to_string(),
+        changes: vec![pa_types::session::ContextChange::Insert {
+            text: "prepend".to_string(),
+            role: pa_types::session::ContextRole::User,
+            after: pa_types::session::ContextAnchor::Start,
+        }],
+        note: Some("why".to_string()),
+    };
+    v4.append_context_edit(note).unwrap();
+    v4.flush_now().unwrap();
+    let rows = crate::session::read::read_entries(&v4_path).unwrap();
+    assert!(rows
+        .iter()
+        .any(|entry| matches!(entry, FileEntry::ContextFork { .. })));
+    assert!(rows
+        .iter()
+        .any(|entry| matches!(entry, FileEntry::ContextEdit { .. })));
 }

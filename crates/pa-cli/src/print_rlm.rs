@@ -769,6 +769,8 @@ impl RlmSubagentHost for InlineHost {
                 name,
                 session_dir: child_node.session_dir.clone(),
                 model: selector,
+                context_messages: None,
+                context_clamped: false,
             })
         })
     }
@@ -1193,7 +1195,6 @@ mod tests {
             spawned_by_request_id: None,
 
             context: Default::default(),
-            overlay: Vec::new(),
         });
         std::future::poll_fn(|context| {
             assert!(spawn.as_mut().poll(context).is_pending());

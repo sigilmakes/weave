@@ -546,7 +546,6 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
             spawned_by_request_id: None,
 
             context: Default::default(),
-            overlay: Vec::new(),
         })
         .await
         .expect("spawn");

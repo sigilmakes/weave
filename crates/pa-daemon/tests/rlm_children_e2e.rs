@@ -238,7 +238,6 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         thinking: None,
         spawned_by_request_id: None,
         context: Default::default(),
-        overlay: Vec::new(),
     }
 }
 
@@ -256,7 +255,7 @@ async fn spawn_with_parent_context_writes_one_fork_row_and_no_copied_prefix() {
         [
             r#"{"type":"session","id":"parent-session-uuid","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#,
             r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"parent question","timestamp":0}}"#,
-            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}"#,
         ]
         .join("\n")
             + "\n",
@@ -265,7 +264,7 @@ async fn spawn_with_parent_context_writes_one_fork_row_and_no_copied_prefix() {
     let script = write_script(dir.path(), "child answer");
     let children = children(&socket, &agent_dir, &script, 0);
     let mut request = spawn_request("worker-fork", "use the parent");
-    request.context = pa_core::session_engine::rlm_host::SpawnContext::Parent;
+    request.context = pa_core::session_engine::rlm_host::SpawnContext::Full;
     let handle = children.spawn(request).await.expect("spawn");
     let child_dir = agent_dir
         .join("session-artifacts")

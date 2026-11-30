@@ -506,7 +506,6 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
             spawned_by_request_id: None,
 
             context: Default::default(),
-            overlay: Vec::new(),
         })
         .await
         .expect("spawn the child");
@@ -829,7 +828,6 @@ async fn family_edges_never_cross_families_end_to_end() {
                 spawned_by_request_id: None,
 
                 context: Default::default(),
-                overlay: Vec::new(),
             })
             .await
             .expect("spawn the child");
@@ -998,7 +996,6 @@ async fn family_edges_never_cross_families_end_to_end() {
             spawned_by_request_id: None,
 
             context: Default::default(),
-            overlay: Vec::new(),
         })
         .await
         .expect("spawn the grandchild");
@@ -1312,7 +1309,6 @@ async fn parent_renames_a_child_end_to_end() {
             spawned_by_request_id: None,
 
             context: Default::default(),
-            overlay: Vec::new(),
         })
         .await
         .expect("spawn the child");

@@ -50,7 +50,7 @@ pub enum HeaderGateError {
     /// manager's rows against the file's own rows, so the two formats must be
     /// the same one.
     #[error(
-        "session log is format v{version}; this build appends v{supported} and never rewrites an older log"
+        "session log is format v{version}; appending needs at least v{supported}, and this build never rewrites an older log"
     )]
     NotWritable { version: u32, supported: u32 },
     /// The row belongs to a newer format than the log it would be written to.
@@ -74,19 +74,24 @@ pub fn check_header(header: &SessionHeader) -> Result<u32, HeaderGateError> {
     Ok(version)
 }
 
-/// The writable gate: only a log at exactly this build's format may be
-/// resumed or copied into a new session, because both compare or re-label rows
-/// against a current-format file.
+/// The writable gate: a log at the v3 base or newer may be resumed or copied,
+/// because every row written into it is checked against its own version first.
+/// A v1/v2 log has no stable ids and stays read-only.
+///
+/// A v3 log never contains a v4-only row: every durable write goes through
+/// `SessionManager::persist_entry` or the log-tail funnel, and each checks
+/// `required_version` first. A new v4 payload in an ordinary kind must extend
+/// `required_version` at its write site.
 ///
 /// # Errors
 /// [`HeaderGateError::TooNew`] for a newer log, [`HeaderGateError::NotWritable`]
-/// for an older one.
+/// for a v1/v2 one.
 pub fn check_writable_header(header: &SessionHeader) -> Result<u32, HeaderGateError> {
     let version = check_header(header)?;
-    if version != CURRENT_SESSION_VERSION {
+    if version < BASE_SESSION_VERSION {
         return Err(HeaderGateError::NotWritable {
             version,
-            supported: CURRENT_SESSION_VERSION,
+            supported: BASE_SESSION_VERSION,
         });
     }
     Ok(version)
@@ -565,6 +570,7 @@ mod context_tests {
         assert!(text.contains(&format!("reads up to v{current}")), "{text}");
 
         assert!(super::check_writable_header(&header_with(Some(current))).is_ok());
+        assert!(super::check_writable_header(&header_with(Some(3))).is_ok());
         assert!(super::check_writable_header(&header_with(Some(2))).is_err());
         assert!(super::check_writable_header(&header_with(None)).is_err());
     }
@@ -737,12 +743,19 @@ mod context_tests {
             }))),
             4
         );
-        assert_eq!(
-            super::required_version(&parse(serde_json::json!({
-                "type": "context_edit", "id": "e1", "by": "agent",
-                "changes": [{"op": "insert", "text": "x"}]
-            }))),
-            3
-        );
+        for ordinary in [
+            serde_json::json!({"op": "insert", "text": "x"}),
+            serde_json::json!({"op": "insert", "text": "x", "after": -1}),
+            serde_json::json!({"op": "drop", "at": [12, 41]}),
+            serde_json::json!({"op": "replace", "at": 41, "text": "x"}),
+        ] {
+            assert_eq!(
+                super::required_version(&parse(serde_json::json!({
+                    "type": "context_edit", "id": "e1", "by": "agent",
+                    "changes": [ordinary]
+                }))),
+                3
+            );
+        }
     }
 }

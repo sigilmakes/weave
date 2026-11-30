@@ -586,8 +586,8 @@ pub struct ContextForkEntry {
     pub by: ForkAuthor,
 }
 
-/// The create-config form of a fork: the row payload, the borrowed ids the
-/// child must never mint, and the overlay its first edit row carries.
+/// The create-config form of a fork: the row payload and the borrowed ids the
+/// child must never mint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextForkConfig {
@@ -595,8 +595,12 @@ pub struct ContextForkConfig {
     pub payload: ContextForkEntry,
     #[serde(default)]
     pub reserved_ids: Vec<String>,
-    #[serde(default)]
-    pub overlay: Vec<ContextChange>,
+    /// Set when the requested message count was clamped to what the parent had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp: Option<String>,
+    /// Request-visible messages the borrowed window carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<u32>,
 }
 
 /// `type: "branch_summary"`.

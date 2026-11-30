@@ -1590,8 +1590,8 @@ fn an_older_format_log_reads_but_never_attaches_for_append() {
     let error = SessionFile::open_owned_log(&path).unwrap_err().to_string();
     assert!(
         error.contains(&format!(
-            "format v2; this build appends v{}",
-            pa_core::session::CURRENT_SESSION_VERSION
+            "format v2; appending needs at least v{}",
+            pa_core::session::BASE_SESSION_VERSION
         )),
         "{error}"
     );
@@ -1853,4 +1853,91 @@ fn a_branch_selection_naming_an_absent_entry_keeps_the_last_leaf() {
     let store = SessionFile::open(&path).unwrap();
     assert_eq!(store.leaf_id.as_deref(), Some("m1"));
     assert!(SessionFile::open(&path).is_ok());
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_v3_log_attaches_and_appends_an_ordinary_row() {
+    let dir = temp_dir();
+    let path = dir.join("v3-attach.jsonl");
+    write_jsonl_fixture(
+        &path,
+        concat!(
+            r#"{"type":"session","version":3,"id":"v3-attach","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"older","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let mut session = SessionFile::open_owned_log(&path).expect("v3 attaches");
+    session
+        .persist_entry(
+            "message",
+            json!({"message": {"role": "user", "content": "new", "timestamp": 2u64}}),
+        )
+        .expect("an ordinary row appends");
+    let error = session
+        .persist_entry(
+            "context_fork",
+            json!({"parentSessionId": "p", "parentEntryId": "a1", "retention": "shared", "by": "agent"}),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("needs session format v4"),
+        "{error}"
+    );
+    session
+        .persist_entry(
+            "message",
+            json!({"message": {"role": "user", "content": "after refusal", "timestamp": 3u64}}),
+        )
+        .expect("the session stays usable");
+    drop(session);
+    let reopened = SessionFile::open(&path).unwrap();
+    assert_eq!(
+        reopened.header.version,
+        Some(3),
+        "the header never upgrades"
+    );
+    assert_eq!(
+        reopened
+            .entries()
+            .iter()
+            .filter(|entry| entry.type_ == "message")
+            .count(),
+        3
+    );
+    let info = read_session_info(&path).unwrap();
+    assert!(info.resumable, "a v3 log is resumable for ordinary rows");
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_fork_from_a_v3_source_declares_v4() {
+    let dir = temp_dir();
+    let source = dir.join("v3-source.jsonl");
+    write_jsonl_fixture(
+        &source,
+        concat!(
+            r#"{"type":"session","version":3,"id":"v3-source","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"from v3","timestamp":0}}"#,
+            "\n",
+        ),
+    );
+    let forked =
+        pa_core::session::manager::SessionManager::fork_from(&source, &dir, &dir.join("forks"))
+            .expect("a v3 source is forkable");
+    assert_eq!(
+        forked.get_header().and_then(|header| header.version),
+        Some(4),
+        "the fork target is current format"
+    );
+    assert!(
+        forked
+            .get_all_entries()
+            .iter()
+            .any(|entry| matches!(entry, pa_types::session::FileEntry::Message { .. })),
+        "the v3 row copied"
+    );
 }

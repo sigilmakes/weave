@@ -70,16 +70,16 @@ pub(crate) enum LogWireError {
         /// The newest session format this build reads.
         supported: u32,
     },
-    /// An older log is readable, but appending to it would re-label its rows:
+    /// A log older than the oldest appendable format has no stable row ids:
     /// refused before the open, so the session is never attached for writes it
     /// cannot take.
     #[error(
-        "session log is format v{version}; this build appends v{supported} and never rewrites an older log. The file was not changed."
+        "session log is format v{version}; appending needs at least v{supported} and this build never rewrites an older log. The file was not changed."
     )]
     OlderFormat {
         /// The log's declared session format version.
         version: u32,
-        /// The one session format this build appends.
+        /// The oldest session format this build appends.
         supported: u32,
     },
     /// Another writer holds the log.

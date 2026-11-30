@@ -48,11 +48,14 @@ pub enum ForkPoint {
 }
 
 /// How much of the parent path the child keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkSpan {
     Whole,
     TailEntries(u64),
     TailTurns(u64),
+    TailMessages(u64),
+    /// Start at one entry on the parent path and keep through the leaf.
+    FromEntry(String),
 }
 
 /// A requested context fork. Phase 2 supports [`ForkRetention::Shared`] only.
@@ -129,6 +132,17 @@ impl ContextFork {
             entry: pin.clone(),
             leaf: parent_leaf.map(str::to_owned),
         })?;
+        if let ForkSpan::FromEntry(id) = &self.span {
+            if !path
+                .iter()
+                .any(|index| parent_rows[*index].id() == Some(id.as_str()))
+            {
+                return Err(ForkError::PointNotOnPath {
+                    entry: id.clone(),
+                    leaf: parent_leaf.map(str::to_owned),
+                });
+            }
+        }
         let (prefix, clamp) = self.window(parent_rows, &path);
         let first_kept_entry_id = prefix
             .first()
@@ -168,10 +182,10 @@ impl ContextFork {
         parent_rows: &[FileEntry],
         path: &[usize],
     ) -> (Vec<FileEntry>, Option<String>) {
-        let (start, clamp) = match self.span {
+        let (start, clamp) = match &self.span {
             ForkSpan::Whole => (0, None),
             ForkSpan::TailEntries(count) => {
-                let count = usize::try_from(count).unwrap_or(usize::MAX);
+                let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 let start = path.len().saturating_sub(count);
                 let clamp = (count > path.len()).then(|| {
                     format!(
@@ -181,8 +195,45 @@ impl ContextFork {
                 });
                 (start, clamp)
             }
+            ForkSpan::FromEntry(id) => {
+                let start = path
+                    .iter()
+                    .position(|index| parent_rows[*index].id() == Some(id.as_str()))
+                    .unwrap_or(0);
+                (start, None)
+            }
+            ForkSpan::TailMessages(count) => {
+                let target = usize::try_from(*count).unwrap_or(usize::MAX);
+                if target == 0 {
+                    (
+                        path.len(),
+                        Some("tail of 0 messages keeps no rows".to_string()),
+                    )
+                } else {
+                    let visible = path
+                        .iter()
+                        .filter(|index| is_request_visible_message(&parent_rows[**index]))
+                        .count();
+                    let mut seen = 0usize;
+                    let mut start = 0usize;
+                    for (position, index) in path.iter().enumerate().rev() {
+                        if !is_request_visible_message(&parent_rows[*index]) {
+                            continue;
+                        }
+                        seen += 1;
+                        if seen >= target {
+                            start = position;
+                            break;
+                        }
+                    }
+                    let clamp = (target > visible).then(|| {
+                        format!("tail of {target} messages clamped to the parent's {visible}")
+                    });
+                    (start, clamp)
+                }
+            }
             ForkSpan::TailTurns(count) => {
-                let target = usize::try_from(count).unwrap_or(usize::MAX);
+                let target = usize::try_from(*count).unwrap_or(usize::MAX);
                 if target == 0 {
                     (
                         path.len(),
@@ -565,7 +616,16 @@ fn compose_hop(
         return;
     };
     // The parent's own inherited prefix precedes its path window.
-    if let Some(parent_fork) = fork_row_on_branch(&rows) {
+    let parent_fork = fork_row_on_branch(&rows);
+    let parent_first = match &parent_fork {
+        Some(ForkRow::Typed(payload)) => payload.first_kept_entry_id.clone(),
+        _ => None,
+    };
+    let parent_start = parent_first
+        .as_deref()
+        .and_then(|id| path.iter().position(|index| rows[*index].id() == Some(id)))
+        .unwrap_or(0);
+    if let Some(parent_fork) = parent_fork {
         compose_hop(
             parent_fork,
             source,
@@ -580,12 +640,33 @@ fn compose_hop(
         .as_deref()
         .and_then(|id| path.iter().position(|index| rows[*index].id() == Some(id)))
         .filter(|start| *start <= path.len().saturating_sub(1))
-        .unwrap_or(0);
+        .unwrap_or(parent_start)
+        .max(parent_start);
+    if let Some(id) = payload.first_kept_entry_id.as_deref() {
+        if path.iter().any(|index| rows[*index].id() == Some(id)) {
+            if start > parent_start {
+                // The window starts after the parent's first own row, so the
+                // parent's inherited prefix is outside it.
+                composed.prefix.clear();
+            }
+        } else if let Some(position) = composed
+            .prefix
+            .iter()
+            .position(|borrowed| borrowed.entry.id() == Some(id))
+        {
+            composed.prefix = composed.prefix.split_off(position);
+        }
+    }
     let pin_position = path.len().saturating_sub(1);
     let kept: Vec<usize> = path[start..=pin_position]
         .iter()
         .copied()
-        .filter(|index| !matches!(rows[*index], FileEntry::Header { .. }))
+        .filter(|index| {
+            !matches!(
+                rows[*index],
+                FileEntry::Header { .. } | FileEntry::ContextFork { .. }
+            )
+        })
         .collect();
     let connect_to = composed
         .prefix
@@ -806,6 +887,16 @@ fn last_entry_id(rows: &[FileEntry]) -> Option<String> {
     })
 }
 
+fn is_request_visible_message(entry: &FileEntry) -> bool {
+    let FileEntry::Message { message, .. } = entry else {
+        return false;
+    };
+    matches!(
+        message,
+        AgentMessage::User(_) | AgentMessage::Assistant(_) | AgentMessage::ToolResult(_)
+    )
+}
+
 fn is_user_turn_entry(entry: &FileEntry) -> bool {
     let FileEntry::Message { message, .. } = entry else {
         return false;
@@ -991,6 +1082,40 @@ mod tests {
     }
 
     #[test]
+    fn tail_messages_counts_only_request_visible_messages_and_clamps() {
+        let rows = parse(&[
+            &header("p"),
+            &user("u1", "", "one"),
+            &assistant("a1", "u1"),
+            r#"{"type":"context_edit","id":"e1","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","changes":[]}"#,
+            &user("u2", "e1", "two"),
+            &assistant("a2", "u2"),
+        ]);
+        let plan = ContextFork {
+            parent: SessionRef::new("p", None),
+            at: ForkPoint::Leaf,
+            span: ForkSpan::TailMessages(2),
+            retention: ForkRetention::Shared,
+            by: ForkAuthor::Agent,
+        }
+        .plan(&rows, Some("a2"))
+        .expect("plan");
+        assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u2"));
+        assert_eq!(plan.prefix.len(), 2, "the edit row is not request-visible");
+        let clamped = ContextFork {
+            parent: SessionRef::new("p", None),
+            at: ForkPoint::Leaf,
+            span: ForkSpan::TailMessages(9),
+            retention: ForkRetention::Shared,
+            by: ForkAuthor::Agent,
+        }
+        .plan(&rows, Some("a2"))
+        .expect("plan");
+        assert_eq!(clamped.first_kept_entry_id.as_deref(), Some("u1"));
+        assert!(clamped.clamp.is_some());
+    }
+
+    #[test]
     fn plan_tail_entries_clamps_at_the_root() {
         let plan = plan(ForkSpan::TailEntries(50));
         assert_eq!(plan.prefix.len(), 4);
@@ -1131,7 +1256,7 @@ mod tests {
             &user("u1", "pf", "one"),
             &assistant("a1", "u1"),
         ]);
-        let own = child_rows(&fork_row("f1", "c", "p", "a1", "u1"));
+        let own = child_rows(&fork_row("f1", "c", "p", "a1", "g1"));
         let source = MemorySource::new([("p", parent), ("g", grandparent)]);
         let composed = compose(&own, &source);
         assert!(composed.unresolved.is_empty(), "{:?}", composed.unresolved);

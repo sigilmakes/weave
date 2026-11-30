@@ -46,10 +46,30 @@ impl SessionManager {
             .is_some_and(super::window::WindowedSessionStore::retained_whole_file)
             && self.append_ownership == super::window::AppendOwnership::SessionLeaseHeld;
         async move {
+            let attach_prefix =
+                |prefix: Vec<pa_types::session::FileEntry>,
+                 rows: Vec<pa_types::session::FileEntry>| {
+                    if prefix.is_empty() {
+                        return rows;
+                    }
+                    let fork = crate::session::fork::fork_row_on_branch(&rows);
+                    let Some(crate::session::fork::ForkRow::Typed(payload)) = fork else {
+                        let mut joined = prefix;
+                        joined.extend(rows);
+                        return joined;
+                    };
+                    let connect_to = crate::session::fork::last_id(&prefix).map(str::to_owned);
+                    let mut prefix = prefix;
+                    let attached = crate::session::fork::attach(
+                        rows,
+                        connect_to.as_deref(),
+                        &payload.parent_entry_id,
+                    );
+                    prefix.extend(attached);
+                    prefix
+                };
             if fast_path {
-                let mut rows = prefix;
-                rows.extend(retained);
-                return Ok(rows);
+                return Ok(attach_prefix(prefix, retained));
             }
             let mut entries = match path {
                 Some(path) => {
@@ -70,9 +90,7 @@ impl SessionManager {
                     .into_iter()
                     .filter(|entry| entry.id().is_some_and(|id| !ids.contains(id))),
             );
-            let mut rows = prefix;
-            rows.extend(entries);
-            Ok(rows)
+            Ok(attach_prefix(prefix, entries))
         }
     }
 
@@ -83,7 +101,7 @@ impl SessionManager {
     ) -> impl std::future::Future<Output = anyhow::Result<Option<pa_types::session::ContextSelection>>>
            + Send
            + 'static {
-        let selection=self.file_entries.iter().rev().find(|entry|matches!(entry,FileEntry::Custom{payload,..} if payload.custom_type==pa_types::session::CONTEXT_SELECTION_CUSTOM_TYPE)).cloned();
+        let selection=self.composed_rows().iter().rev().find(|entry|matches!(entry,FileEntry::Custom{payload,..} if payload.custom_type==pa_types::session::CONTEXT_SELECTION_CUSTOM_TYPE)).cloned();
         let complete = self.window.is_none() || selection.is_some();
         let snapshot = self.history_snapshot();
         async move {

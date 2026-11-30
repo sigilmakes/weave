@@ -19,6 +19,8 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    context_messages: int | None = None
+    context_clamped: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,11 +105,14 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
     model = payload.get("model")
     if not all(isinstance(value, str) and value for value in (child_id, name, session_dir, model)):
         raise RuntimeError("rlm.spawn returned an invalid spawn handle")
+    context_messages = payload.get("context_messages")
     return RLMSpawnHandle(
         rlm_child_id=child_id,
         name=name,
         session_dir=Path(session_dir),
         model=model,
+        context_messages=context_messages if isinstance(context_messages, int) else None,
+        context_clamped=payload.get("context_clamped") is True,
     )
 
 
@@ -171,8 +176,7 @@ async def spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
-    context: str | None = None,
-    overlay: list[dict[str, Any]] | None = None,
+    context: str | dict[str, int] | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -180,20 +184,21 @@ async def spawn(
     ``model`` selects a child with an exact ``provider/model`` selector.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
-    ``context`` borrows this session's context without copying it: 'parent' keeps the
-    whole current view, 'recent' keeps the last two turns, and 'none' (the default)
-    starts empty.
-    ``overlay`` is a list of context changes applied to the child's borrowed view,
-    in order, as its first edit row; it needs a borrowed context.
+    ``context`` borrows this session's context without copying it: 'full' keeps the
+    whole live view, ``{"messages": N}`` keeps the last N request-visible messages,
+    and 'none' (the default) starts empty. A child sees that exact contiguous slice;
+    curate with a narrower slice or edit its own view after spawn.
     """
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
-    if context not in (None, "none", "parent", "recent"):
-        raise ValueError("context must be 'none', 'parent', or 'recent'")
-    if overlay is not None and not isinstance(overlay, list):
-        raise TypeError(f"overlay must be a list, got {type(overlay).__name__}")
-    if overlay and context in (None, "none"):
-        raise ValueError("overlay needs context='parent' or context='recent'")
+    if context not in (None, "none", "full") and not (
+        isinstance(context, dict)
+        and set(context) == {"messages"}
+        and isinstance(context["messages"], int)
+        and not isinstance(context["messages"], bool)
+        and context["messages"] > 0
+    ):
+        raise ValueError("context must be 'none', 'full', or {'messages': N} with N > 0")
     kwargs: dict[str, Any] = {"name": name}
     if model is not None:
         kwargs["model"] = model
@@ -201,8 +206,6 @@ async def spawn(
         kwargs["thinking"] = thinking
     if context is not None:
         kwargs["context"] = context
-    if overlay is not None:
-        kwargs["overlay"] = overlay
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
@@ -531,8 +534,7 @@ class _RLMNamespace:
         name: str,
         model: str | None = None,
         thinking: str | None = None,
-        context: str | None = None,
-        overlay: list[dict[str, Any]] | None = None,
+        context: str | dict[str, int] | None = None,
     ) -> RLMSpawnHandle:
         return await spawn(
             prompt,
@@ -540,7 +542,6 @@ class _RLMNamespace:
             model=model,
             thinking=thinking,
             context=context,
-            overlay=overlay,
         )
 
     async def create_session(
