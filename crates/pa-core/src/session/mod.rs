@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod fork;
 mod history;
 pub mod region;
+pub use history::{request_window, RequestWindow};
 pub(crate) use history::{walk_history, HistoryWalk};
 pub use pa_types::session_view::UsageDrift;
 pub mod manager;

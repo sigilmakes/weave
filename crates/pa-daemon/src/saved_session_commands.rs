@@ -140,6 +140,9 @@ fn fork_children_of(session_path: &std::path::Path, sessions_dir: &std::path::Pa
             let Ok(line) = line else {
                 return false;
             };
+            if !line.contains("context_fork") {
+                return false;
+            }
             let Ok(pa_types::session::FileEntry::ContextFork { payload, .. }) =
                 serde_json::from_str::<pa_types::session::FileEntry>(&line)
             else {
@@ -1304,6 +1307,26 @@ mod fork_delete_guard_tests {
         assert_eq!(refused["ok"], false);
         assert!(refused["error"].as_str().unwrap().contains("borrowed by"));
         assert!(parent.exists(), "the delete choke point leaves the parent");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn delete_scan_skips_non_fork_lines() {
+        let dir = std::env::temp_dir().join(format!("pa-fork-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parent = dir.join("p.jsonl");
+        write(
+            &parent,
+            &[
+                json!({"type":"session","id":"p","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            ],
+        );
+        std::fs::write(
+            dir.join("noise.jsonl"),
+            "{\"type\":\"message\",\"id\":\"m\",\"parentId\":null,\"timestamp\":\"x\",\"message\":\"not-a-message\"}\n",
+        )
+        .unwrap();
+        assert!(fork_children_of(&parent, &dir).is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -145,6 +145,31 @@ pub struct HistoryWalk {
     current_edit: Option<(usize, Option<String>)>,
 }
 
+/// One request window resolved back to record or edit-row ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestWindow {
+    /// The row that starts the borrowed prefix: a record row, or the edit row
+    /// that produced an inserted first message.
+    pub first_kept_entry_id: String,
+    /// The row at the pin: a record row, or the edit row for the last inserted
+    /// message.
+    pub last_entry_id: String,
+    /// Request-visible messages the window carries after the sent-message
+    /// repair.
+    pub messages: usize,
+}
+
+/// Resolve the last `count` request-visible messages of one leaf to the rows a
+/// fork can borrow.
+#[must_use]
+pub fn request_window(
+    entries: &[FileEntry],
+    leaf: Option<&str>,
+    count: usize,
+) -> Option<RequestWindow> {
+    walk_history(entries, leaf).request_window(count)
+}
+
 impl HistoryWalk {
     /// Provenance captured on this pass.
     #[must_use]
@@ -270,6 +295,37 @@ impl HistoryWalk {
     #[must_use]
     pub fn message_count(&self) -> usize {
         sent_count(&self.entries)
+    }
+
+    /// Resolve the last `count` sent messages to the rows a fork can borrow.
+    /// The first kept message maps to its source row, or to the edit row that
+    /// produced it when it was inserted. `None` when the view sends nothing.
+    #[must_use]
+    pub fn request_window(&self, count: usize) -> Option<RequestWindow> {
+        let results = result_ids(&self.entries);
+        let sent: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let message = entry.message.as_ref()?;
+                if let AgentMessage::Assistant(assistant) = message {
+                    if strands_row(assistant, &results) {
+                        return None;
+                    }
+                }
+                Some(index)
+            })
+            .collect();
+        let start = sent.len().saturating_sub(count);
+        let kept = &sent[start..];
+        let first = window_entry_id(&self.entries[*kept.first()?])?;
+        let last = window_entry_id(&self.entries[*kept.last()?])?;
+        Some(RequestWindow {
+            first_kept_entry_id: first,
+            last_entry_id: last,
+            messages: kept.len(),
+        })
     }
 
     /// A record-backed entry by id, live or dropped from the live view.
@@ -1129,6 +1185,15 @@ fn strands_row(assistant: &AssistantMessage, results: &HashSet<&str>) -> bool {
             .content
             .iter()
             .all(|block| unpaired(block, results))
+}
+
+fn window_entry_id(entry: &HistoryEntry) -> Option<String> {
+    entry.id.clone().or_else(|| {
+        entry
+            .inserted
+            .as_ref()
+            .map(|inserted| inserted.edit.clone())
+    })
 }
 
 /// The number of messages `sent_messages` returns, counted without cloning.
@@ -2869,5 +2934,63 @@ mod tests {
                 "the count agrees with the request the repair builds"
             );
         }
+    }
+    #[test]
+    fn request_window_resolves_inserted_and_dropped_views_to_record_rows() {
+        let lines = [
+            header(),
+            user_row("u1", "", "one"),
+            assistant_row(
+                "a1",
+                "u1",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+            user_row("u2", "a1", "two"),
+            edit_row(
+                "e1",
+                "u2",
+                &serde_json::json!([{"op": "insert", "text": "inserted", "role": "user", "after": 2}]),
+            ),
+            assistant_row(
+                "a2",
+                "e1",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let full = request_window(&entries, Some("a2"), usize::MAX).expect("full window");
+        assert_eq!(full.first_kept_entry_id, "u1");
+        assert_eq!(full.last_entry_id, "a2");
+        assert_eq!(full.messages, 5, "the inserted message is sent");
+        let inserted = request_window(&entries, Some("a2"), 2).expect("inserted boundary");
+        assert_eq!(inserted.first_kept_entry_id, "e1");
+        assert_eq!(inserted.last_entry_id, "a2");
+        assert_eq!(inserted.messages, 2);
+
+        let lines = [
+            header(),
+            user_row("u1", "", "one"),
+            assistant_row(
+                "a1",
+                "u1",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+            user_row("u2", "a1", "two"),
+            assistant_row(
+                "a2",
+                "u2",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+            edit_row(
+                "e2",
+                "a2",
+                &serde_json::json!([{"op": "drop", "at": [0, 1]}]),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let dropped = request_window(&entries, Some("e2"), 1).expect("dropped window");
+        assert_eq!(dropped.first_kept_entry_id, "a2");
+        assert_eq!(dropped.last_entry_id, "a2");
+        assert_eq!(dropped.messages, 1);
     }
 }

@@ -80,64 +80,36 @@ async fn plan_spawn_fork(
             _ => None,
         })
         .collect();
-    let visible: Vec<&pa_types::session_view::ViewEntry> = view
-        .live
-        .entries
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.role,
-                pa_types::session::ContextRole::User
-                    | pa_types::session::ContextRole::Assistant
-                    | pa_types::session::ContextRole::Tool
-            ) && entry.id.is_some()
-                && !entry
-                    .source
-                    .is_some_and(|source| archive_sources.contains(&(source as usize)))
-        })
-        .collect();
-    let (start, actual) = match request.context {
+    let records = pa_core::session::view::rows_without_header(&composed_rows);
+    let (requested, span_label) = match request.context {
         pa_core::session_engine::rlm_host::SpawnContext::None => unreachable!("none returned"),
-        pa_core::session_engine::rlm_host::SpawnContext::Full => (0, visible.len()),
+        pa_core::session_engine::rlm_host::SpawnContext::Full => (usize::MAX, None),
         pa_core::session_engine::rlm_host::SpawnContext::Messages(count) => {
-            let count = usize::try_from(count).unwrap_or(usize::MAX);
-            (
-                visible.len().saturating_sub(count),
-                count.min(visible.len()),
-            )
+            (usize::try_from(count).unwrap_or(usize::MAX), Some(count))
         }
     };
-    let kept = &visible[start..];
-    let (Some(first), Some(last)) = (
-        kept.first().and_then(|entry| entry.id.clone()),
-        kept.last().and_then(|entry| entry.id.clone()),
-    ) else {
+    let Some(window) = pa_core::session::request_window(&records, leaf.as_deref(), requested)
+    else {
         return Ok(None);
     };
     if let Some(archive_source) = archive_sources.iter().min() {
-        let first_source = kept
-            .first()
-            .and_then(|entry| entry.source)
-            .map_or(0, |source| source as usize);
+        let first_source = record_rows
+            .iter()
+            .position(|entry| entry.id() == Some(window.first_kept_entry_id.as_str()))
+            .unwrap_or(0);
         if first_source <= *archive_source {
             anyhow::bail!(
                 "rlm.spawn context: the parent's native archive cannot be borrowed; choose a window after it"
             );
         }
     }
-    let clamp = matches!(
-        request.context,
-        pa_core::session_engine::rlm_host::SpawnContext::Messages(_)
-    )
-    .then(|| {
-        let requested = match request.context {
-            pa_core::session_engine::rlm_host::SpawnContext::Messages(count) => count,
-            _ => 0,
-        };
+    let actual = window.messages;
+    let first = window.first_kept_entry_id;
+    let last = window.last_entry_id;
+    let clamp = span_label.and_then(|requested| {
         (actual < requested as usize)
             .then(|| format!("tail of {requested} messages clamped to the parent's {actual}"))
-    })
-    .flatten();
+    });
     let span = pa_core::session::fork::ForkSpan::FromEntry(first);
     let fork = pa_core::session::fork::ContextFork {
         parent: pa_core::session::fork::SessionRef::new(
@@ -156,11 +128,7 @@ async fn plan_spawn_fork(
         payload: plan.payload,
         reserved_ids: plan.reserved_ids,
         clamp: clamp.or(plan.clamp),
-        messages: matches!(
-            request.context,
-            pa_core::session_engine::rlm_host::SpawnContext::Messages(_)
-        )
-        .then_some(actual as u32),
+        messages: Some(actual.min(u32::MAX as usize) as u32),
     }))
 }
 
@@ -989,7 +957,52 @@ mod fork_plan_tests {
         .unwrap()
         .expect("whole fork");
         assert_eq!(whole.payload.first_kept_entry_id.as_deref(), Some("u1"));
+        assert_eq!(whole.messages, Some(4), "full reports its count");
         assert!(whole.reserved_ids.contains(&"u1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_inserted_message_is_a_real_window_boundary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.jsonl");
+        let rows = [
+            json!({"type":"session","id":"p","version":4,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"one","timestamp":0}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+            json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"two","timestamp":0}}),
+            json!({"type":"context_edit","id":"e1","parentId":"u2","timestamp":"2026-01-01T00:00:04Z","by":"agent","changes":[{"op":"insert","text":"inserted","role":"user","after":2}]}),
+            json!({"type":"message","id":"a2","parentId":"e1","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","api":"test","provider":"p","model":"m","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}}),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        let full = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Full),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("full fork");
+        assert_eq!(full.messages, Some(5), "the inserted message is sent");
+        assert_eq!(full.payload.first_kept_entry_id.as_deref(), Some("u1"));
+        let last_two = plan_spawn_fork(
+            &request(pa_core::session_engine::rlm_host::SpawnContext::Messages(2)),
+            &identity(&path),
+        )
+        .await
+        .unwrap()
+        .expect("inserted boundary");
+        assert_eq!(last_two.messages, Some(2));
+        assert_eq!(
+            last_two.payload.first_kept_entry_id.as_deref(),
+            Some("e1"),
+            "the boundary is the edit row that produced the inserted message"
+        );
+        assert_eq!(last_two.payload.parent_entry_id, "a2");
     }
 
     #[tokio::test]
