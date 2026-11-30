@@ -1,3 +1,0 @@
-- Weave no longer ships or installs through a portable channel: `install-rust.sh`, `install.ps1`, the npm migration bridge, the legacy native-compat overlay, and the release channel-manifest tooling are removed. Nix is the only supported installation.
-- `wv update` never contacts Prime Intellect infrastructure. On a Nix-managed install it prints `cd /config && just update-weave` and exits 75; a binary no package manager claims prints the same instruction instead of fetching an installer. The Prime R2 download base, the `app.primeintellect.ai` installer URL, and `--prime-agent-bootstrap` are gone.
-- The updater's refusal text now names `just update-weave`.

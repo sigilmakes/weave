@@ -67,7 +67,15 @@ pub fn register_history_handlers(
             Box::pin(async move {
                 let runtime = bound_runtime(&weak)?;
                 let requests = upgrade(&weak)?;
-                edit(&requests, &runtime, &selector_of(&payload.data)).await
+                let selector = selector_of(&payload.data);
+                if payload.data.get("changes").is_some() {
+                    return Ok(region::Refusal::new(
+                        "bad-selector",
+                        "a span edit computes its own changes from the selector; drop the `changes` list".to_string(),
+                    )
+                    .value("edit", &selector));
+                }
+                edit(&requests, &runtime, &selector).await
             })
         }),
     );
@@ -621,6 +629,36 @@ mod tests {
         assert_eq!(written["ok"], true);
         assert_eq!(written["action"], "replaced");
         assert_ne!(std::fs::read(&file).unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_changes_list_is_refused_rather_than_ignored() {
+        let (_dir, session, file) = padded_session(6);
+        let before = std::fs::read(&file).unwrap();
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let refused = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turn": 2, "text": "s"},
+            "changes": [{"op": "drop", "at": "u1"}],
+        })))
+        .await
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["kind"], "bad-selector");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("computes its own changes"),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "a refusal writes nothing"
+        );
+        let runtime = requests.bound().unwrap();
+        assert_eq!(edit_rows(&*runtime.session.lock().await), 0);
     }
 
     #[tokio::test]

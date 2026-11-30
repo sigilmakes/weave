@@ -1,1 +1,0 @@
-- `wv model list` now warns on stderr when model discovery fails for a configured provider, naming the source and reason, instead of only saying that no models are available.

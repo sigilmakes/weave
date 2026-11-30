@@ -1,2 +1,0 @@
-- Model and MCP-service catalog snapshots now ship as committed repo data (`catalog/models.bundled.json`, `catalog/mcp-services.bundled.json`). Nix builds and the release packager read those files instead of downloading them from a vendor-hosted catalog repository at build time.
-- Catalog startup no longer contacts a remote aggregate: the shipped snapshot is the source, so a model refresh reports the aggregate sources as unconfigured instead of fetching them. Provider discovery, the credentialed `prime-inference` catalog, and their caching are unchanged.
