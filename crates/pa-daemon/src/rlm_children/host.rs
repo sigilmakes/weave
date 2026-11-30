@@ -418,7 +418,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 context_messages: fork_context
                     .and_then(|(messages, _)| messages)
                     .map(|messages| messages as usize),
-                context_clamped: fork_context.is_some_and(|(_, clamped)| clamped),
+                context_adjusted: fork_context.is_some_and(|(_, adjusted)| adjusted),
             })
         })
     }

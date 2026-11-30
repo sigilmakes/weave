@@ -770,7 +770,7 @@ impl RlmSubagentHost for InlineHost {
                 session_dir: child_node.session_dir.clone(),
                 model: selector,
                 context_messages: None,
-                context_clamped: false,
+                context_adjusted: false,
             })
         })
     }

@@ -595,7 +595,8 @@ pub struct ContextForkConfig {
     pub payload: ContextForkEntry,
     #[serde(default)]
     pub reserved_ids: Vec<String>,
-    /// Set when the requested message count was clamped to what the parent had.
+    /// Set when the borrowed window was adjusted: clamped to what the parent
+    /// had, or widened to keep a tool exchange together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clamp: Option<String>,
     /// Request-visible messages the borrowed window carries.

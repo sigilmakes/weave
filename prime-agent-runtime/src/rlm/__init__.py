@@ -20,7 +20,8 @@ class RLMSpawnHandle:
     session_dir: Path
     model: str
     context_messages: int | None = None
-    context_clamped: bool = False
+    # The window was clamped to a shorter parent or widened to keep a tool exchange.
+    context_adjusted: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,7 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
         session_dir=Path(session_dir),
         model=model,
         context_messages=context_messages if isinstance(context_messages, int) else None,
-        context_clamped=payload.get("context_clamped") is True,
+        context_adjusted=payload.get("context_adjusted") is True,
     )
 
 

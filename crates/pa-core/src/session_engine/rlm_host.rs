@@ -42,8 +42,10 @@ pub struct RlmSpawnHandle {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_messages: Option<usize>,
+    /// The borrowed window was adjusted: clamped to a shorter parent, or
+    /// widened to keep a tool exchange together.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub context_clamped: bool,
+    pub context_adjusted: bool,
 }
 
 /// `rlm.create_session` handle: one resident depth-0 daemon session.
@@ -960,7 +962,7 @@ mod tests {
                     session_dir: "/tmp/sub-1".into(),
                     model: "p/m".into(),
                     context_messages: None,
-                    context_clamped: false,
+                    context_adjusted: false,
                 })
             })
         }
