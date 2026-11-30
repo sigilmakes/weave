@@ -135,6 +135,7 @@ class HistorySurfaceTest(unittest.TestCase):
             "after": {"entries": 30, "estimate": 73900},
             "used_after": 74120,
             "kept_notes": 0,
+            "widened": False,
         }
         history, host = history_namespace({"history.status": STATUS, "history.edit": reply, "history.read": STATUS})
         status = asyncio.run(history.status())
@@ -147,6 +148,7 @@ class HistorySurfaceTest(unittest.TestCase):
         )
         self.assertEqual(receipt["turns"], [[37, 37]], "the pre-edit bounds reach the model")
         self.assertEqual(receipt["used_after"], 74120)
+        self.assertFalse(receipt["widened"])
 
     def test_edit_puts_text_in_the_one_selector_dict(self):
         history, host = history_namespace({"history.edit": {"ok": True, "action": "appended", "turns": []}})

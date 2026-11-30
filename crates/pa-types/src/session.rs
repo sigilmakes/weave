@@ -544,10 +544,14 @@ impl<'de> Deserialize<'de> for ContextChange {
 pub struct ContextEditEntry {
     pub by: String,
     pub changes: Vec<ContextChange>,
+    /// A free-form note an older writer attached. A reader that does not model
+    /// it still applies the changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the edit did, as the writer measured it. Additive: a reader without
     /// this field applies the changes and drops only the effect record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<ContextEditNote>,
+    pub effect: Option<ContextEditNote>,
 }
 
 /// The verb an edit performed: a span replaced by text, a span dropped, or a
@@ -1393,20 +1397,22 @@ mod tests {
     }
 
     #[test]
-    fn edit_note_is_additive_and_omitted_when_absent() {
+    fn edit_effect_is_additive_and_omitted_when_absent() {
         let without = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[]}"#;
         let FileEntry::ContextEdit { payload, .. } = entry(without) else {
             panic!("expected a context edit entry");
         };
         assert_eq!(payload.note, None);
+        assert_eq!(payload.effect, None);
         let out = serde_json::to_string(&entry(without)).unwrap();
         assert!(!out.contains("note"), "{out}");
-        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[],"note":{"kind":"collapse","turns":[12,19],"widened":true,"tokensBefore":4182,"tokensAfter":310,"anchorKind":"ids"}}"#;
+        assert!(!out.contains("effect"), "{out}");
+        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[],"effect":{"kind":"collapse","turns":[12,19],"widened":true,"tokensBefore":4182,"tokensAfter":310,"anchorKind":"ids"}}"#;
         let FileEntry::ContextEdit { payload, .. } = entry(with) else {
             panic!("expected a context edit entry");
         };
         assert_eq!(
-            payload.note,
+            payload.effect,
             Some(ContextEditNote {
                 kind: ContextEditKind::Collapse,
                 turns: vec![12, 19],
@@ -1420,16 +1426,40 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_that_does_not_model_the_note_still_applies_the_changes() {
-        let row = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[{"op":"drop","at":[1,3]}],"note":{"kind":"drop","turns":[1,2],"tokensBefore":400,"tokensAfter":0,"anchorKind":"position"},"future":true}"#;
+    fn an_old_text_note_still_parses_and_keeps_its_changes() {
+        let row = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[{"op":"drop","at":[1,3]}],"note":"why"}"#;
+        let FileEntry::ContextEdit { payload, .. } = entry(row) else {
+            panic!("an old note row stays a context edit");
+        };
+        assert_eq!(payload.note.as_deref(), Some("why"));
+        assert_eq!(payload.effect, None);
+        assert_eq!(payload.changes.len(), 1);
+        assert_roundtrips(row);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ReaderWithoutEffect {
+        #[allow(dead_code)]
+        by: String,
+        changes: Vec<ContextChange>,
+    }
+
+    #[test]
+    fn a_reader_that_does_not_model_the_effect_still_applies_the_changes() {
+        let row = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[{"op":"drop","at":[1,3]}],"effect":{"kind":"drop","turns":[1,2],"tokensBefore":400,"tokensAfter":0,"anchorKind":"position"},"future":true}"#;
         let FileEntry::ContextEdit { payload, .. } = entry(row) else {
             panic!("expected a context edit entry");
         };
-        let note = payload.note.expect("the note it models");
-        assert_eq!(note.kind, ContextEditKind::Drop);
-        assert_eq!(note.anchor_kind, ContextAnchorKind::Position);
-        assert_eq!(note.turns, vec![1, 2]);
+        let effect = payload.effect.expect("the effect it models");
+        assert_eq!(effect.kind, ContextEditKind::Drop);
+        assert_eq!(effect.anchor_kind, ContextAnchorKind::Position);
+        assert_eq!(effect.turns, vec![1, 2]);
         assert_eq!(payload.changes.len(), 1);
+
+        let reader: ReaderWithoutEffect =
+            serde_json::from_value(serde_json::to_value(entry(row)).unwrap())
+                .expect("a reader without the field still parses the row");
+        assert_eq!(reader.changes.len(), 1);
     }
 
     #[test]

@@ -102,12 +102,13 @@ request figure the next call reports, and the inserted notes the edit kept:
 {"ok": True, "action": "replaced", "turns": [[12, 19]],
  "before": {"entries": 42, "estimate": 94382},
  "after": {"entries": 30, "estimate": 73900},
- "used_after": 74120, "kept_notes": 0}
+ "used_after": 74120, "kept_notes": 0, "widened": False}
 ```
 
 - **Whole turns.** A span widens outward to whole turns, and then across a tool
   call and its result when a queued message split the pair between turns: one
-  side cannot leave without the other. The row's note records `widened: true`.
+  side cannot leave without the other. The row's effect records `widened: true`,
+  the receipt repeats it, and `/tree` appends `\u{00b7} widened`.
 - **Text lands at the anchor.** A span that starts at the view root inserts
   before the first row (`after: "start"`); every other span inserts after the
   row before it, never at the end of the view.
@@ -115,7 +116,9 @@ request figure the next call reports, and the inserted notes the edit kept:
   `no-gain`; so does a span that holds only notes.
 - **The archive stays compaction's.** A span that covers the summary the request
   replays refuses `covers-archive`, and its `fix` is the turns after the
-  summary: `{"turns": [first_turn_after_the_summary, last_addressable]}`.
+  summary: `{"turns": [first_turn_after_the_summary, last_addressable]}`. This
+  holds for a portable summary message and for a native archive's view-only
+  summary, which shares turn 1 with the first kept turn behind it.
 - **Pairing.** A pair that would have to reach into the turn being served cannot
   leave together, so the call refuses `pairing` with nothing written.
 - **Staleness.** A message appended between the snapshot and the write makes the
@@ -131,16 +134,21 @@ request figure the next call reports, and the inserted notes the edit kept:
 
 `{"at_end": True, "text": "…"}` appends a note the request never carries.
 
-The effect is part of the row, so a reader does not have to replay the edit:
+The effect is part of the row, in its own additive field, so a reader that does
+not model it still applies the changes:
 
 ```json
-"note": {"kind": "collapse", "turns": [12, 19], "widened": false,
-         "tokensBefore": 4182, "tokensAfter": 310, "anchorKind": "ids"}
+"effect": {"kind": "collapse", "turns": [12, 19], "widened": false,
+           "tokensBefore": 4182, "tokensAfter": 310, "anchorKind": "ids"}
 ```
 
-`/tree` renders that as `[edit turns 12-19 · 4,182 → 310 · −3,872]`, and keeps
-`[context edit: N changes]` for a row written before notes existed.
+A note an older writer put in `note` stays a string and still parses.
 
-A collapse writes the v4 start anchor and the effect note. A session log still
-at v3 refuses that row at the writer, so the call answers `ok: false` with kind
-`refused`, names the session's format, and writes nothing.
+`/tree` renders the effect as `[edit turns 12-19 · 4,182 → 310 · −3,872]`, and
+keeps `[context edit: N changes]` for a row without one.
+
+A collapse writes the v4 start anchor and the effect record. A log at format v3
+still takes a mid-view collapse and an `at_end` note: the writer drops `effect`
+and stores only the changes, so the row stays v3. A span that starts at the
+first turn needs the v4 start anchor, so on a v3 log it refuses `needs-v4`,
+names the start anchor, and writes nothing.

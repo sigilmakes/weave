@@ -193,18 +193,33 @@ async fn edit(
             Ok(plan) => plan,
             Err(refusal) => return Ok(refusal.value("edit", selector)),
         };
-        if crate::session::edit_version(&plan.entry) > head.version {
+        let mut entry = plan.entry;
+        if head.version < 4 {
+            if starts_at_the_first_turn(&entry) {
+                return Ok(region::Refusal::new(
+                    "needs-v4",
+                    format!(
+                        "the span starts at the first turn, which needs the v4 start anchor; this log is format v{}",
+                        head.version
+                    ),
+                )
+                .value("edit", selector));
+            }
+            entry.effect = None;
+        }
+        let required = crate::session::edit_version(&entry);
+        if required > head.version {
             return Ok(region::Refusal::new(
-                "refused",
+                "needs-v4",
                 format!(
-                    "this session's log is format v{}; the edit records a v4 row (a start anchor or an effect note), so nothing was written",
+                    "a context edit row needs format v{required}; this log is format v{}",
                     head.version
                 ),
             )
             .value("edit", selector));
         }
         let before = region::size(&walk);
-        if let Err(message) = walk.apply(&plan.entry, now_millis()) {
+        if let Err(message) = walk.apply(&entry, now_millis()) {
             return Ok(region::Refusal::refused(message).value("edit", selector));
         }
         let after = region::size(&walk);
@@ -212,7 +227,7 @@ async fn edit(
             let mut session = runtime.session.lock().await;
             let unchanged = record_head(&session) == head;
             if unchanged {
-                session.append_context_edit(plan.entry.clone())?;
+                session.append_context_edit(entry.clone())?;
             }
             unchanged
         };
@@ -241,9 +256,22 @@ async fn edit(
             "after": after,
             "used_after": used_after,
             "kept_notes": plan.kept_notes,
+            "widened": plan.widened,
         }));
     }
     Ok(region::Refusal::stale().value("edit", selector))
+}
+
+fn starts_at_the_first_turn(entry: &pa_types::session::ContextEditEntry) -> bool {
+    entry.changes.iter().any(|change| {
+        matches!(
+            change,
+            pa_types::session::ContextChange::Insert {
+                after: pa_types::session::ContextAnchor::Start,
+                ..
+            }
+        )
+    })
 }
 
 /// What the edit's plan was resolved against: the leaf, the row count, the
@@ -609,6 +637,7 @@ mod tests {
         assert_eq!(written["action"], "replaced");
         assert_eq!(written["turns"], json!([[1, 3]]));
         assert_eq!(written["kept_notes"], 0);
+        assert_eq!(written["widened"], false);
         assert!(
             written["used_after"].as_u64().is_some(),
             "the receipt reports the assembled figure"
@@ -735,10 +764,11 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         let path = dir.path().join("v3.jsonl");
         let first = format!("m0{}", "x".repeat(200));
+        let second = format!("m1{}", "y".repeat(200));
         let rows = [
             r#"{"type":"session","id":"v3","version":3,"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}"#.to_string(),
             format!(r#"{{"type":"message","id":"u0","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{{"role":"user","content":"{first}","timestamp":0}}}}"#),
-            r#"{"type":"message","id":"u1","parentId":"u0","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":"m1","timestamp":0}}"#.to_string(),
+            format!(r#"{{"type":"message","id":"u1","parentId":"u0","timestamp":"2026-01-01T00:00:02Z","message":{{"role":"user","content":"{second}","timestamp":0}}}}"#),
             r#"{"type":"message","id":"u2","parentId":"u1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"m2","timestamp":0}}"#.to_string(),
         ];
         std::fs::write(&path, rows.join("\n") + "\n").unwrap();
@@ -746,9 +776,60 @@ mod tests {
         (dir, session, path)
     }
 
+    fn last_row(path: &std::path::Path) -> Vec<FileEntry> {
+        let text = std::fs::read_to_string(path).unwrap();
+        crate::session::parse_session_entries(&text)
+    }
+
     #[tokio::test]
     #[pa_test_scratch::pa_test]
-    async fn a_v3_log_refuses_the_v4_write_as_a_value_and_keeps_the_file() {
+    async fn a_v3_log_takes_a_mid_view_collapse_without_the_effect_note() {
+        let (_dir, session, file) = v3_session();
+        let before = std::fs::read(&file).unwrap();
+        let (_requests, handlers, _session, _tmp) = registered(session);
+        let written = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turn": 2, "text": "s"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["action"], "replaced");
+        assert_ne!(std::fs::read(&file).unwrap(), before, "the row was written");
+        let rows = last_row(&file);
+        let row = rows.last().expect("the appended edit row");
+        assert_eq!(
+            crate::session::required_version(row),
+            3,
+            "a v3 log gets a v3 row"
+        );
+        let FileEntry::ContextEdit { payload, .. } = row else {
+            panic!("expected a context edit row: {row:?}");
+        };
+        assert_eq!(payload.effect, None, "the v4 effect was stripped");
+        assert_eq!(payload.note, None);
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_v3_log_takes_an_appended_note() {
+        let (_dir, session, file) = v3_session();
+        let (_requests, handlers, _session, _tmp) = registered(session);
+        let written = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"at_end": true, "text": "STATE: keep me"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["action"], "appended");
+        assert_eq!(
+            crate::session::required_version(last_row(&file).last().unwrap()),
+            3
+        );
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_v3_root_span_refuses_needs_v4_and_keeps_the_file() {
         let (_dir, session, file) = v3_session();
         let before = std::fs::read(&file).unwrap();
         let (_requests, handlers, _session, _tmp) = registered(session);
@@ -758,12 +839,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(refused["ok"], false);
-        assert_eq!(refused["error"]["kind"], "refused");
+        assert_eq!(refused["error"]["kind"], "needs-v4");
         assert_eq!(refused["error"]["method"], "edit");
-        assert!(
-            refused["error"]["message"].as_str().unwrap().contains("v3"),
-            "{refused}"
-        );
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("start anchor"), "{refused}");
+        assert!(message.contains("v3"), "{refused}");
         assert_eq!(
             std::fs::read(&file).unwrap(),
             before,

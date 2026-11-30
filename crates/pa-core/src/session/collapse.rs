@@ -30,6 +30,9 @@ pub struct Plan {
     pub turns: Vec<[u32; 2]>,
     /// Inserted notes the edit keeps inside the region.
     pub kept_notes: usize,
+    /// The planned span grew beyond the named region: to whole turns, or to
+    /// keep a tool call with its result.
+    pub widened: bool,
 }
 
 /// A half-open run of live-view positions.
@@ -126,7 +129,8 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
         entry: ContextEditEntry {
             by: "agent".to_string(),
             changes,
-            note: Some(ContextEditNote {
+            note: None,
+            effect: Some(ContextEditNote {
                 kind: if text.is_empty() {
                     ContextEditKind::Drop
                 } else {
@@ -142,6 +146,7 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
         action,
         turns: vec![[bounds.0, bounds.1]],
         kept_notes,
+        widened: span != named,
     })
 }
 
@@ -155,7 +160,8 @@ fn note_plan(text: &str) -> Plan {
                 role: ContextRole::Notes,
                 after: ContextAnchor::Position(-1),
             }],
-            note: Some(ContextEditNote {
+            note: None,
+            effect: Some(ContextEditNote {
                 kind: ContextEditKind::Note,
                 turns: Vec::new(),
                 widened: false,
@@ -167,6 +173,7 @@ fn note_plan(text: &str) -> Plan {
         action: "appended",
         turns: Vec::new(),
         kept_notes: 0,
+        widened: false,
     }
 }
 
@@ -309,9 +316,9 @@ fn repair_pairing(walk: &HistoryWalk, turns: &[u32], mut span: Span) -> Result<S
     let Some(addressable) = newest_addressable(turns) else {
         return Ok(span);
     };
+    let calls = call_positions(walk);
+    let results = result_positions(walk);
     for _ in 0..=walk.entries.len() {
-        let calls = call_positions(walk);
-        let results = result_positions(walk);
         let mut next = span;
         for (position, entry) in walk.entries.iter().enumerate() {
             let inside = (span.start..span.end).contains(&position);
@@ -445,6 +452,12 @@ mod tests {
         )
     }
 
+    fn native_compaction_row(id: &str, parent: &str, first_kept: &str) -> String {
+        format!(
+            r#"{{"type":"compaction","id":"{id}","parentId":"{parent}","timestamp":"2024-01-01T00:00:05.000Z","summary":"the story so far","firstKeptEntryId":"{first_kept}","tokensBefore":1234,"contextArchive":{{"version":1,"strategy":"standard","compactor":"c","creatorGeneration":"g","preparedLeaf":"{parent}","coveredEntryIds":["u0"],"representation":{{"kind":"responses","provider":"openai","endpoint":"responses","model":"m","archive":"body"}}}}}}"#
+        )
+    }
+
     fn note_edit(id: &str, parent: &str, after: &str) -> String {
         format!(
             r#"{{"type":"context_edit","id":"{id}","parentId":"{parent}","timestamp":"2024-01-01T00:00:04.000Z","by":"agent","changes":[{{"op":"insert","text":"STATE: keep me","role":"notes","after":"{after}"}}]}}"#
@@ -497,7 +510,7 @@ mod tests {
 
     fn note(plan: &Plan) -> &ContextEditNote {
         plan.entry
-            .note
+            .effect
             .as_ref()
             .expect("a planned edit records its effect")
     }
@@ -838,10 +851,11 @@ mod tests {
         let FileEntry::ContextEdit { payload, .. } = decoded else {
             panic!("a context edit");
         };
-        let note = payload.note.expect("the note");
-        assert_eq!(note.kind, ContextEditKind::Collapse);
-        assert_eq!(note.turns, vec![2, 2]);
-        assert_eq!(note.anchor_kind, ContextAnchorKind::Ids);
+        assert!(payload.note.is_none(), "the effect is its own field");
+        let effect = payload.effect.expect("the effect");
+        assert_eq!(effect.kind, ContextEditKind::Collapse);
+        assert_eq!(effect.turns, vec![2, 2]);
+        assert_eq!(effect.anchor_kind, ContextAnchorKind::Ids);
         assert!(json.contains("\"anchorKind\":\"ids\""), "{json}");
         assert!(json.contains("\"tokensBefore\""), "{json}");
     }
@@ -923,5 +937,31 @@ mod tests {
                 })
             } if id == "u2"
         )));
+    }
+
+    #[test]
+    fn a_native_archive_summary_is_out_of_reach_too() {
+        let lines = vec![
+            header(),
+            user_row("u0", "", "one"),
+            assistant_row("a0", "u0", r#"[{"type":"text","text":"ok"}]"#),
+            user_row("u1", "a0", "two"),
+            assistant_row("a1", "u1", r#"[{"type":"text","text":"ok"}]"#),
+            native_compaction_row("c0", "a1", "u1"),
+            user_row("u2", "c0", "three"),
+            assistant_row("a2", "u2", r#"[{"type":"text","text":"ok"}]"#),
+            user_row("u3", "a2", "four"),
+        ];
+        let (entries, walk) = view(&lines);
+        assert_eq!(walk.entries[0].text, "the story so far");
+        assert!(
+            walk.entries[0].message.is_none(),
+            "a native summary is view-only"
+        );
+        let refused = refusal(plan(&walk, &entries, &json!({"turn": 1, "text": "s"})));
+        assert_eq!(refused.kind, "covers-archive");
+        assert_eq!(refused.fix, Some(json!({"turns": [2, null]})));
+        let plan = plan(&walk, &entries, &json!({"turn": 2, "text": "s"})).unwrap();
+        assert_eq!(plan.turns, vec![[2, 2]], "a span after the summary works");
     }
 }

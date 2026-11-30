@@ -1265,7 +1265,8 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
             role: pa_types::session::ContextRole::User,
             after: pa_types::session::ContextAnchor::Start,
         }],
-        note: Some(why()),
+        note: None,
+        effect: Some(why()),
     };
     assert!(manager.append_context_edit(edit).is_err());
     assert_eq!(manager.retained_entries().len(), 3, "header + two messages");
@@ -1284,7 +1285,8 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
             role: pa_types::session::ContextRole::User,
             after: pa_types::session::ContextAnchor::Start,
         }],
-        note: Some(why()),
+        note: None,
+        effect: Some(why()),
     };
     v4.append_context_edit(note).unwrap();
     v4.flush_now().unwrap();

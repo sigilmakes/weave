@@ -164,10 +164,10 @@ pub fn edit_version(payload: &pa_types::session::ContextEditEntry) -> u32 {
     }
 }
 
-/// Whether a context edit uses a v4-only form: the start anchor or the note.
+/// Whether a context edit uses a v4-only form: the start anchor or the effect.
 #[must_use]
 pub fn edit_requires_v4(payload: &pa_types::session::ContextEditEntry) -> bool {
-    payload.note.is_some()
+    payload.effect.is_some()
         || payload.changes.iter().any(|change| {
             matches!(
                 change,
@@ -754,8 +754,16 @@ mod context_tests {
         assert_eq!(
             super::required_version(&parse(serde_json::json!({
                 "type": "context_edit", "id": "e1", "by": "agent", "changes": [],
-                "note": {"kind": "drop", "turns": [1, 2], "tokensBefore": 10,
-                         "tokensAfter": 0, "anchorKind": "ids"}
+                "note": "why"
+            }))),
+            3,
+            "a text note an older writer wrote does not raise the format"
+        );
+        assert_eq!(
+            super::required_version(&parse(serde_json::json!({
+                "type": "context_edit", "id": "e1", "by": "agent", "changes": [],
+                "effect": {"kind": "drop", "turns": [1, 2], "tokensBefore": 10,
+                           "tokensAfter": 0, "anchorKind": "ids"}
             }))),
             4
         );

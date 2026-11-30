@@ -70,6 +70,7 @@ fn edit(id: &str, parent: &str, changes: Vec<ContextChange>) -> FileEntry {
             by: "agent".to_string(),
             changes,
             note: None,
+            effect: None,
         },
         base: base(id, Some(parent)),
     }

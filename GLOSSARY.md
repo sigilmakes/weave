@@ -161,7 +161,7 @@ A session entry recording the agent's own substitution of part of the context vi
 _Avoid_: Compaction, history deletion
 
 **Collapse**:
-The span form of `history.edit`: the settled turns a selector names leave the request and one text row takes their place. It is not a separate verb, not a compaction, and not a summary call. The recorded row carries a `note` with the effect — kind, pre-edit turns after widening, tokens before and after, and whether the boundaries are record ids or a view position.
+The span form of `history.edit`: the settled turns a selector names leave the request and one text row takes their place. It is not a separate verb, not a compaction, and not a summary call. The recorded row carries an `effect` with the result — kind, pre-edit turns after widening, tokens before and after, whether the boundaries are record ids or a view position, and whether the span widened. `note` stays a free-form string for older writers.
 _Avoid_: Summarize, rewrite verb, dry run
 
 **History view**:

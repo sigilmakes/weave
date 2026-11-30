@@ -30,7 +30,8 @@ call rewrites it.
 ``edit`` answers with ``action`` (``replaced``, ``dropped``, or ``appended``),
 ``turns``, the pre-edit turn bounds it edited after widening, the view's
 ``before`` and ``after`` size, ``used_after``, the request figure the next
-status reports, and ``kept_notes``, inserted notes the edit left in place. A
+status reports, ``kept_notes``, inserted notes the edit left in place, and
+``widened``, whether the span grew to whole turns or to keep a tool pair. A
 refusal is data too: ``{"ok": False, "error": {"kind", "method", "selector",
 "message", "fix"}}``, where ``fix``, when present, is a selector the same call
 accepts. A refusal writes nothing.

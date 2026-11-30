@@ -160,27 +160,32 @@ fn format_tool_call(theme: &Theme, name: &str, arguments: &Value) -> Line {
 /// One line for a context edit: what it did to the view when the row records
 /// it, and the change count for a row written before notes existed.
 fn context_edit_line(payload: &pa_types::session::ContextEditEntry) -> String {
-    let Some(note) = &payload.note else {
+    let Some(effect) = &payload.effect else {
         return format!("[context edit: {} changes]", payload.changes.len());
     };
-    match note.kind {
+    let widened = if effect.widened {
+        " \u{00b7} widened"
+    } else {
+        ""
+    };
+    match effect.kind {
         pa_types::session::ContextEditKind::Note => {
             format!(
-                "[edit note \u{00b7} {} tokens]",
-                thousands(note.tokens_after)
+                "[edit note \u{00b7} {} tokens{widened}]",
+                thousands(effect.tokens_after)
             )
         }
         pa_types::session::ContextEditKind::Collapse | pa_types::session::ContextEditKind::Drop => {
-            let turns = match note.turns.as_slice() {
+            let turns = match effect.turns.as_slice() {
                 [first, last] if first != last => format!("turns {first}-{last}"),
                 [turn, ..] => format!("turn {turn}"),
                 [] => "no turns".to_string(),
             };
-            let freed = note.tokens_before.saturating_sub(note.tokens_after);
+            let freed = effect.tokens_before.saturating_sub(effect.tokens_after);
             format!(
-                "[edit {turns} \u{00b7} {} \u{2192} {} \u{00b7} \u{2212}{}]",
-                thousands(note.tokens_before),
-                thousands(note.tokens_after),
+                "[edit {turns} \u{00b7} {} \u{2192} {} \u{00b7} \u{2212}{}{widened}]",
+                thousands(effect.tokens_before),
+                thousands(effect.tokens_after),
                 thousands(freed)
             )
         }
@@ -463,11 +468,12 @@ mod tests {
         ContextAnchorKind, ContextEditEntry, ContextEditKind, ContextEditNote,
     };
 
-    fn edit(note: Option<ContextEditNote>) -> ContextEditEntry {
+    fn edit(effect: Option<ContextEditNote>) -> ContextEditEntry {
         ContextEditEntry {
             by: "agent".to_string(),
             changes: Vec::new(),
-            note,
+            note: None,
+            effect,
         }
     }
 
@@ -511,7 +517,17 @@ mod tests {
     }
 
     #[test]
-    fn a_row_without_a_note_keeps_the_change_count() {
+    fn a_widened_span_says_so_on_the_same_line() {
+        let mut payload = note(ContextEditKind::Collapse, vec![12, 19], 4_182, 310);
+        payload.widened = true;
+        assert_eq!(
+            context_edit_line(&edit(Some(payload))),
+            "[edit turns 12-19 \u{00b7} 4,182 \u{2192} 310 \u{00b7} \u{2212}3,872 \u{00b7} widened]"
+        );
+    }
+
+    #[test]
+    fn a_row_without_an_effect_keeps_the_change_count() {
         let payload = edit(None);
         assert_eq!(context_edit_line(&payload), "[context edit: 0 changes]");
     }

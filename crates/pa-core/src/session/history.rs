@@ -1434,6 +1434,7 @@ mod tests {
             by: "agent".to_string(),
             changes,
             note: None,
+            effect: None,
         }
     }
 

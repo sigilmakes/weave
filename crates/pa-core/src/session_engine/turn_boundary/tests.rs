@@ -521,6 +521,7 @@ async fn no_live_view_falls_back_to_the_edit_aware_walk() {
                 ),
             }],
             note: None,
+            effect: None,
         })
         .unwrap();
     let session = Arc::new(tokio::sync::Mutex::new(session));
