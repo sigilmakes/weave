@@ -2,6 +2,7 @@
 //! refresh, fuzzy search, and the columns rendered.
 
 use crate::mode::RunOptions;
+use pa_types::model_refresh::{ModelRefreshReport, ModelRefreshStatus};
 
 /// Build the registry against the agent dir, refresh entitlements, and print
 /// the catalog table; exits 0 after listing.
@@ -21,7 +22,10 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
     if let Some(error) = registry.get_error() {
         eprintln!("Warning: errors loading models.json:\n{error}");
     }
-    let models = registry.refresh_available_models().await;
+    let (models, report) = registry.refresh_available_models_with_report().await;
+    for warning in discovery_warnings(&report) {
+        eprintln!("{warning}");
+    }
     if models.is_empty() {
         println!("{}", no_models_available_message());
         return Ok(0);
@@ -44,6 +48,26 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
     filtered.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
     print_table(&filtered);
     Ok(0)
+}
+
+/// One stderr line per source whose discovery produced no models, so an
+/// empty catalog is not mistaken for missing sign-in.
+fn discovery_warnings(report: &ModelRefreshReport) -> Vec<String> {
+    report
+        .sources
+        .iter()
+        .filter(|source| source.status == ModelRefreshStatus::Failed)
+        .map(|source| {
+            let reason = source
+                .reason
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            format!(
+                "warning: model discovery failed for {}{reason}; check the provider endpoint and configuration",
+                source.source
+            )
+        })
+        .collect()
 }
 
 /// Guidance plus the bundled docs paths for providers and models.
@@ -177,5 +201,60 @@ mod tests {
     fn pad_end_pads_to_width() {
         assert_eq!(pad_end("yes", 6), "yes   ");
         assert_eq!(pad_end("images", 6), "images");
+    }
+
+    fn source(
+        name: &str,
+        status: ModelRefreshStatus,
+        reason: Option<pa_types::model_refresh::ModelRefreshReason>,
+    ) -> pa_types::model_refresh::ModelRefreshSourceResult {
+        pa_types::model_refresh::ModelRefreshSourceResult {
+            source: name.to_string(),
+            status,
+            model_count: None,
+            reason,
+        }
+    }
+
+    #[test]
+    fn only_failed_discovery_warns() {
+        use pa_types::model_refresh::ModelRefreshReason;
+        let report = ModelRefreshReport {
+            started_at: 0,
+            finished_at: 0,
+            sources: vec![
+                source(
+                    "gateway",
+                    ModelRefreshStatus::Failed,
+                    Some(ModelRefreshReason::Network),
+                ),
+                source("offline-provider", ModelRefreshStatus::Failed, None),
+                source("anthropic", ModelRefreshStatus::Updated, None),
+                source("openai", ModelRefreshStatus::Unchanged, None),
+                source(
+                    "local",
+                    ModelRefreshStatus::Skipped,
+                    Some(ModelRefreshReason::Unconfigured),
+                ),
+                source(
+                    "other",
+                    ModelRefreshStatus::Stale,
+                    Some(ModelRefreshReason::Offline),
+                ),
+            ],
+            workers: None,
+        };
+        assert_eq!(
+            discovery_warnings(&report),
+            vec![
+                "warning: model discovery failed for gateway (network); check the provider endpoint and configuration",
+                "warning: model discovery failed for offline-provider; check the provider endpoint and configuration",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_clean_refresh_emits_no_warning() {
+        assert!(discovery_warnings(&ModelRefreshReport::default()).is_empty());
     }
 }

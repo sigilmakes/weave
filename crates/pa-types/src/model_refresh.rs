@@ -27,6 +27,23 @@ pub enum ModelRefreshReason {
     WorkerUnavailable,
 }
 
+impl std::fmt::Display for ModelRefreshReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Offline => "offline",
+            Self::Unconfigured => "unconfigured",
+            Self::AuthRejected => "auth-rejected",
+            Self::Network => "network",
+            Self::InvalidCatalog => "invalid-catalog",
+            Self::Cancelled => "cancelled",
+            Self::Superseded => "superseded",
+            Self::Unsupported => "unsupported",
+            Self::CacheWrite => "cache-write",
+            Self::WorkerUnavailable => "worker-unavailable",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRefreshSourceResult {
@@ -77,5 +94,27 @@ mod tests {
             serde_json::json!({"applied":["curated"],"skipped":["openai"],"missing":["default"]});
         let report: ModelRefreshApplyReport = serde_json::from_value(apply.clone()).unwrap();
         assert_eq!(serde_json::to_value(report).unwrap(), apply);
+    }
+
+    #[test]
+    fn reason_labels_read_as_their_wire_names() {
+        let reasons = [
+            ModelRefreshReason::Offline,
+            ModelRefreshReason::Unconfigured,
+            ModelRefreshReason::AuthRejected,
+            ModelRefreshReason::Network,
+            ModelRefreshReason::InvalidCatalog,
+            ModelRefreshReason::Cancelled,
+            ModelRefreshReason::Superseded,
+            ModelRefreshReason::Unsupported,
+            ModelRefreshReason::CacheWrite,
+            ModelRefreshReason::WorkerUnavailable,
+        ];
+        for reason in reasons {
+            assert_eq!(
+                reason.to_string(),
+                serde_json::to_value(reason).unwrap().as_str().unwrap()
+            );
+        }
     }
 }

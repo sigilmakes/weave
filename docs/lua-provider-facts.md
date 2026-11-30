@@ -307,8 +307,8 @@ the full configured default shape.
 
 ### When discovery fetches
 
-- `wv model list [search]` -> `crates/pa-cli/src/list_models.rs:24`
-  `registry.refresh_available_models()`.
+- `wv model list [search]` -> `crates/pa-cli/src/list_models.rs`
+  `registry.refresh_available_models_with_report()`.
 - `refresh_available_models` (`registry.rs:663`) uses
   `RefreshPolicy::IfStale` -> `update_catalog` ->
   `pa_models::ModelCatalog::refresh` -> `ProviderCatalog::refresh`
@@ -361,9 +361,11 @@ metadata; if there was never a good snapshot, the source contributes no models
 (the fact's explicit `models`, if any, remain, and the fact default is used only
 for admitted discovered ids). There is no bundled/compiled fallback specific to
 a fact provider; the failure surfaces as a `ModelRefreshSourceResult` with a
-non-`Updated` status in the `ModelRefreshReport` returned by `update_catalog`,
-and `wv model list` prints nothing extra — a provider whose source has no
-snapshot simply has no discovered models.
+non-`Updated` status in the `ModelRefreshReport` returned by `update_catalog`.
+`wv model list` prints a stderr warning for each source whose status is
+`Failed`, naming the source and reason, so an empty catalog is not mistaken for
+missing sign-in; a provider whose source has no snapshot simply has no
+discovered models.
 
 ## 4. Scope and trust
 
