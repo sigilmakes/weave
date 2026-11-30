@@ -89,7 +89,8 @@ unchanged.
 
 `history.edit` on a span is the collapse. The rows the span covers leave the
 request and `text` takes their place; there is no fourth verb, no `summary`
-field, and no dry run.
+field, and no dry run. The edit computes its own `changes` from the selector, so
+a `changes` list beside the selector is refused rather than silently dropped.
 
 ```python
 await history.status()                      # largest[].selector names reclaimable turns
