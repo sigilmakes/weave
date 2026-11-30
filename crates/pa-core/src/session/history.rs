@@ -510,14 +510,15 @@ impl HistoryWalk {
         if !portable && self.archive.is_some() {
             // A native archive is expanded at the stream boundary, so its
             // summary is part of what the model reads without being one message
-            // in the view: expose it as a view-only entry, so the model can
-            // address it and dropping it clears the archive.
-            let turn = self.advance_turn(ContextRole::Assistant);
+            // in the view: expose it as a view-only entry. It stands in the
+            // turn position a portable summary takes, so the first kept message
+            // opens the next turn.
+            let turn = self.advance_turn(ContextRole::User);
             let summary = payload.summary.clone();
             self.entries.push(HistoryEntry {
                 id: entries[index].id().map(str::to_owned),
                 source: Some(index),
-                role: ContextRole::Assistant,
+                role: ContextRole::User,
                 tokens: text_tokens(&summary),
                 text: summary,
                 message: None,
@@ -526,7 +527,7 @@ impl HistoryWalk {
                 inserted: None,
             });
             self.next_seq += 1;
-            self.turn = 0;
+            self.turn = turn;
         }
         if portable {
             let message = AgentMessage::CompactionSummary(CompactionSummaryMessage {
@@ -650,11 +651,16 @@ impl HistoryWalk {
                         ));
                     }
                     let after_position = self.resolve_anchor(&snapshot, after)?;
+                    // A row prepended at Start takes its turn and sequence from
+                    // the row it precedes, so it is never the newest.
+                    let neighbour = match after_position {
+                        Some(position) => snapshot.get(position),
+                        None => snapshot.first(),
+                    };
                     let entry = inserted_entry(
                         *role,
                         text,
-                        after_position,
-                        &snapshot,
+                        neighbour,
                         self.turn.max(1),
                         timestamp,
                         InsertedRef {
@@ -1044,13 +1050,11 @@ fn check_tool_calls(
 fn inserted_entry(
     role: ContextRole,
     text: &str,
-    anchor: Option<usize>,
-    snapshot: &[HistoryEntry],
+    neighbour: Option<&HistoryEntry>,
     fallback_turn: usize,
     timestamp: u64,
     inserted: InsertedRef,
 ) -> HistoryEntry {
-    let neighbour = anchor.and_then(|position| snapshot.get(position));
     let turn = neighbour.map_or(fallback_turn, |entry| entry.turn);
     let seq = neighbour.map_or(usize::MAX, |entry| entry.seq);
     let inserted = Some(inserted);
@@ -1431,6 +1435,7 @@ mod tests {
             by: "agent".to_string(),
             changes,
             note: None,
+            effect: None,
         }
     }
 
@@ -2141,6 +2146,67 @@ mod tests {
             vec!["kept", "after"]
         );
         assert_eq!(walk.messages().len(), 2, "a view-only entry is never sent");
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_native_summary_owns_the_first_turn_by_itself() {
+        let row = serde_json::json!({
+            "type": "compaction",
+            "id": "c0",
+            "parentId": "a1",
+            "timestamp": "2024-01-01T00:00:05.000Z",
+            "summary": "the story so far",
+            "firstKeptEntryId": "u1",
+            "tokensBefore": 1234,
+            "contextArchive": {
+                "version": 1,
+                "strategy": "standard",
+                "compactor": "c",
+                "creatorGeneration": "g",
+                "preparedLeaf": "a0",
+                "coveredEntryIds": ["u0", "a0"],
+                "representation": {
+                    "kind": "responses",
+                    "provider": "openai",
+                    "endpoint": "responses",
+                    "model": "m",
+                    "archive": "body"
+                }
+            },
+        })
+        .to_string();
+        let lines = [
+            header(),
+            user_row("u0", "", "old"),
+            assistant_row(
+                "a0",
+                "u0",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+            user_row("u1", "a0", "kept"),
+            assistant_row(
+                "a1",
+                "u1",
+                &serde_json::json!([{"type":"text","text":"ok"}]),
+            ),
+            row,
+            user_row("u2", "c0", "after"),
+        ];
+        let entries = parse_session_entries(&lines.join("\n"));
+        let walk = walk_history(&entries, None);
+        assert_eq!(
+            walk.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["the story so far", "kept", "ok", "after"]
+        );
+        assert_eq!(
+            super::turn_numbers(&walk.entries),
+            vec![1, 2, 2, 3],
+            "the summary is turn 1 alone, exactly as a portable summary is"
+        );
     }
 
     #[pa_test_scratch::pa_test]
@@ -2856,7 +2922,7 @@ mod tests {
     #[pa_test_scratch::pa_test]
     #[test]
     fn a_position_recorded_over_a_hidden_row_names_the_same_row_on_replay() {
-        use crate::session::region;
+        use crate::session::collapse;
         let lines = [
             header(),
             user_row("u0", "", "m0"),
@@ -2870,14 +2936,14 @@ mod tests {
         let mut walk = walk_history(&entries, None);
         assert_eq!(walk.hidden.len(), 1, "the orphan result left the view");
 
-        let first = region::plan(
+        let first = collapse::plan(
             &walk,
             &entries,
             &serde_json::json!({"turn": 3, "text": "x".repeat(40)}),
         )
         .unwrap();
         walk.apply(&first.entry, 0).unwrap();
-        let second = region::plan(
+        let second = collapse::plan(
             &walk,
             &entries,
             &serde_json::json!({"turn": 3, "text": "y".repeat(20)}),

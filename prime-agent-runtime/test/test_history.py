@@ -130,22 +130,28 @@ class HistorySurfaceTest(unittest.TestCase):
         reply = {
             "ok": True,
             "action": "replaced",
-            "selector": {"turn": 37},
+            "turns": [[37, 37]],
             "before": {"entries": 42, "estimate": 92151},
             "after": {"entries": 30, "estimate": 73900},
+            "used_after": 74120,
+            "kept_notes": 0,
+            "widened": False,
         }
         history, host = history_namespace({"history.status": STATUS, "history.edit": reply, "history.read": STATUS})
         status = asyncio.run(history.status())
         selector = status["largest"][0]["selector"]
         asyncio.run(history.read(selector))
-        asyncio.run(history.edit(selector, text="3 dumps, same schema"))
+        receipt = asyncio.run(history.edit(selector, text="3 dumps, same schema"))
         self.assertEqual(
             [payload["selector"] for _, payload in host.calls[1:]],
             [{"turn": 37}, {"turn": 37, "text": "3 dumps, same schema"}],
         )
+        self.assertEqual(receipt["turns"], [[37, 37]], "the pre-edit bounds reach the model")
+        self.assertEqual(receipt["used_after"], 74120)
+        self.assertFalse(receipt["widened"])
 
     def test_edit_puts_text_in_the_one_selector_dict(self):
-        history, host = history_namespace({"history.edit": {"ok": True, "action": "appended", "selector": {"at_end": True}}})
+        history, host = history_namespace({"history.edit": {"ok": True, "action": "appended", "turns": []}})
         asyncio.run(history.edit({"at_end": True}, text="STATE: reading"))
         asyncio.run(history.edit({"turn": 4, "text": "dropped"}))
         self.assertEqual(

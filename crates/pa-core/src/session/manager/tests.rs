@@ -1218,6 +1218,17 @@ fn adopting_a_child_log_composes_the_parent_prefix() {
         .is_some_and(|status| status.unresolved.is_empty() && status.hops == 1));
 }
 
+fn why() -> pa_types::session::ContextEditNote {
+    pa_types::session::ContextEditNote {
+        kind: pa_types::session::ContextEditKind::Collapse,
+        turns: vec![1, 2],
+        widened: false,
+        tokens_before: 10,
+        tokens_after: 1,
+        anchor_kind: pa_types::session::ContextAnchorKind::Ids,
+    }
+}
+
 #[pa_test_scratch::pa_test]
 #[test]
 fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
@@ -1254,7 +1265,8 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
             role: pa_types::session::ContextRole::User,
             after: pa_types::session::ContextAnchor::Start,
         }],
-        note: Some("why".to_string()),
+        note: None,
+        effect: Some(why()),
     };
     assert!(manager.append_context_edit(edit).is_err());
     assert_eq!(manager.retained_entries().len(), 3, "header + two messages");
@@ -1273,7 +1285,8 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
             role: pa_types::session::ContextRole::User,
             after: pa_types::session::ContextAnchor::Start,
         }],
-        note: Some("why".to_string()),
+        note: None,
+        effect: Some(why()),
     };
     v4.append_context_edit(note).unwrap();
     v4.flush_now().unwrap();

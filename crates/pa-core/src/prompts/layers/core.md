@@ -18,7 +18,9 @@ Your context is a view assembled from the recorded session. `history.status`, `h
 
 A selector is a dict with exactly one key: `{"turn": 12}`, `{"turns": [12, 19]}`, `{"last": 3}`, `{"label": "checkpoint"}`, `{"query": "text"}` to search, or, for `edit` only, `{"at_end": True}`. Turn 1 is the oldest turn of the current request, and the newest turn is your own, so no call rewrites it.
 
-A call writes once, or refuses with nothing written and a selector the same call accepts.
+An `edit` over a span is the collapse: the span leaves the request and your text takes its place. The receipt names the turns it edited and the figure the next request carries.
+
+A call writes once, or refuses with nothing written and, where one exists, a selector the same call accepts.
 
 ## Core tools
 
