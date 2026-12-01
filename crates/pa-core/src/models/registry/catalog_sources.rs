@@ -321,9 +321,6 @@ fn scope_credential(value: &str) -> String {
     }
 }
 
-/// The host-authorized request behind a plugin catalog callback. `protocol`
-/// still names the wire transport, and that transport's auth header carries the
-/// declared credential; no catalog format is selected here.
 /// The credential header an installed wire API expects. The protocol selects
 /// the transport, never a catalog format.
 fn credential_header(api: &str) -> &'static str {
@@ -334,6 +331,9 @@ fn credential_header(api: &str) -> &'static str {
     }
 }
 
+/// The host-authorized request behind a plugin catalog callback. `protocol`
+/// still names the wire transport, and that transport's auth header carries the
+/// declared credential; no catalog format is selected here.
 pub(super) fn plugin_catalog_request(
     fact: &ProviderFact,
 ) -> Result<crate::plugins::CatalogRequest, String> {
