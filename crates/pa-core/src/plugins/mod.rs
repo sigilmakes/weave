@@ -4,6 +4,7 @@
 //! contribution snapshot, and invoke a snapshot contribution. No Lua values escape.
 //! See the crate README for the declaration and capability contracts.
 
+mod catalog;
 pub(crate) mod context;
 mod host;
 pub mod manifest;
@@ -13,6 +14,7 @@ mod runtime;
 pub(crate) mod source;
 mod types;
 
+pub(crate) use catalog::{CatalogRequest, PluginCatalog};
 pub use host::PluginHost;
 pub use manifest::{ManifestCatalog, ProviderFact};
 pub use types::{

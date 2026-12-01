@@ -278,6 +278,56 @@ fn project_model(
     }
 }
 
+/// The host-authorized request behind a plugin catalog callback. `protocol`
+/// still names the wire transport, and that transport's auth header carries the
+/// declared credential; no catalog format is selected here.
+pub(super) fn plugin_catalog_request(
+    fact: &ProviderFact,
+) -> Result<crate::plugins::CatalogRequest, String> {
+    let config = provider_config_from_fact(fact)?;
+    let Some(base_url) = config.base_url.clone() else {
+        return Err(format!(
+            "Provider fact \"{}\" from plugin \"{}\": url is required",
+            fact.name, fact.plugin
+        ));
+    };
+    let mut headers = BTreeMap::new();
+    if let Some(declared) = &config.headers {
+        for (name, value) in declared {
+            let value = resolve_value(value, false).ok_or_else(|| {
+                format!(
+                    "Provider fact \"{}\" from plugin \"{}\": header \"{name}\" is unavailable",
+                    fact.name, fact.plugin
+                )
+            })?;
+            headers.insert(name.to_ascii_lowercase(), value);
+        }
+    }
+    if !config.keyless {
+        if let Some(key) = config
+            .api_key
+            .as_deref()
+            .and_then(|value| resolve_value(value, false))
+        {
+            let header = match config.api.as_deref().unwrap_or_default() {
+                "anthropic-messages" => "x-api-key",
+                "google-generative-ai" => "x-goog-api-key",
+                _ => "authorization",
+            };
+            let value = if header == "authorization" {
+                format!("Bearer {key}")
+            } else {
+                key
+            };
+            headers.insert(header.into(), value);
+        }
+    }
+    Ok(crate::plugins::CatalogRequest {
+        base_url,
+        headers: headers.into_iter().collect(),
+    })
+}
+
 fn same_origin(left: &str, right: &str) -> bool {
     reqwest::Url::parse(left)
         .ok()
@@ -299,6 +349,15 @@ fn account_id(token: &str) -> Option<String> {
 }
 
 impl ModelRegistry {
+    /// A provider fact that declares a catalog callback owns its model list. Its
+    /// `protocol` still names the wire transport, but it never selects a
+    /// `CatalogFormat` discovery source.
+    fn has_plugin_catalog(&self, provider: &str) -> bool {
+        self.provider_facts
+            .iter()
+            .any(|fact| fact.name == provider && fact.catalog.is_some())
+    }
+
     /// Fold the session-free plugin facts into the models.json result. Facts
     /// and models.json providers share one map, so request configs, auth
     /// predicates, discovery, and model projection all read the same provider.
@@ -323,8 +382,24 @@ impl ModelRegistry {
                 }
             };
             let models = config.models.clone().unwrap_or_default();
+            let defaults = config
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.defaults.clone())
+                .unwrap_or_default();
             result.providers.insert(fact.name.clone(), config.clone());
             materialized.insert(fact.name.clone());
+            // A cached catalog fills the fact default shape. An explicit fact
+            // model for the same id stays the author's final word.
+            let cached = self.plugin_catalog.models(fact).unwrap_or_default();
+            for definition in &cached {
+                project_model(
+                    &mut result.models,
+                    &fact.name,
+                    &config,
+                    &fill_definition(definition.clone(), &defaults),
+                );
+            }
             for definition in &models {
                 project_model(&mut result.models, &fact.name, &config, definition);
             }
@@ -385,6 +460,8 @@ impl ModelRegistry {
                         "prime-inference-public".to_string(),
                         "prime-inference-private".to_string(),
                     ]
+                } else if self.has_plugin_catalog(provider) {
+                    Vec::new()
                 } else if builtin_format(provider).is_some()
                     || custom
                         .providers
@@ -398,6 +475,9 @@ impl ModelRegistry {
             })
             .collect();
         for provider in providers {
+            if self.has_plugin_catalog(&provider) {
+                continue;
+            }
             let config = custom.providers.get(&provider).cloned().unwrap_or_default();
             let Some(format) = config
                 .discovery

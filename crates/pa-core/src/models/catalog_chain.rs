@@ -29,7 +29,7 @@ impl RefreshTrigger {
 
 /// The models cache dir for a `models.json` path: `<agent-dir>/models` — both catalog caches live
 /// beside `models.json`.
-fn models_dir(models_json_path: &Path) -> PathBuf {
+pub(crate) fn models_dir(models_json_path: &Path) -> PathBuf {
     models_json_path
         .parent()
         .unwrap_or(models_json_path)

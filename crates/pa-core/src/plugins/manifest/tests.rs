@@ -88,6 +88,48 @@ fn facts_load_from_relative_sources_and_keep_extra_data() {
 
 #[pa_test_scratch::pa_test]
 #[test]
+fn a_catalog_callback_is_captured_without_becoming_fact_data() {
+    let fixture = Fixture::new();
+    let source = r#"
+        return {providers = {
+          {name = "local-gateway", url = "http://127.0.0.1:8080/v1", protocol = "openai",
+           auth = "none",
+           catalog = function(ctx) return {models = {{id = "m"}}} end}
+        }}
+        "#;
+    write(&fixture.agent, "plugins/local.lua", source);
+    let plugins = plugin_map(&[("local", entry("plugins/local.lua", json!({"base": "x"})))]);
+    let catalog = ManifestCatalog::load(&fixture.agent, Some(&plugins)).unwrap();
+    let fact = &catalog.providers[0];
+    let callback = fact.catalog.as_ref().expect("the callback is captured");
+    assert_eq!(callback.plugin, "local");
+    assert_eq!(callback.provider, "local-gateway");
+    assert_eq!(callback.source.as_ref(), source);
+    assert_eq!(callback.config, json!({"base": "x"}));
+    assert!(!fact.extra.contains_key("catalog"));
+    assert!(serde_json::to_value(fact).unwrap().get("catalog").is_none());
+
+    // The fact cache keeps the declaration callable, not only its data fields.
+    let cached = ManifestCatalog::load(&fixture.agent, Some(&plugins)).unwrap();
+    assert!(cached.providers[0].catalog.is_some());
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_catalog_field_that_is_not_a_function_is_rejected() {
+    let fixture = Fixture::new();
+    write(
+        &fixture.agent,
+        "plugins/local.lua",
+        r#"return {providers = {{name = "local-gateway", protocol = "openai", catalog = "models"}}}"#,
+    );
+    let plugins = plugin_map(&[("local", entry("plugins/local.lua", json!({})))]);
+    let error = ManifestCatalog::load(&fixture.agent, Some(&plugins)).unwrap_err();
+    assert!(error.to_string().contains("providers[1]"), "{error}");
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
 fn fact_pass_has_no_host_capability() {
     let fixture = Fixture::new();
     write(

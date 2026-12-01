@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use mlua::{Table, Value as LuaValue};
@@ -32,6 +32,14 @@ pub const MAX_PROVIDER_FACT_BYTES: usize = 1024 * 1024;
 /// One provider declaration. `name`, `url`, and `protocol` are the fields the
 /// fact layer interprets; `auth`, `headers`, `defaults`, `limits`, and unknown
 /// fields stay owned pure JSON for the later provider adapter.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CatalogCallback {
+    pub plugin: String,
+    pub provider: String,
+    pub source: Arc<str>,
+    pub config: Value,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProviderFact {
     pub plugin: String,
@@ -52,6 +60,8 @@ pub struct ProviderFact {
     pub defaults: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<Value>,
+    #[serde(skip)]
+    pub(crate) catalog: Option<CatalogCallback>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -136,7 +146,7 @@ impl ManifestCatalog {
                     providers.extend(cached.facts.iter().cloned());
                     continue;
                 }
-                let facts = extract(name, &source_text, &entry.config, Some(&resolved))?;
+                let facts = extract(name, &source_text, &entry.config, &resolved)?;
                 fact_cache()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -199,7 +209,7 @@ fn extract(
     name: &str,
     source_text: &str,
     config: &Value,
-    source_path: Option<&Path>,
+    source_path: &Path,
 ) -> Result<Vec<ProviderFact>, PluginError> {
     let source = PluginSource {
         name: name.into(),
@@ -220,11 +230,28 @@ fn extract(
         let mut facts = Vec::with_capacity(entries.len());
         for (index, entry) in entries.into_iter().enumerate() {
             let path = format!("providers[{}]", index + 1);
-            let value = data_value(LuaValue::Table(entry), &path, name, 0, &mut budget)?;
+            let catalog = entry
+                .get::<Option<mlua::Function>>("catalog")
+                .map_err(|error| fact_error(name, &path, &lua_fact_error(name, &error)))?;
+            let data = entry.clone();
+            if catalog.is_some() {
+                data.set("catalog", LuaValue::Nil)
+                    .map_err(|error| fact_error(name, &path, &lua_fact_error(name, &error)))?;
+            }
+            let value = data_value(LuaValue::Table(data), &path, name, 0, &mut budget)?;
             let Value::Object(fields) = value else {
                 unreachable!("a table converts to an object");
             };
-            facts.push(ProviderFact::from_fields(name, &path, fields, source_path)?);
+            let mut fact = ProviderFact::from_fields(name, &path, fields, Some(source_path))?;
+            if catalog.is_some() {
+                fact.catalog = Some(CatalogCallback {
+                    plugin: name.to_owned(),
+                    provider: fact.name.clone(),
+                    source: Arc::from(source_text),
+                    config: config.clone(),
+                });
+            }
+            facts.push(fact);
         }
         Ok(facts)
     })();
@@ -448,6 +475,7 @@ impl ProviderFact {
             headers: fields.remove("headers"),
             defaults: fields.remove("defaults"),
             limits: fields.remove("limits"),
+            catalog: None,
             extra: fields,
         })
     }

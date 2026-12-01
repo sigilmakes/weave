@@ -1,11 +1,13 @@
 //! One registry update flow for picker readiness, explicit refresh and local adoption.
 
+use pa_models::cache::CatalogRefreshOutcome;
 use pa_models::{RefreshPolicy, RefreshRequest, SnapshotRequirement};
 use pa_types::model_refresh::{
     ModelRefreshApplyReport, ModelRefreshReason, ModelRefreshReport, ModelRefreshSourceResult,
     ModelRefreshStatus,
 };
 
+use super::catalog_sources::plugin_catalog_request;
 use super::{now_millis, ModelRegistry};
 use crate::models::private_auth::is_offline_mode_enabled;
 
@@ -17,7 +19,11 @@ impl ModelRegistry {
     ) -> ModelRefreshReport {
         let started_at = now_millis();
         self.auth.reload();
-        let (custom, inputs) = self.prepare_catalog(is_offline_mode_enabled());
+        let offline = is_offline_mode_enabled();
+        if !offline {
+            self.refresh_plugin_catalogs(policy, sources).await;
+        }
+        let (custom, inputs) = self.prepare_catalog(offline);
         let mut publication = self
             .catalog
             .refresh(
@@ -55,6 +61,45 @@ impl ModelRegistry {
             finished_at: now_millis(),
             sources: publication.sources,
             workers: None,
+        }
+    }
+
+    /// Refresh every selected plugin provider catalog before the registry reads
+    /// the caches again. A failed request keeps the last good catalog and only
+    /// logs; it never fails the refresh or the session.
+    async fn refresh_plugin_catalogs(&mut self, policy: RefreshPolicy, sources: Option<&[String]>) {
+        for fact in &self.provider_facts {
+            if fact.catalog.is_none()
+                || !sources.is_none_or(|selected| selected.iter().any(|id| id == &fact.name))
+            {
+                continue;
+            }
+            let request = match plugin_catalog_request(fact) {
+                Ok(request) => Some(request),
+                Err(error) => {
+                    tracing::warn!(
+                        provider = %fact.name,
+                        plugin = %fact.plugin,
+                        %error,
+                        "Plugin provider catalog refresh is not configured"
+                    );
+                    None
+                }
+            };
+            let Some(request) = request else {
+                continue;
+            };
+            let Some(report) = self.plugin_catalog.refresh(fact, policy, &request).await else {
+                continue;
+            };
+            if let CatalogRefreshOutcome::Error { error } = report.outcome {
+                tracing::warn!(
+                    provider = %fact.name,
+                    plugin = %fact.plugin,
+                    %error,
+                    "Plugin provider catalog refresh failed; keeping the last good catalog"
+                );
+            }
         }
     }
 

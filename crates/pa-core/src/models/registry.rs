@@ -94,6 +94,7 @@ pub struct ModelRegistry {
     unresolved_catalog_sources: Vec<String>,
     provider_facts: Vec<crate::plugins::ProviderFact>,
     materialized_fact_providers: HashSet<String>,
+    plugin_catalog: crate::plugins::PluginCatalog,
     manifest_error: Option<String>,
     /// The process-shared live catalog chain (`catalog_chain::catalog_for`);
     /// `resolve()` sources built-ins from it.
@@ -256,6 +257,9 @@ impl ModelRegistry {
         manifest_error: Option<String>,
         catalog: std::sync::Arc<pa_models::ModelCatalog>,
     ) -> Self {
+        let plugin_catalog = crate::plugins::PluginCatalog::new(
+            models_json_path.as_deref().map(catalog_chain::models_dir),
+        );
         let mut registry = Self {
             auth,
             models_json_path,
@@ -270,6 +274,7 @@ impl ModelRegistry {
             unresolved_catalog_sources: Vec::new(),
             provider_facts: provider_facts.unwrap_or_default(),
             materialized_fact_providers: HashSet::new(),
+            plugin_catalog,
             manifest_error,
             catalog,
         };
