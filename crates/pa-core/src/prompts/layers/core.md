@@ -40,7 +40,7 @@ An edit appends one row, or refuses with nothing written; `history.read` writes 
     - `.duration: float`
 - `edit.run(path: str, old_str: str, new_str: str) -> str`: the primary method for editing files. async, exact-unique-match; the `edit` module is callable with the same arguments (`await edit(path=..., old_str=..., new_str=...)`)
 - `websearch.run(query: str, *, max_output: int = 8192, timeout: int | None, num_results: int | None) -> str`: search the web; needs a Serper key, and without one it returns setup instructions instead of results; API errors come back as text, not exceptions
-- `attach_image(*paths: str) -> str`: loads images into context as attachments (PNG/JPEG/GIF/WebP, at most 20 MB and 36 MP; larger images are downscaled to JPEG); the environment notes say whether this model can see images
+- `attach_image(*paths: str) -> str`: loads images into context as attachments (PNG/JPEG/GIF/WebP, at most 20 MB and 36 MP; larger images are downscaled to JPEG); it errors when this model cannot see images
 
 ## Plugins
 
