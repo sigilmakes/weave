@@ -701,10 +701,11 @@ Request headers are host-owned:
 ### 11.3 Cache, freshness, and failure
 
 - One cache per (plugin, provider):
-  `<agent-dir>/models/plugin-provider-<plugin>-<provider>.v1.json`, beside the
-  discovery caches, with the standard `.lock` sidecar. The scope is a SHA-256
-  digest of the callback source plus every declared fact field, including the
-  raw `auth` value.
+  `<agent-dir>/models/plugin-provider-<digest>.v1.json`, beside the discovery
+  caches, with the standard `.lock` sidecar. `<digest>` is the SHA-256 of the
+  plugin and provider names, because both may contain hyphens and a joined name
+  would be ambiguous. The scope is a SHA-256 digest of the callback source plus
+  every declared fact field, including the raw `auth` value.
 - `RefreshPolicy::IfStale` keeps the one-hour gate (picker open). The startup
   and auth-change triggers are forced, and so is an explicit
   `refresh_catalogs`/`refresh_catalog_sources`. `load_models` never fetches; it

@@ -42,6 +42,24 @@ const CATALOG_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 type ModelCache = Arc<CatalogCache<Vec<ModelDefinition>>>;
 
+fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Both names may contain hyphens, so the file name digests the pair instead of
+/// joining it with an ambiguous separator.
+fn cache_file(plugin: &str, provider: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(plugin.as_bytes());
+    digest.update([0]);
+    digest.update(provider.as_bytes());
+    format!("plugin-provider-{}.v1.json", hex(&digest.finalize()))
+}
+
 /// One last-good cache per declaring plugin and provider.
 pub(crate) struct PluginCatalog {
     dir: Option<PathBuf>,
@@ -106,7 +124,7 @@ impl PluginCatalog {
                 &format!("plugin:{plugin}:{provider}"),
                 self.dir
                     .as_ref()
-                    .map(|dir| dir.join(format!("plugin-provider-{plugin}-{provider}.v1.json"))),
+                    .map(|dir| dir.join(cache_file(plugin, provider))),
                 Arc::new(CatalogFetcher::new()),
                 Arc::new(parse_models),
             ))
@@ -132,11 +150,7 @@ fn scope(fact: &ProviderFact) -> String {
         &fact.limits,
     );
     digest.update(serde_json::to_vec(&identity).unwrap_or_default());
-    let mut scope = String::with_capacity(64);
-    for byte in digest.finalize() {
-        let _ = write!(scope, "{byte:02x}");
-    }
-    scope
+    hex(&digest.finalize())
 }
 
 /// Lua has one table type: an empty table serializes as `{}`. Both list members
@@ -590,6 +604,16 @@ return {providers = {
             invalid.outcome
         );
         assert_eq!(catalog.models(&fact).map(|models| models.len()), Some(1));
+    }
+
+    #[test]
+    fn a_catalog_cache_file_never_joins_ambiguous_names() {
+        assert_ne!(cache_file("a-b", "c"), cache_file("a", "b-c"));
+        assert_eq!(
+            cache_file("local", "local-gateway"),
+            cache_file("local", "local-gateway")
+        );
+        assert!(cache_file("local", "local-gateway").starts_with("plugin-provider-"));
     }
 
     #[test]
