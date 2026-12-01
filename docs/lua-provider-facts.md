@@ -724,8 +724,12 @@ Request headers are host-owned:
   A failed refresh never fails a session, and it is not a reported catalog
   source: the provider has no `CatalogFormat` discovery source to report.
 - The callback runs inside the refresh, before `prepare_catalog`, and has a
-  60-second deadline checked every 10,000 Lua instructions. Exceeding it fails
-  that refresh and keeps the last good catalog.
+  15-second deadline checked every 10,000 Lua instructions. Exceeding it fails
+  that refresh and keeps the last good catalog. The deadline is a backstop for a
+  mapping that stops yielding, not a work budget: each request is already capped
+  at five seconds and a mapping needs only a few. Fifteen seconds bounds one
+  plugin to three request budgets, so it cannot hold the refresh gate — or the
+  five-second session-restore readiness wait — for a minute.
 - Offline mode skips the callback entirely (no request, no credential
   resolution), and the last good snapshot still merges.
 

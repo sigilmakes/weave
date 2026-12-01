@@ -46,9 +46,12 @@ pub(crate) struct CatalogScope {
     pub headers: Vec<(String, String)>,
 }
 
-/// A callback runs inside a refresh; a mapping that never returns must not hold
-/// the refresh path open indefinitely.
-const CATALOG_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
+/// A callback runs inside a refresh. Every fetch is capped at five seconds and a
+/// mapping needs only a few of them, so the deadline is a backstop for a mapping
+/// that stops yielding rather than a work budget. Fifteen seconds bounds one
+/// plugin to three request budgets and keeps it from holding the refresh gate,
+/// and the five-second session-restore readiness wait, for a minute.
+const CATALOG_CALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 type ModelCache = Arc<CatalogCache<Vec<ModelDefinition>>>;
 

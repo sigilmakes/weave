@@ -522,7 +522,7 @@ hostile-code sandbox. The full safe standard library is present — `io`, `os`,
 | Callback count per field | 128 dense entries |
 | Provider fact bytes | 1 MiB per plugin |
 | Provider fact depth | 32 (counting the provider entry as 0) |
-| Catalog callback deadline | 60 s per refresh (checked every 10,000 instructions) |
+| Catalog callback deadline | 15 s per refresh (backstop; each fetch is 5 s) |
 | Streaming update channel | 16 slots |
 | Native stream handles / request leases | 32 / 32 |
 
