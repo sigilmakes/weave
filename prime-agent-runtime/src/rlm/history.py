@@ -8,7 +8,8 @@ Three coroutines, three jobs, and every call is one host round trip.
   request sends — ``largest``, the biggest settled entries, each carrying a
   turn selector that ``read`` and ``edit`` accept, and
   ``hidden``/``hidden_estimate``, the rows the view leaves out, with
-  ``unpaired_calls`` for the calls a request cannot carry without a result.
+  ``unpaired_calls`` for the calls a request cannot carry without a result, and
+  ``skipped_edits`` for the edits whose anchors no longer resolve.
 * ``read(selector)``: the exact text of one region, one item per turn, with the
   call's ``tokens`` and a ``truncated`` flag when the text did not fit.
 * ``read({"query": "llama-swap"})``: the rows the request carries whose text
@@ -19,13 +20,15 @@ Three coroutines, three jobs, and every call is one host round trip.
   returned. Notes, dropped rows, and assistant rows the request leaves out are
   not searched, and a search writes nothing.
 * ``edit(selector, text="")``: replace the span with ``text``; empty text
-  drops it; ``{"at_end": True}`` appends a note the model never reads.
+  drops it; ``{"at_end": True}`` appends a note the request never carries,
+  which ``read`` can still show.
 
-A selector is a one-key dict: ``{"turn": 12}``, ``{"turns": [12, 19]}``,
+A selector is a one-key dict: ``{"turn": 12}``, ``{"turns": [12, 19]}`` (a
+contiguous range, where ``19`` may be ``None`` for the newest settled turn),
 ``{"last": 3}``, ``{"label": "checkpoint"}``, ``{"query": "llama-swap"}`` for
 ``read`` only, and ``{"at_end": True}`` for ``edit`` only. Turn 1 is the oldest
 turn of the current request, and the newest turn is the one being served, so no
-call rewrites it.
+call rewrites it; numbers are recomputed from the current view on every call.
 
 ``edit`` answers with ``action`` (``replaced``, ``dropped``, or ``appended``),
 ``turns``, the pre-edit turn bounds it edited after widening, the view's

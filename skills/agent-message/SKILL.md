@@ -30,8 +30,9 @@ if child is not None:
   lists the parent, siblings, and children this skill can reach, active or not,
   with the `relationship` and `sessionName` that `send` takes as
   `receiver_role` and `receiver_name`.
-- `await agent_message.send(message, receiver_role="parent" | "sibling" | "child", receiver_name=None)` — sends one direct
-  text message to one family member. Sending to an inactive or idle completed
+- `await agent_message.send(message, receiver_role="parent" | "sibling" | "child", receiver_name=None)` — or
+  `agent_message.send("all", message)` to broadcast — sends one direct text
+  message to one family member. Sending to an inactive or idle completed
   subagent wakes it and starts an ordinary follow-up turn in that same session
   and context.
   The child remains available only until its parent session closes. The daemon

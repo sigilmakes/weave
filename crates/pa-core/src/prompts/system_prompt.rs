@@ -156,11 +156,13 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
     let has_ipython = tools.contains(&pa_types::ai::PYTHON_TOOL_NAME);
     let has_file_access = has_ipython || tools.contains(&"bash");
 
-    segments.push(PromptSegment::dynamic_segment(
-        "packages",
-        "kernel bootstrap defaults",
-        packages_section(),
-    ));
+    if has_ipython {
+        segments.push(PromptSegment::dynamic_segment(
+            "packages",
+            "kernel bootstrap defaults",
+            packages_section(),
+        ));
+    }
 
     let context = context_files_section(&options.context_files);
     if !context.is_empty() {
@@ -202,7 +204,7 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         environment_section(options),
     ));
 
-    let role = session_role_section(options, has_ipython);
+    let role = session_role_section(options, &tools);
     if !role.is_empty() {
         segments.push(PromptSegment::dynamic_segment(
             "session-role",
@@ -240,7 +242,7 @@ fn packages_section() -> String {
         default_rlm_extra_import_labels().join(", ")
     )];
     lines.push(
-        "Install additional packages with `uv pip install <pkg>` (this is a uv-managed venv with no pip module)."
+        "Install additional packages into the kernel with `bash(f\"uv pip install --python {sys.executable} <pkg>\")` after `import sys`: the kernel venv has no pip module and is not on PATH, so a bare `uv pip install` fails or targets a project `.venv`."
             .to_string(),
     );
     lines.join("\n")
@@ -274,6 +276,11 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         format!("Working directory: {cwd}"),
         format!("Conversation log: {messages_path}"),
     ];
+    if options.messages_path.is_some() {
+        lines.push(
+            "The conversation log is append-only JSONL; never write it. `history.edit` appends one row and changes only the view, so dropped and compacted rows stay in the log.".to_string(),
+        );
+    }
     match options.vision_capable {
         Some(true) => lines.push(
             "Image input: this model can see images; `attach_image` loads them into context."
@@ -287,7 +294,8 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
     lines.join("\n")
 }
 
-fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
+fn session_role_section(options: &BuildSystemPromptOptions, tools: &[&str]) -> String {
+    let has_ipython = tools.contains(&pa_types::ai::PYTHON_TOOL_NAME);
     let depth = options.rlm_depth.unwrap_or(0);
     let mut lines = vec![format!(
         "Recursive agent depth: {depth}{}",
@@ -303,25 +311,37 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
         });
     }
     if !has_ipython {
-        lines.push(
+        let native = tools
+            .iter()
+            .map(|tool| format!("`{tool}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(if native.is_empty() {
             "This session has no Python REPL (`python_repl` tool): the programmatic tools described above are unavailable here."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            format!(
+                "This session has no Python REPL (`python_repl` tool): the programmatic tools described above are unavailable here. The model-facing tools in this session are {native}."
+            )
+        });
     }
     if options.allow_recursion == Some(false) {
         lines.push("Subagent spawning is disabled in this session.".to_string());
     }
     if depth > 0 {
-        lines.push(format!(
-            "You are a child agent spawned by {}. Task prompts are labeled `[task from parent]`.",
-            options.rlm_parent_agent.unwrap_or("your parent agent")
-        ));
+        lines.push(match options.rlm_parent_agent {
+            Some(parent) => format!(
+                "You are a child agent spawned by {parent}. Task prompts are labeled `[task from parent]`."
+            ),
+            None => "You are a child agent; the agent that spawned you is your parent. Task prompts are labeled `[task from parent]`."
+                .to_string(),
+        });
         if has_ipython {
             lines.push(
                 "When a task calls for an answer, reply explicitly with `await agent_message.send(message, receiver_role=\"parent\")`. Not every message or task needs a reply; continue cleanup after sending and go idle normally.".to_string(),
             );
             lines.push(
-                "For long-running work, report brief progress with `await rlm.progress_note('...')` (at most 512 characters, throttled to about one note per 10 seconds); the parent sees notes without needing a reply.".to_string(),
+                "For long-running work, report brief progress with `rlm.progress_note`; the parent sees notes without needing a reply.".to_string(),
             );
         }
     }

@@ -1,36 +1,36 @@
 # weave harness
 
-The weave harness has one tool: `python_repl`, a persistent CPython REPL. All other tools are "programmatic tools", functions inside the Python REPL called via "programmatic tool calling" (PTC). All programmatic tools are async unless described otherwise and can be run in the background. `await` works directly and globally in the REPL.
+weave's model-facing tool is `python_repl`, a persistent CPython REPL. Every other tool is a "programmatic tool": a function inside the Python REPL called via "programmatic tool calling" (PTC). All programmatic tools are async unless described otherwise and can be run in the background. `await` works directly and globally in the REPL. The session role notes name any other native tool this session has.
 
-The harness often sends messages to the agent. These are user messages starting with `[<kind>(: <qualifier>)( <address>)]` followed by a newline and then the content. They are not user-generated.
+The harness often sends messages to the agent. These are user messages starting with `[<kind>(: <qualifier>)( <address>)]` followed by a newline and then the content. They are not user-generated. The headers you will see: `[agent-message from <role>:<name>]` for a family message, `[bash-done pid:<n> exit:<code>]` with the command below it when a background command finishes, `[heartbeat: <schedule> run#<n>]`, `[task from parent]`, `[child-exited: no-reply child:<name>]`, `[child-exited: cancelled child:<name>]`, `[child-failed child:<name>]`, `[python-skills-unavailable]`, `[compaction-summary]`, and `[branch-summary]`.
 
 ## Kernel
 
-The kernel is your workspace. Assignments persist across restarts when the snapshot can save them; `vars()` lists each name with its size and whether it was saved, and the harness never deletes anything for you. Use it before you add something large, and `del` the names you no longer need. Keep large data in files.
+The kernel is your workspace. Assignments persist across restarts when the snapshot can save them: names starting with `_` are never saved, a value over 16 MB or a snapshot over 256 MB leaves names out, and the `rlm`, `bash`, `mcp`, `history`, and `plugin` bindings are recreated rather than restored. `vars()` prints each name with its size and whether it was saved, and returns `None`; `vars(x)` is the builtin. The harness never deletes anything for you: check `vars()` before you add something large, and `del` the names you no longer need. Keep large data in files.
 
 ## History
 
-Your context is a view assembled from the recorded session. `history.status`, `history.read`, and `history.edit` are coroutines: await them, or nothing happens.
+Your context is a view assembled from the recorded session: the root-to-leaf path of the session tree, with the edits on that path applied. A fork or leaf move changes the rows and can restart turn numbering, and an edit is visible only on branches below it; `history.status` does not report the leaf, so re-read it after the user switches branches. `history.status`, `history.read`, and `history.edit` are coroutines: await them, or nothing happens.
 
-- `history.status()`: the tokens the next request carries (`used`), the model's `window`, the view's own `estimate`, `messages`, how many messages it sends, `largest`, the biggest settled turns, each with a selector, and `hidden`, the rows the view leaves out.
-- `history.read(selector)`: the exact text of one region, one item per turn, or, with `{"query": "text"}`, up to 20 matching rows, each with `turn`, `role`, a `preview`, and `tokens`; a query is a case-insensitive literal and its surrounding whitespace is ignored.
-- `history.edit(selector, text=None)`: replace the region with `text`; empty text drops it; `{"at_end": True}` appends a note the model never reads.
+- `history.status()`: `used`, the request estimate auto-compaction checks (`null` before the first usage), the model's `window`, the view's own `estimate`, `messages`, how many messages it sends, `hidden`, how many record rows the view leaves out, `hidden_estimate`, their token weight, `unpaired_calls`, calls the request carries without their result, `skipped_edits`, edits whose anchors no longer resolve, and `largest`: up to eight settled rows by their own weight, each `{selector: {"turn": N}, tokens, preview}`. A row's `tokens` can exceed what the request sends.
+- `history.read(selector)`: `turns`, one item per turn, each with its `selector`, `text`, and `tokens`, plus the call's `tokens` and `truncated`; a call returns at most 64K characters, and `truncated: true` means the region was cut. With `{"query": "text"}` it searches instead: up to 20 `matches`, each with `turn`, `role`, a `preview`, and `tokens`, where `count` is every match, so `truncated` says more exist. A query is a case-insensitive literal and its surrounding whitespace is ignored. A query searches only the rows the request carries: notes, dropped rows, and assistant rows whose tool call was stranded are not searched.
+- `history.edit(selector, text=None)`: replace the region with `text`; empty text drops it; `{"at_end": True}` appends a note the request never carries, which `history.read` can still show, and requires non-empty text.
 
-A selector is a dict with exactly one key: `{"turn": 12}`, `{"turns": [12, 19]}`, `{"last": 3}`, `{"label": "checkpoint"}`, `{"query": "text"}` to search, or, for `edit` only, `{"at_end": True}`. Turn 1 is the oldest turn of the current request, and the newest turn is your own, so no call rewrites it.
+A selector is a dict with one key: `{"turn": N}` one settled turn; `{"turns": [first, last]}` a contiguous range of settled turns, where `last: null` runs to the newest settled turn; `{"last": N}` the N newest settled turns; `{"label": "name"}` the turn holding the labelled row; `{"query": "text"}` (read only); `{"at_end": True}` (edit only). Turn 1 is the oldest turn of the current request, and the newest turn is your own, so no call rewrites it. Turn numbers are recomputed on every call from the current view: a drop renumbers later turns, a compaction restarts numbering at 1 with the summary as turn 1, and a `largest[].selector` from an earlier status can name a different turn now. `largest` is a status finding, not a region: `read` and `edit` refuse it with a turn to use instead when one exists.
 
-An `edit` over a span is the collapse: the span leaves the request and your text takes its place. The receipt names the turns it edited and the figure the next request carries.
+An `edit` over a span is the collapse: the span leaves the request and your text takes its place. The span widens to whole turns and to keep a tool call with its result, and `text` must be smaller than the span (`no-gain`); the span may not cover the compaction summary (`covers-archive`) or split a pair across the served turn (`pairing`). The receipt is `{"ok": true, "action": "replaced"|"dropped"|"appended", "turns": [[first, last], ...]}` with the pre-edit bounds, `before` and `after` (each `{entries, estimate}`), `used_after`, the figure the next status reports and `null` when unknown, `kept_notes`, inserted notes the edit left in place, and `widened`.
 
-A call writes once, or refuses with nothing written and, where one exists, a selector the same call accepts.
+An edit appends one row, or refuses with nothing written; `history.read` writes nothing. A refusal is returned, never raised: `{"ok": false, "error": {"kind", "method", "selector", "message", "fix"}}`, where `fix`, when present, is a selector the same call accepts.
 
 ## Core tools
 
-- `bash(command: str) -> BashHandle`: synchronous, returns immediately and runs the command in the background; when a command is finished outside the calling `python_repl` block, a notification is sent to the agent; each `bash()` call is its own process, so shell state does not persist between calls
+- `bash(command: str) -> BashHandle`: starts the command now and returns a live handle. The first `await` of a fresh handle is a one-shot: cancelling it kills the command's process group. Touch the handle first (`.pid`, `.poll()`, `.output()`), or keep it, for a background command whose await only waits.
   - `BashHandle`:
     - `.pid: int`
     - `.running: bool`
     - `.command: str`
     - `.tail(n: int = 50) -> str`
-    - `.output() -> str`
+    - `.output() -> str`: the first 512 KiB and the last 1.5 MiB of output, with a `[N bytes dropped]` marker between them; bytes written after the completion fence (a trap, a backgrounded job) appear here but not in `BashResult.output`
     - `.poll() -> BashResult | None`
     - `.kill(sig: int = SIGTERM, grace: float = 5.0) -> None`: SIGTERM, escalating to SIGKILL; on Windows kill() uses taskkill /T and detached or reparented descendants may survive
     - `await handle -> BashResult`: the handle is awaitable even after command completion, so agents can run commands non-blocking and await them after being notified of them finishing
@@ -39,8 +39,8 @@ A call writes once, or refuses with nothing written and, where one exists, a sel
     - `.output: str`
     - `.duration: float`
 - `edit.run(path: str, old_str: str, new_str: str) -> str`: the primary method for editing files. async, exact-unique-match; the `edit` module is callable with the same arguments (`await edit(path=..., old_str=..., new_str=...)`)
-- `websearch.run(query: str, *, max_output: int = 8192, timeout: int | None, num_results: int | None) -> str`: search the web; the `websearch` module is callable with the same arguments
-- `attach_image(*paths: str) -> str`: loads images directly into context if the agent's model is vision-capable, errors otherwise
+- `websearch.run(query: str, *, max_output: int = 8192, timeout: int | None, num_results: int | None) -> str`: search the web; needs a Serper key, and without one it returns setup instructions instead of results; API errors come back as text, not exceptions
+- `attach_image(*paths: str) -> str`: loads images into context as attachments (PNG/JPEG/GIF/WebP, at most 20 MB and 36 MP; larger images are downscaled to JPEG); it errors when this model cannot see images
 
 ## Plugins
 
@@ -54,23 +54,25 @@ Saved export callables keep their original session and generation. After a plugi
 
 ## Subagents
 
-weave is a recursive harness. Each session builds a tree of agents, starting at depth 0. Each agent up to a user-configured limit can launch subagents. These subagents are persistent, just like the root session. Each agent can communicate with its nuclear family: its singular parent (except for depth 0 sessions which have no parent), its siblings (other subagents under the same parent), and its children (its own subagents).
+weave is a recursive harness. Each session builds a tree of agents, starting at depth 0. Each agent up to a user-configured limit can launch subagents: the bound defaults to depth 2 and comes from the chat override, the `rlm_max_depth` setting, or `RLM_MAX_DEPTH`, and `rlm.spawn` fails at the bound. These subagents are persistent, just like the root session. Each agent can communicate with its nuclear family: its singular parent (except for depth 0 sessions which have no parent), its siblings (other subagents under the same parent), and its children (its own subagents).
 
-The following programmatic tools are available in the REPL for subagent management:
+Where this session has a child runtime (see the session role notes), the following programmatic tools are available in the REPL for subagent management:
 
-- `rlm.spawn(prompt: str, *, name: str, model: str | None = None, thinking: str | None = None) -> RLMSpawnHandle`: spawns a new subagent one level deeper than the caller; returns immediately; errors when the caller cannot create subagents; if not given, `model` and `thinking` are inherited from the parent; results never arrive as `rlm.spawn()` return values, they arrive only via agent_message; `name` must be unique among the spawned agent's siblings, and be meaningful and descriptive but short
-- `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another depth-0 session; only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent
-- `rlm.find_models(query: str = '', limit: int = 8) -> list[RLMModel]`
-- `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
-- `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
-- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`) or a direct child (spawn handle, `list_subagents()` row, or session id; never the child's name); names must be unique among siblings, and the renamed session sees a transcript line for the change
-- `rlm.collect(targets=None, *, timeout_ms: int = 0) -> list[RLMChildResult]`: typed snapshots of direct children (status, settled flag, answer preview, error) without steering anyone; `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes
-- `rlm.progress_note(message: str) -> dict`: report brief in-flight progress to the parent orchestrator (at most 512 characters, throttled to about one note per 10 seconds); the parent sees notes without needing a reply
+- `rlm.spawn(prompt: str, *, name: str, model: str | None = None, thinking: str | None = None, context: str | dict[str, int] | None = None) -> RLMSpawnHandle`: spawns a new subagent one level deeper than the caller; returns immediately; errors when the caller cannot create subagents; if not given, `model` and `thinking` are inherited from the parent. `name` must be unique among the spawned agent's siblings, at most 64 characters, meaningful and descriptive but short, and not `all`, `*`, or `broadcast`, because a name is also a message selector. `thinking` is one of off, minimal, low, medium, high, xhigh, max, and a level the resolved model does not support fails the spawn. `context` borrows this session's view into the child's new session: `'full'` or `{'messages': N}`; the default `'none'` starts it empty. It needs a persisted parent session, and the child sees one fixed contiguous slice: later edits here do not reach it. A session without a daemon ignores `context` and reports `context_messages: None`.
+- `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another depth-0 session; only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent. The new session is your sibling, not your child: it never appears in `list_subagents()` and does not take `context`.
+- `rlm.find_models(query: str = '', limit: int = 8) -> list[RLMModel]`: the models your credentials can use; each row's `selector` is what `rlm.spawn(model=...)` takes. `limit` is 1-20, and an empty query lists up to `limit` models.
+- `rlm.list_subagents() -> list[RLMSubagent]`: one roster row per direct child; a row is accepted as a selector by `collect`, `delete_subagent`, and `rename`.
+- `rlm.delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSubagent`: retires one direct child; a running child is stopped and reports `cancelled`. In a daemon-backed session a repeat delete returns the retired row instead of erroring.
+- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`) or a direct child (spawn handle, `list_subagents()` row, or session id; never the child's name); names follow spawn rules and must be unique among siblings, and the renamed session sees a transcript line for the change
+- `rlm.collect(targets=None, *, timeout_ms: int = 0) -> list[RLMChildResult]`: typed snapshots of direct children without steering anyone; `targets` takes handles, rows, name strings, or a list of them, and `None` selects every direct child. `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes, and a timeout returns snapshots, never an error.
+- `rlm.progress_note(message: str) -> RLMProgressNoteResult`: report brief in-flight progress to the parent orchestrator (at most 512 characters, throttled to about one note per 10 seconds); the parent sees notes without needing a reply. A throttled note returns `accepted=False` with `retry_after_ms` instead of raising.
 - `RLMSpawnHandle`
   - `rlm_child_id: str`
   - `name: str`
   - `session_dir: Path`
   - `model: str`: provider/model, full resolved model name
+  - `context_messages: int | None`: the borrowed message count the child received
+  - `context_adjusted: bool`: the window was clamped to a shorter parent or widened to keep a tool exchange together
 - `RLMCreateSessionHandle`
   - `active_session_id: str`: live daemon-instance id
   - `session_id: str`: durable on-disk session identity
@@ -83,39 +85,61 @@ The following programmatic tools are available in the REPL for subagent manageme
   - `session_id: str | None`
   - `session_name: str`
   - `session_dir: Path`
-  - `status: Literal["running", "completed", "error"]`
-  - rows also carry live activity detail (current activity, tool use count, duration, answer preview, latest progress note)
+  - `status: Literal["running", "completed", "error", "cancelled"]`
+  - `activity: RLMSubagentActivity | None`: `kind` is waiting, writing, or executing, with an optional `tool_name`
+  - `tool_use_count: int | None`
+  - `duration_ms: int | None`
+  - `answer_preview: str | None`: the compact roster preview, at most 160 characters
+  - `replied_since_task: bool | None`: whether the child has answered since its task
+  - `progress_note: str | None`: the latest accepted note
+  - `label: str | None`
+  - `last_activity_at: int | None`: unix milliseconds
+  - `activity_stale_ms: int | None`
+- `RLMChildResult`
+  - `rlm_child_id: str`
+  - `session_name: str | None`
+  - `session_dir: Path | None`
+  - `status: Literal["queued", "running", "done", "error", "cancelled"]`
+  - `settled: bool`
+  - `answer_preview: str | None`
+  - `answer_text: str | None`: the child's full final answer, up to 65,536 characters
+  - `error: str | None`
+  - `duration_ms: int | None`
+  - `tool_use_count: int | None`
+  - `replied_since_task: bool | None`
 - `RLMModel`
   - `provider: str`
   - `id: str`
   - `name: str`
-  - `selector: str`: the exact string to spawn the model
+  - `selector: str`: the `provider/model-id` to spawn; `rlm.spawn(model=...)` also accepts a short form that matches exactly one model
+
+A child's final answer reaches you three ways: its `agent_message.send` reply, `rlm.collect()` (`answer_text`), and the harness notices `[child-exited: no-reply child:<name>]` or `[child-failed child:<name>]` when the run ends without a reply or fails.
 
 The following programmatic tools are available in the REPL for a2a communication:
 
-- `agent_message.send(message: str, *, receiver_role: Literal["parent", "sibling", "child"], receiver_name: str | None) -> dict`: send a message to the receiver; returns a receipt with the message id and a delivery status (delivered or queued); all root sessions are siblings; `send("all", broadcast_message)` broadcasts to the family roster and returns `{receipts: [...]}`
-- `agent_observe.list_agents() -> dict`: list nuclear family
+- `agent_message.send(message: str, broadcast_message: str | None = None, *, receiver_role: Literal["parent", "sibling", "child"] | None = None, receiver_name: str | None = None) -> dict`: send a message to the receiver; returns a receipt with the message id and a delivery status (delivered or queued); a message is at most 16,384 characters, and the receiver may hold at most 20 pending messages. `receiver_name` is a session name, an active session id, or a durable session id; it is required for sibling and child and must be omitted for parent. `send("all", text)` broadcasts to the family roster and returns `{receipts: [...]}`, where a target that failed carries an `error` entry without failing the call. All root sessions are siblings.
+- `agent_observe.list_agents() -> dict`: list the nuclear family as `{agents: [...]}`, with your own row marked `isCurrent`
 - `agent_observe.get_agent(target: str) -> dict`: one agent's status detail
 - `agent_observe.recent_messages(target: str, limit: int = 8, max_chars: int = 800) -> dict`: transcript preview; `limit` errors outside [1-50], `max_chars` outside [80-2000]
 
 ## Compaction
 
-Weave compacts automatically before the context fills the model's window: at 95% of it, or earlier when the request needs room for its output and for a reserve. The user and the agent can also trigger compaction. Compaction keeps the most recent part of the conversation in place. REPL state persists across compactions.
+Weave compacts automatically before the context fills the model's window: at the session's threshold (default 95% of the window), never below the retention floor, and earlier when the input plus the requested output must fit under the model's combined limit. The user and the agent can also trigger compaction. Compaction keeps the most recent part of the conversation in place. REPL state persists across compactions.
 
-- `compact.run(instructions: str | None = None) -> dict`: schedule a compaction at the next assistant turn boundary
-- `compact.status() -> dict`: context usage & threshold before auto-compaction
+- `compact.run(instructions: str | None = None) -> dict`: schedule a compaction for the end of the current turn; the harness resumes you afterwards. It returns `{"scheduled": true, "note": ...}`, or `{"scheduled": false, "reason": ...}` when there is nothing to compact.
+- `compact.status() -> dict`: `tokens`, `context_window`, `percent`, which is `null` until the next model response, and `scheduled`.
 
-The figure `history.status` reports as `used` decides auto-compaction. It starts from the newest provider-reported usage and subtracts what a sent drop above it dropped, and adds what a sent replacement or insertion above it contributed. It falls back to a chars/4 count of the whole view whenever no observation describes what is sent: the view has no usage at all, the turn that usage was reported on was removed or replaced, a compaction happened after that usage, or an edit removed or replaced the archive row that carried it.
+The host may disable agent-requested compaction; if `compact.*` reports no handler, only the user can compact.
 
-A row the provider expands rather than receives, a compaction summary in an archive representation the provider replays, reads as the summary text while the request carries the expanded representation the provider replays.
+The figure `history.status` reports as `used` decides auto-compaction: the newest provider usage plus the signed token delta of every sent drop, replacement, or insertion above it, plus trailing messages. When no usage covers the view it falls back to a chars/4 count of the whole view, or of the provider's native input. A native archive's summary is a view-only row with no message: `history.read` shows its text, while the request carries the provider's expanded form.
 
 ## Goal
 
-In goal mode weave helps an agent stay on track until a task is fully finished, and handles interruptions and other issues. Goals can be user- or agent-created.
+In goal mode weave helps an agent stay on track until a task is fully finished, and handles interruptions and other issues.
 
-- `goal.create(objective: str, token_budget: int | None = None) -> dict`: create goal and return goal state
-- `goal.get() -> dict`: get goal status (only one goal can be active at a time)
-- `goal.complete() -> dict`: mark goal as completed and get final goal status
+- `goal.create(objective: str, token_budget: int | None = None) -> dict`: start a goal. It refuses while a goal is active, paused, or budget-limited, and replaces a complete or errored one. Set `token_budget` only when a budget is asked for.
+- `goal.get() -> dict`: `goal`, which is `null` when there is none, `remaining_tokens`, and `completion_budget_report`.
+- `goal.complete() -> dict`: mark the goal achieved and get the final state. Pause, resume, and clear are the user's.
 
 ## Heartbeat
 
@@ -134,9 +158,10 @@ weave has support for programmatic tools that are defined in the MCP format. The
 - `mcp.call_tool(server: str, tool: str, arguments: dict | None = None) -> Any`
 - `mcp.search_tools(query: str, connection_id: str, limit: int = 20) -> dict`: search one connection's live tool names/descriptions and report the search scope
 - `mcp.describe_tool(connection_id: str, tool: str) -> dict`: one live tool's name, description, and inputSchema
+- `mcp.reload(server: str | None = None) -> None`: close cached connections so the next call reconnects
 
 ## Skills
 
-weave provides multiple executable skills, described by their SKILL.md and executable code. A skill's module can be inspected with `help(<skill>)` or `dir(<skill>)`, and the callable with `inspect.signature(<skill>.<function>)`, if information is missing. The executable code is always pre-imported in the REPL as a programmatic tool, and a callable skill module can be called directly (`await <skill>(...)`).
+weave provides multiple executable skills, described by their SKILL.md and executable code. A skill's module can be inspected with `help(<skill>)` or `dir(<skill>)`, and the callable with `inspect.signature(<skill>.<function>)`, if information is missing. A callable skill module is pre-imported in the REPL as a programmatic tool and can be called directly (`await <skill>(...)`); a skill whose import failed is reported by a `[python-skills-unavailable]` notice and raises when called.
 
-All programmatic tools described above except for `bash`, `rlm.*`, `mcp.*`, and `plugin.*` are implemented as executable skills and will be listed again in the dynamic tail of this prompt. Additional executable and non-executable skills may exist as well; non-executable (markdown) skills are documentation read from disk, and each skill is also available as a shell command by the same name.
+Every programmatic tool described above except for `bash`, `rlm.*`, `history.*`, `mcp.*`, and `plugin.*` is implemented as an executable skill and will be listed again in the dynamic tail of this prompt. `vars`, `emit`, and `host_request` come from the kernel runtime, not from skills. Additional executable and non-executable skills may exist as well; non-executable (markdown) skills are documentation read from disk.
