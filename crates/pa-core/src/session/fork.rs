@@ -1440,6 +1440,77 @@ mod tests {
         )
     }
 
+    /// A window that starts after a commit's `after` anchor carries neither the
+    /// anchor nor the row the commit imported, so the commit stays out of the
+    /// prefix and the child reads the parent's window as it stood.
+    #[test]
+    fn a_window_that_cuts_a_commits_anchor_carries_no_half_composition() {
+        let parent = parse(&[
+            &header("p"),
+            &user("u0", "", "one"),
+            &user("u1", "u0", "condensed away"),
+            &user("s0", "u0", "condensed"),
+            &commit("e1", "u1", &["u1"], &[("s0", "u0")]),
+        ]);
+        let view: Vec<String> = crate::session::walk_history(&parent, Some("e1"))
+            .entries
+            .iter()
+            .filter_map(|entry| entry.id.clone())
+            .collect();
+        assert_eq!(view, vec!["u0", "s0"]);
+
+        let plan = ContextFork {
+            parent: SessionRef::new("p", None),
+            at: ForkPoint::Leaf,
+            span: ForkSpan::TailMessages(1),
+            retention: ForkRetention::Shared,
+            by: ForkAuthor::Agent,
+        }
+        .plan(&parent, Some("e1"))
+        .expect("plan");
+        assert_eq!(
+            plan.prefix
+                .iter()
+                .map(|entry| entry.id().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["s0"],
+            "the window starts after the commit's anchor, so only the import is kept"
+        );
+        assert_eq!(plan.first_kept_entry_id.as_deref(), Some("s0"));
+
+        let own = child_rows(&fork_row("f1", "c", "p", "e1", "s0"));
+        let composed = compose(&own, &MemorySource::new([("p", parent)]));
+        assert!(composed.unresolved.is_empty(), "{:?}", composed.unresolved);
+        assert_eq!(
+            composed
+                .prefix
+                .iter()
+                .map(|borrowed| borrowed.entry.id().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["s0"]
+        );
+        let mut rows: Vec<FileEntry> = composed
+            .prefix
+            .iter()
+            .map(|borrowed| borrowed.entry.clone())
+            .collect();
+        rows.extend(attach(
+            own,
+            composed.prefix.last().and_then(|b| b.entry.id()),
+            "e1",
+        ));
+        let walk = crate::session::walk_history(&rows, Some("own"));
+        assert_eq!(
+            walk.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["condensed", "own turn"],
+            "the child reads the parent's window, not a half composition"
+        );
+        assert_eq!(walk.skipped_edits, 0, "no commit row rides in the prefix");
+    }
+
     #[test]
     fn a_fork_borrows_the_parents_composed_view_not_its_derivation_path() {
         let parent = parse(&[
