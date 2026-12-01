@@ -276,6 +276,11 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         format!("Working directory: {cwd}"),
         format!("Conversation log: {messages_path}"),
     ];
+    if options.messages_path.is_some() {
+        lines.push(
+            "The conversation log is append-only JSONL; never write it. `history.edit` appends one row and changes only the view, so dropped and compacted rows stay in the log.".to_string(),
+        );
+    }
     match options.vision_capable {
         Some(true) => lines.push(
             "Image input: this model can see images; `attach_image` loads them into context."
