@@ -99,6 +99,19 @@ pub(crate) enum HiddenBy {
     Unpaired,
 }
 
+/// Why a change list that counts view positions cannot be replayed once a
+/// composition commit has moved the view: the positions it recorded address a
+/// view the record no longer expresses, so it would drop or replace other rows.
+const COMPOSED_POSITIONS: &str = "context_edit addresses the view by position, and an earlier commit composed this record's view; the row was planned against a view this record no longer expresses";
+
+/// Whether a change list was planned against view positions rather than ids.
+fn positional(edit: &ContextEditEntry) -> bool {
+    edit.patch.is_none()
+        && edit.effect.as_ref().is_some_and(|effect| {
+            effect.anchor_kind == pa_types::session::ContextAnchorKind::Position
+        })
+}
+
 /// The outcome of one recorded edit row, as the walk applied it.
 #[derive(Debug, Clone)]
 pub(crate) enum WalkEditResult {
@@ -157,6 +170,9 @@ pub struct HistoryWalk {
     trace: WalkTrace,
     /// The edit row currently being applied, as `(record index, id)`.
     current_edit: Option<(usize, Option<String>)>,
+    /// A composition commit on this path applied, so the view is no longer the
+    /// record's derivation order.
+    composed: bool,
 }
 
 /// One request window resolved back to record or edit-row ids.
@@ -231,6 +247,7 @@ pub fn walk_history(entries: &[FileEntry], leaf_id: Option<&str>) -> HistoryWalk
         usage_drift: UsageDrift::default(),
         trace: WalkTrace::default(),
         current_edit: None,
+        composed: false,
     };
     let Some(leaf_index) = leaf_index else {
         return walk;
@@ -402,10 +419,17 @@ impl HistoryWalk {
                 let payload = payload.clone();
                 let timestamp = timestamp_to_millis(entries[index].timestamp());
                 self.current_edit = Some((index, entries[index].id().map(str::to_owned)));
-                let outcome = self.apply_edit(&payload, entries, timestamp);
+                let outcome = if self.composed && positional(&payload) {
+                    Err(COMPOSED_POSITIONS.to_string())
+                } else {
+                    self.apply_edit(&payload, entries, timestamp)
+                };
                 self.current_edit = None;
                 match outcome {
                     Ok(applied) => {
+                        if payload.patch.is_some() {
+                            self.composed = true;
+                        }
                         self.trace
                             .edit_results
                             .insert(index, WalkEditResult::Applied(applied));
@@ -1858,6 +1882,80 @@ mod tests {
             assert_eq!(walk.skipped_edits, 1, "{patch}");
             assert_eq!(walk.hidden.len(), 0, "{patch}");
         }
+    }
+
+    /// A change list a build wrote before it composed views counts view
+    /// positions. Once a commit has moved the view, those positions address
+    /// other rows, so the walk refuses the row instead of dropping the wrong
+    /// ones.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_position_anchored_change_after_a_commit_is_refused_not_misapplied() {
+        let positional = |id: &str, parent: &str| {
+            serde_json::json!({
+                "type": "context_edit",
+                "id": id,
+                "parentId": parent,
+                "timestamp": "2024-01-01T00:00:03.000Z",
+                "by": "agent",
+                "changes": [{"op": "drop", "at": [0, 1]}],
+                "effect": {
+                    "kind": "drop",
+                    "turns": [1, 1],
+                    "widened": false,
+                    "tokensBefore": 1,
+                    "tokensAfter": 0,
+                    "anchorKind": "position",
+                },
+            })
+            .to_string()
+        };
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            user_row("u2", "u1", "m2"),
+            user_row("s0", "u0", "condensed"),
+            patch_row(
+                "e1",
+                "u2",
+                &serde_json::json!({"hide": ["u1"], "place": [{"id": "s0", "after": "u0"}]}),
+            ),
+            positional("e2", "e1"),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e2"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m0", "condensed", "m2"],
+            "the composed view stands and the positional row dropped nothing"
+        );
+        assert_eq!(walk.skipped_edits, 1);
+        assert!(matches!(
+            walk.trace().edit_results.get(&6),
+            Some(WalkEditResult::Stale(reason)) if reason.contains("no longer expresses")
+        ));
+
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            positional("e1", "u1"),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e1"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m1"],
+            "without a commit the same row still drops position 0"
+        );
+        assert_eq!(walk.skipped_edits, 0);
     }
 
     #[pa_test_scratch::pa_test]
