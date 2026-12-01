@@ -7,7 +7,7 @@ use pa_types::model_refresh::{
     ModelRefreshStatus,
 };
 
-use super::catalog_sources::plugin_catalog_request;
+use super::catalog_sources::{plugin_catalog_request, plugin_catalog_scope};
 use super::{now_millis, ModelRegistry};
 use crate::models::private_auth::is_offline_mode_enabled;
 
@@ -89,7 +89,12 @@ impl ModelRegistry {
             let Some(request) = request else {
                 continue;
             };
-            let Some(report) = self.plugin_catalog.refresh(fact, policy, &request).await else {
+            let scope = plugin_catalog_scope(fact);
+            let Some(report) = self
+                .plugin_catalog
+                .refresh(fact, policy, &request, &scope)
+                .await
+            else {
                 continue;
             };
             if let CatalogRefreshOutcome::Error { error } = report.outcome {

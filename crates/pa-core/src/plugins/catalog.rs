@@ -36,6 +36,16 @@ pub(crate) struct CatalogRequest {
     pub headers: Vec<(String, String)>,
 }
 
+/// The cache-scope half of a catalog request: the base URL and the declared
+/// header material with credentials left as references. The host builds it
+/// without running a `!command` credential, so a local-only load and a network
+/// refresh compute the same digest.
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogScope {
+    pub base_url: String,
+    pub headers: Vec<(String, String)>,
+}
+
 /// A callback runs inside a refresh; a mapping that never returns must not hold
 /// the refresh path open indefinitely.
 const CATALOG_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -76,8 +86,12 @@ impl PluginCatalog {
     }
 
     /// The validated last-good catalog for one provider fact, if any.
-    pub(crate) fn models(&self, fact: &ProviderFact) -> Option<Vec<ModelDefinition>> {
-        self.cache(fact)?.get(&scope(fact))
+    pub(crate) fn models(
+        &self,
+        fact: &ProviderFact,
+        scope: &CatalogScope,
+    ) -> Option<Vec<ModelDefinition>> {
+        self.cache(fact)?.get(&cache_scope(fact, scope))
     }
 
     /// Refresh one provider fact through the host cache. A failed attempt keeps
@@ -87,6 +101,7 @@ impl PluginCatalog {
         fact: &ProviderFact,
         policy: RefreshPolicy,
         request: &CatalogRequest,
+        scope: &CatalogScope,
     ) -> Option<CatalogRefreshReport<Vec<ModelDefinition>>> {
         let cache = self.cache(fact)?;
         let fetch_fact = fact.clone();
@@ -103,7 +118,7 @@ impl PluginCatalog {
         Some(
             cache
                 .refresh_report(
-                    &scope(fact),
+                    &cache_scope(fact, scope),
                     RefreshOptions {
                         force: policy == RefreshPolicy::Force,
                         fetch_payload: Some(fetch),
@@ -132,12 +147,14 @@ impl PluginCatalog {
     }
 }
 
-/// A snapshot belongs to one declaration and one credential scope. The callback
-/// source and every declared field participate, so editing either starts fresh.
-fn scope(fact: &ProviderFact) -> String {
+/// A snapshot belongs to one declaration, one plugin config, and one request
+/// scope. The callback source and every declared field participate, so editing
+/// any of them starts fresh.
+fn cache_scope(fact: &ProviderFact, scope: &CatalogScope) -> String {
     let mut digest = Sha256::new();
     if let Some(callback) = &fact.catalog {
         digest.update(callback.source.as_bytes());
+        digest.update(serde_json::to_vec(&callback.config).unwrap_or_default());
     }
     let identity = (
         &fact.plugin,
@@ -150,6 +167,7 @@ fn scope(fact: &ProviderFact) -> String {
         &fact.limits,
     );
     digest.update(serde_json::to_vec(&identity).unwrap_or_default());
+    digest.update(serde_json::to_vec(&(&scope.base_url, &scope.headers)).unwrap_or_default());
     hex(&digest.finalize())
 }
 
@@ -457,14 +475,22 @@ return {providers = {
     }
 
     fn source(server: &Server, protocol: &str, auth: &str, headers: &str) -> String {
+        source_text(&server.base, protocol, auth, headers)
+    }
+
+    fn source_text(base: &str, protocol: &str, auth: &str, headers: &str) -> String {
         SOURCE
-            .replace("BASE", &server.base)
+            .replace("BASE", base)
             .replace("PROTOCOL", protocol)
             .replace("AUTH", auth)
             .replace("HEADERS", headers)
     }
 
     fn load(agent: &Path, source: &str) -> ProviderFact {
+        load_with_config(agent, source, json!({}))
+    }
+
+    fn load_with_config(agent: &Path, source: &str, config: serde_json::Value) -> ProviderFact {
         std::fs::create_dir_all(agent.join("plugins")).unwrap();
         std::fs::write(agent.join("plugins/local.lua"), source).unwrap();
         let plugins = BTreeMap::from([(
@@ -472,11 +498,18 @@ return {providers = {
             PluginEntry {
                 enabled: Some(true),
                 path: Some(PathBuf::from("plugins/local.lua")),
-                config: json!({}),
+                config,
             },
         )]);
         let manifest = ManifestCatalog::load(agent, Some(&plugins)).unwrap();
         manifest.providers[0].clone()
+    }
+
+    fn request_scope(fact: &ProviderFact) -> CatalogScope {
+        CatalogScope {
+            base_url: fact.url.clone().unwrap_or_default(),
+            headers: Vec::new(),
+        }
     }
 
     fn request(fact: &ProviderFact, headers: Vec<(&str, String)>) -> CatalogRequest {
@@ -519,12 +552,14 @@ return {providers = {
             ],
         );
         let report = catalog
-            .refresh(&fact, RefreshPolicy::Force, &request)
+            .refresh(&fact, RefreshPolicy::Force, &request, &request_scope(&fact))
             .await
             .expect("plugin catalog refresh");
         assert_eq!(report.outcome, CatalogRefreshOutcome::Updated);
 
-        let models = catalog.models(&fact).expect("cached catalog");
+        let models = catalog
+            .models(&fact, &request_scope(&fact))
+            .expect("cached catalog");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "fixture-large");
         assert_eq!(models[0].name.as_deref(), Some("Fixture Large"));
@@ -551,7 +586,12 @@ return {providers = {
 
         // A later process reads the same validated snapshot without a request.
         let reopened = PluginCatalog::new(Some(agent_dir.join("models")));
-        assert_eq!(reopened.models(&fact).map(|models| models.len()), Some(1));
+        assert_eq!(
+            reopened
+                .models(&fact, &request_scope(&fact))
+                .map(|models| models.len()),
+            Some(1)
+        );
     }
 
     #[tokio::test]
@@ -573,13 +613,13 @@ return {providers = {
         let request = request(&fact, vec![]);
 
         let first = catalog
-            .refresh(&fact, RefreshPolicy::Force, &request)
+            .refresh(&fact, RefreshPolicy::Force, &request, &request_scope(&fact))
             .await
             .expect("first refresh");
         assert_eq!(first.outcome, CatalogRefreshOutcome::Updated);
 
         let rejected = catalog
-            .refresh(&fact, RefreshPolicy::Force, &request)
+            .refresh(&fact, RefreshPolicy::Force, &request, &request_scope(&fact))
             .await
             .expect("rejected refresh");
         assert!(matches!(
@@ -587,10 +627,15 @@ return {providers = {
             CatalogRefreshOutcome::Error { .. }
         ));
         assert_eq!(rejected.models.as_ref().map(Vec::len), Some(1));
-        assert_eq!(catalog.models(&fact).map(|models| models.len()), Some(1));
+        assert_eq!(
+            catalog
+                .models(&fact, &request_scope(&fact))
+                .map(|models| models.len()),
+            Some(1)
+        );
 
         let invalid = catalog
-            .refresh(&fact, RefreshPolicy::Force, &request)
+            .refresh(&fact, RefreshPolicy::Force, &request, &request_scope(&fact))
             .await
             .expect("invalid refresh");
         assert!(
@@ -603,7 +648,39 @@ return {providers = {
             "{:?}",
             invalid.outcome
         );
-        assert_eq!(catalog.models(&fact).map(|models| models.len()), Some(1));
+        assert_eq!(
+            catalog
+                .models(&fact, &request_scope(&fact))
+                .map(|models| models.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_catalog_snapshot_scope_covers_the_config_and_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let fact = load_with_config(
+            &agent_dir,
+            &source_text("http://127.0.0.1:1", "openai", "nil", "nil"),
+            json!({}),
+        );
+        let material = CatalogScope {
+            base_url: fact.url.clone().unwrap(),
+            headers: vec![("authorization".into(), "Bearer one".into())],
+        };
+        let before = cache_scope(&fact, &material);
+
+        let mut configured = fact.clone();
+        configured.catalog.as_mut().unwrap().config = json!({"variant": 2});
+        assert_ne!(before, cache_scope(&configured, &material), "plugin config");
+
+        let rotated = CatalogScope {
+            base_url: material.base_url.clone(),
+            headers: vec![("authorization".into(), "Bearer two".into())],
+        };
+        assert_ne!(before, cache_scope(&fact, &rotated), "request credential");
+        assert_eq!(before, cache_scope(&fact, &material), "stable inputs");
     }
 
     #[test]

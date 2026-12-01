@@ -14,7 +14,7 @@ mod runtime;
 pub(crate) mod source;
 mod types;
 
-pub(crate) use catalog::{CatalogRequest, PluginCatalog};
+pub(crate) use catalog::{CatalogRequest, CatalogScope, PluginCatalog};
 pub use host::PluginHost;
 pub use manifest::{ManifestCatalog, ProviderFact};
 pub use types::{

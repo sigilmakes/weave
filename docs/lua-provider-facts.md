@@ -704,8 +704,14 @@ Request headers are host-owned:
   `<agent-dir>/models/plugin-provider-<digest>.v1.json`, beside the discovery
   caches, with the standard `.lock` sidecar. `<digest>` is the SHA-256 of the
   plugin and provider names, because both may contain hyphens and a joined name
-  would be ambiguous. The scope is a SHA-256 digest of the callback source plus
-  every declared fact field, including the raw `auth` value.
+  would be ambiguous. The scope is a SHA-256 digest of the callback source, the
+  plugin entry's `config`, every declared fact field, and the resolved request
+  scope (base URL and headers). The request scope resolves env and literal
+  credential references and keeps a `!command` reference unexpanded, so a
+  local-only load and a network refresh compute the same digest without running
+  a command; rotating an env or literal credential, or editing the plugin
+  config, invalidates the snapshot. Only the digest is persisted, never a
+  credential.
 - `RefreshPolicy::IfStale` keeps the one-hour gate (picker open). The startup
   and auth-change triggers are forced, and so is an explicit
   `refresh_catalogs`/`refresh_catalog_sources`. `load_models` never fetches; it

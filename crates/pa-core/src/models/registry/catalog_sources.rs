@@ -278,6 +278,49 @@ fn project_model(
     }
 }
 
+/// The cache scope for a plugin catalog snapshot. It never runs a `!command`
+/// credential: env and literal references resolve, a command keeps its reference,
+/// so the reader and the refresh compute the same digest.
+pub(super) fn plugin_catalog_scope(fact: &ProviderFact) -> crate::plugins::CatalogScope {
+    let mut headers = BTreeMap::new();
+    if let Some(declared) = fact
+        .headers
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<BTreeMap<String, String>>(value.clone()).ok())
+    {
+        for (name, value) in declared {
+            headers.insert(name.to_ascii_lowercase(), scope_credential(&value));
+        }
+    }
+    if let Some(reference) = fact.auth.as_ref().and_then(credential_reference) {
+        if let Some((api, _)) = fact.protocol.as_deref().and_then(protocol_route) {
+            headers
+                .entry(credential_header(api).into())
+                .or_insert_with(|| scope_credential(reference));
+        }
+    }
+    crate::plugins::CatalogScope {
+        base_url: fact.url.clone().unwrap_or_default(),
+        headers: headers.into_iter().collect(),
+    }
+}
+
+fn credential_reference(auth: &serde_json::Value) -> Option<&str> {
+    match auth {
+        serde_json::Value::String(value) if value.eq_ignore_ascii_case("none") => None,
+        serde_json::Value::String(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+fn scope_credential(value: &str) -> String {
+    if value.starts_with('!') {
+        value.to_string()
+    } else {
+        resolve_value(value, false).unwrap_or_else(|| value.to_string())
+    }
+}
+
 /// The host-authorized request behind a plugin catalog callback. `protocol`
 /// still names the wire transport, and that transport's auth header carries the
 /// declared credential; no catalog format is selected here.
@@ -399,7 +442,8 @@ impl ModelRegistry {
             materialized.insert(fact.name.clone());
             // A cached catalog fills the fact default shape. An explicit fact
             // model for the same id stays the author's final word.
-            let cached = self.plugin_catalog.models(fact).unwrap_or_default();
+            let scope = plugin_catalog_scope(fact);
+            let cached = self.plugin_catalog.models(fact, &scope).unwrap_or_default();
             for definition in &cached {
                 project_model(
                     &mut result.models,
