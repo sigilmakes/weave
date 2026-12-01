@@ -218,6 +218,59 @@ fn search_filters_and_backspace_restores() {
     assert_eq!(tree.search_query(), "secon");
 }
 
+/// The leaf is the selection, even when the tree draws a visible row after it:
+/// the `/tree` cursor must sit on the current leaf, so Enter is the no-op the
+/// session expects.
+#[test]
+fn the_leaf_is_selected_even_when_a_later_row_is_drawn_after_it() {
+    let flat = vec![
+        message_node("u1", None, "2024-01-01T00:00:01.000Z", "first"),
+        assistant_text_node("a1", Some("u1"), "2024-01-01T00:00:02.000Z", "answer"),
+        message_node("later", Some("a1"), "2024-01-01T00:00:03.000Z", "later"),
+    ];
+    let mut tree = list(flat, Some("a1"));
+    assert_eq!(tree.filtered.len(), 3);
+    assert_eq!(tree.selected_id().as_deref(), Some("a1"));
+    let kb = KeybindingsManager::new();
+    assert_eq!(
+        tree.handle_key(&kb, "enter"),
+        TreeListAction::Select("a1".to_string()),
+        "Enter on the leaf is the no-op navigation"
+    );
+}
+
+/// A filtered row resolves to the row drawn above it, which after a commit is
+/// its spine neighbour, not its derivation parent.
+#[test]
+fn the_selection_walk_follows_the_drawn_spine() {
+    let mut u0 = message_node("u0", None, "2024-01-01T00:00:01.000Z", "one");
+    u0.view_position = Some(0);
+    let mut imported = message_node("s1", Some("u0"), "2024-01-01T00:00:02.000Z", "condensed");
+    imported.view_position = Some(1);
+    let mut hidden_parent = assistant_node("a2", Some("u1"), "2024-01-01T00:00:03.000Z");
+    hidden_parent.view_position = Some(2);
+    let mut tail = message_node("u3", Some("a2"), "2024-01-01T00:00:04.000Z", "three");
+    tail.view_position = Some(3);
+    let flat = vec![u0, imported, hidden_parent, tail];
+    let mut tree = list(flat, Some("u3"));
+    let visible: Vec<&str> = tree
+        .filtered
+        .iter()
+        .map(|index| tree.flat[*index].data.entry.id().unwrap())
+        .collect();
+    assert_eq!(
+        visible,
+        vec!["u0", "s1", "u3"],
+        "the tool-call row is hidden"
+    );
+    tree.move_selection_to(Some("a2"));
+    assert_eq!(
+        tree.selected_id().as_deref(),
+        Some("s1"),
+        "the row drawn above the hidden row, not the last row and not `u1`"
+    );
+}
+
 /// One bracketed paste joins the search query: TS's raw-data gate drops
 /// the control bytes, the printable text joins, and the filter re-runs.
 #[test]

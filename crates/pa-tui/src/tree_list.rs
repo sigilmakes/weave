@@ -101,6 +101,22 @@ struct FlatNode {
     is_virtual_root_child: bool,
 }
 
+/// The parent each row is drawn under, from the tree the caller built: the row
+/// above it in the drawn shape, not the entry's `parentId`.
+fn drawn_parents(roots: &[TreeNode]) -> HashMap<String, Option<String>> {
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
+    let mut stack: Vec<(&TreeNode, Option<&str>)> = roots.iter().map(|root| (root, None)).collect();
+    while let Some((node, parent)) = stack.pop() {
+        if let Some(id) = node.id() {
+            parents.insert(id.to_string(), parent.map(str::to_string));
+        }
+        for child in &node.children {
+            stack.push((child, node.id()));
+        }
+    }
+    parents
+}
+
 /// What a key press did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeListAction {
@@ -128,6 +144,10 @@ pub struct TreeList {
     active_path: HashSet<String>,
     visible_parent: HashMap<String, Option<String>>,
     visible_children: HashMap<Option<String>, Vec<String>>,
+    /// The parent each row is drawn under. The tree the `/tree` view shows is
+    /// the composed spine, so a walk that follows `parentId` can leave the drawn
+    /// shape; selection, path marking, and filtering all follow this instead.
+    drawn_parent: HashMap<String, Option<String>>,
     last_selected_id: Option<String>,
     folded: HashSet<String>,
 }
@@ -157,9 +177,11 @@ impl TreeList {
             active_path: HashSet::new(),
             visible_parent: HashMap::new(),
             visible_children: HashMap::new(),
+            drawn_parent: HashMap::new(),
             last_selected_id: None,
             folded: HashSet::new(),
         };
+        list.drawn_parent = drawn_parents(tree);
         list.build_active_path();
         list.collect_calls();
         list.apply_filter();
@@ -187,27 +209,17 @@ impl TreeList {
         let Some(leaf) = self.current_leaf_id.clone() else {
             return;
         };
-        let nodes: Vec<TreeNodeData> = self.flat.iter().map(|node| node.data.clone()).collect();
-        let parents = crate::tree_nodes::display_parents(&nodes);
-        let index_by_id: HashMap<&str, usize> = self
-            .flat
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| node.data.entry.id().map(|id| (id, index)))
-            .collect();
         // An id-indexed walk: a scan per hop turns the walk quadratic on
         // a linear session. The visited set terminates a corrupted
         // parent cycle.
-        let mut visited: HashSet<usize> = HashSet::new();
-        let mut current = index_by_id.get(leaf.as_str()).copied();
-        while let Some(index) = current {
-            if !visited.insert(index) {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut current = Some(leaf);
+        while let Some(id) = current {
+            if !visited.insert(id.clone()) {
                 break;
             }
-            if let Some(id) = self.flat[index].data.entry.id() {
-                self.active_path.insert(id.to_string());
-            }
-            current = parents[index];
+            self.active_path.insert(id.clone());
+            current = self.drawn_parent.get(&id).cloned().flatten();
         }
     }
 
@@ -467,8 +479,10 @@ impl TreeList {
             .map(|node| {
                 node.data
                     .entry
-                    .parent_id()
-                    .and_then(|id| index_by_id.get(id).copied())
+                    .id()
+                    .and_then(|id| self.drawn_parent.get(id))
+                    .and_then(Option::as_deref)
+                    .and_then(|parent| index_by_id.get(parent).copied())
             })
             .collect();
         let visible_at: Vec<bool> = self
@@ -627,26 +641,23 @@ impl TreeList {
                 self.flat[*index].data.entry.id().map(|id| (id, position))
             })
             .collect();
-        // The same id-indexed walk as [`Self::build_active_path`].
-        let index_by_id: HashMap<&str, usize> = self
-            .flat
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| node.data.entry.id().map(|id| (id, index)))
-            .collect();
-        let mut visited: HashSet<usize> = HashSet::new();
+        // The same id-indexed walk as [`Self::build_active_path`], over the
+        // parents the rows are drawn under.
+        let mut visited: HashSet<String> = HashSet::new();
         let mut current = entry_id.map(str::to_string);
         while let Some(id) = current {
             if let Some(position) = visible_positions.get(id.as_str()) {
                 return *position;
             }
-            let Some(&index) = index_by_id.get(id.as_str()) else {
-                break;
-            };
-            if !visited.insert(index) {
+            if !self.drawn_parent.contains_key(&id) && !visited.contains(&id) {
+                // A row the tree does not draw: its nearest drawn ancestor is
+                // unknown, so the fallback below answers.
                 break;
             }
-            current = self.flat[index].data.entry.parent_id().map(str::to_string);
+            if !visited.insert(id.clone()) {
+                break;
+            }
+            current = self.drawn_parent.get(&id).cloned().flatten();
         }
         self.filtered.len() - 1
     }
