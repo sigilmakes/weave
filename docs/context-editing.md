@@ -7,11 +7,40 @@ becomes a projection of it.
 ## Entry shape
 
 ```json
-{"type":"context_edit","id":"add14d86","parentId":"cbc2d323","timestamp":"2026-11-29T16:29:38.783Z","by":"agent","changes":[{"op":"drop","at":[6,17]}]}
+{"type":"context_edit","id":"add14d86","parentId":"cbc2d323","timestamp":"2026-11-29T16:29:38.783Z","by":"agent","patch":{"hide":["9f3c1a"],"place":[{"id":"0b7e42","after":"a1c2f0"}],"notes":[]}}
 ```
 
-`changes` applies in order. `by` names who made the edit. The entry sits in the
-session tree like any other row, as a child of the current leaf.
+`patch` composes the view by entry id. `changes` is the older vocabulary, still
+written to a v3 log and still read on rows an older build wrote:
+
+```json
+{"type":"context_edit","id":"0d2b9e","parentId":"add14d86","timestamp":"2026-11-29T16:29:41.204Z","by":"agent","changes":[{"op":"drop","at":[6,17]}]}
+```
+
+`by` names who made the edit. The entry sits in the session tree like any other
+row, as a child of the current leaf.
+
+## Composition
+
+`patch` names rows rather than positions, and applies all or nothing:
+
+- `hide` — entry ids that leave the view.
+- `place` — `{"id", "after"}` pairs importing a row the record already holds,
+  positioned after the view entry `after` names; `after: null` places it at the
+  start of the view. `history.edit` mints the replacement message as a real row
+  before the commit, and that row becomes the text the request carries.
+- `notes` — text appended to the view, never sent to the provider.
+
+The rows a commit places are ordinary message rows: the record keeps them, a
+lookup by id returns them, and a fork past the commit carries them. The commit
+row itself becomes the active leaf, so the edit is the tip of the branch it
+wrote.
+
+Nothing here reads a position, so a commit replays wherever its ids still
+resolve. If a hide names a row the view no longer holds, or a placement names a
+row that is absent, unreadable, already in the view, or carries no message, the
+whole commit is refused: the view keeps what it has and `skipped_edits` counts
+it. The view shows more than the model asked for, never less.
 
 ## Changes
 
@@ -28,12 +57,21 @@ Every change in one entry resolves against the path as it stood before that
 entry. Naming the same entry in a `drop` and a `replace` in the same edit is
 rejected.
 
+A change list is the vocabulary of a build that predates commits, so it counts
+view positions, and a position means a different row once a commit has composed
+the record's view. Such a row is refused whole rather than applied to the wrong
+rows: the composed view stands and `skipped_edits` counts it. The rule lives in
+`HistoryWalk::apply_edit`, the one entry point replay and the write path share,
+so `history.edit` refuses a positional plan before it appends anything instead
+of accepting a row the next walk drops.
+
 ## Replay
 
 `walk_history` in `crates/pa-core/src/session/history.rs` walks the root-to-leaf
-path and applies each `context_edit` in path order. The view is derived, not
-stored: a resumed session rebuilds the same view from the same rows. An edit
-whose selector no longer resolves is skipped and counted in `skipped_edits`.
+path and applies each `context_edit` in path order: a `patch` by id, a change
+list by position. The view is derived, not stored: a resumed session rebuilds
+the same view from the same rows. An edit whose selector or names no longer
+resolve is skipped and counted in `skipped_edits`.
 
 Because edits are tree entries, they are branch-scoped. A child that forks above
 an edit never sees it.
@@ -89,8 +127,9 @@ unchanged.
 
 `history.edit` on a span is the collapse. The rows the span covers leave the
 request and `text` takes their place; there is no fourth verb, no `summary`
-field, and no dry run. The edit computes its own `changes` from the selector, so
-a `changes` list beside the selector is refused rather than silently dropped.
+field, and no dry run. The edit computes the row it writes from the selector — a
+`patch` on a v4 log, a change list on a v3 one — so a `changes` list beside the
+selector is refused rather than silently dropped.
 
 ```python
 await history.status()                      # largest[].selector names reclaimable turns
@@ -130,10 +169,12 @@ request figure the next call reports, and the inserted notes the edit kept:
 - **Staleness.** A message appended between the snapshot and the write makes the
   plan address a different view. The call re-plans once; a second change refuses
   `stale` with nothing written.
-- **Pinning.** Every record-backed boundary is stored as an entry id. A boundary
-  row an earlier edit inserted has no id, so it is stored as a view position and
-  the note says `anchorKind: "position"`. An inserted note inside the span is
-  kept and counted in `kept_notes`.
+- **Pinning.** Every record-backed boundary is stored as an entry id, which is
+  what lets a commit replay after later edits above it. A view row an older edit
+  inserted has no id, so a span that holds one cannot become a `patch`: it takes
+  the change-list form, which counts view positions and says
+  `anchorKind: "position"`. Once a commit has composed the view, that form is
+  refused. An inserted note inside the span is kept and counted in `kept_notes`.
 - **Turn numbers are derived.** They come from the view on every call and restart
   at 1 behind an accepted compaction. A receipt names the pre-edit numbers,
   never `HistoryEntry.turn`.
@@ -158,3 +199,12 @@ still takes a mid-view collapse and an `at_end` note: the writer drops `effect`
 and stores only the changes, so the row stays v3. A span that starts at the
 first turn needs the v4 start anchor, so on a v3 log it refuses `needs-v4`,
 names the start anchor, and writes nothing.
+
+## Format
+
+`patch` is additive at format v4; there is no bump. A build from before commits
+cannot decode the row, treats it as `Unknown`, and keeps walking the pre-edit
+view, so the request is the pre-edit one with no refusal and no content loss. Its
+`/tree` shows the replacement message as an ordinary sibling row. A v3 log never
+receives a commit: `history.edit` writes the change-list form there and the file
+stays v3.
