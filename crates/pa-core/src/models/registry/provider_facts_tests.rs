@@ -4,7 +4,8 @@ use super::*;
 use crate::auth::manager::{AuthStorage, NoOAuth};
 use crate::auth::types::AuthStorageData;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn auth() -> AuthStorage {
     AuthStorage::in_memory_without_env(&AuthStorageData::default(), Arc::new(NoOAuth))
@@ -191,4 +192,176 @@ fn a_fact_without_models_yields_an_openai_discovery_source_with_configured_defau
     assert_eq!(model.api, "openai-completions");
     assert_eq!(model.base_url, "http://127.0.0.1:8080/v1");
     assert_eq!(model.cost.input.as_f64(), 0.0);
+}
+
+struct CatalogServer {
+    base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CatalogServer {
+    async fn start(body: &'static str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let Ok(read) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&bytes).to_string());
+                let response = format!(
+                    "HTTP/1.1 200 Fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        Self {
+            base,
+            requests,
+            task,
+        }
+    }
+
+    fn request(&self) -> String {
+        self.requests.lock().unwrap()[0].clone()
+    }
+}
+
+impl Drop for CatalogServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+const CATALOG_FACT: &str = r#"
+return {providers = {
+  {
+    name = "local-gateway",
+    url = "BASE/v1",
+    protocol = "anthropic",
+    auth = "fixture-token",
+    catalog = function(ctx)
+      local payload = ctx.fetch_json("/v1/models")
+      local models = {}
+      for _, row in ipairs(payload.data) do
+        models[#models + 1] = {id = row.id, name = row.display_name,
+                               contextWindow = row.context, maxTokens = row.max_output}
+      end
+      return {models = models}
+    end,
+  },
+}}
+"#;
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn a_catalog_fact_refreshes_through_the_host_and_skips_format_discovery() {
+    let server = CatalogServer::start(
+        r#"{"data":[{"id":"fixture-large","display_name":"Fixture Large","context":262144,"max_output":32768}]}"#,
+    )
+    .await;
+    let dir = agent_dir(&CATALOG_FACT.replace("BASE", &server.base));
+    let mut registry = ModelRegistry::create_for_agent_dir(auth(), dir.path());
+    assert_eq!(registry.get_error(), None);
+
+    let (_custom, inputs) = registry.prepare_catalog(true);
+    assert!(
+        !inputs
+            .sources
+            .iter()
+            .any(|source| source.provider == "local-gateway"),
+        "a catalog provider is never sent through CatalogFormat discovery"
+    );
+
+    let report = registry
+        .refresh_catalog_sources(Some(&["local-gateway".to_string()]))
+        .await;
+    assert!(
+        !report
+            .sources
+            .iter()
+            .any(|source| source.source == "local-gateway"),
+        "the plugin catalog is not a discovery source"
+    );
+
+    let model = registry
+        .get_all()
+        .iter()
+        .find(|model| model.provider == "local-gateway" && model.id == "fixture-large")
+        .expect("the catalog model is registered");
+    assert_eq!(model.name, "Fixture Large");
+    assert_eq!(model.api, "anthropic-messages");
+    assert_eq!(model.base_url, format!("{}/v1", server.base));
+    assert_eq!(model.context_window, 262_144);
+    assert_eq!(model.max_tokens, 32_768);
+    assert!(model.max_tokens_explicit);
+
+    let head = server.request().to_ascii_lowercase();
+    assert!(head.contains("x-api-key: fixture-token"), "{head}");
+    assert!(!head.contains("authorization:"), "{head}");
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_declared_credential_header_overrides_the_generated_one() {
+    let dir = agent_dir(
+        r#"return {providers = {
+          {name = "local-gateway", url = "http://127.0.0.1:8090/v1", protocol = "anthropic",
+           auth = "fixture-token", headers = {["X-Api-Key"] = "declared-key"}}
+        }}"#,
+    );
+    let registry = ModelRegistry::create_for_agent_dir(auth(), dir.path());
+    let request = super::catalog_sources::plugin_catalog_request(&registry.provider_facts[0])
+        .expect("the fact has an authorized request");
+    let headers: std::collections::BTreeMap<_, _> = request.headers.into_iter().collect();
+    assert_eq!(
+        headers.get("x-api-key").map(String::as_str),
+        Some("declared-key")
+    );
+    assert!(!headers.contains_key("authorization"));
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_builtin_colliding_catalog_fact_keeps_the_builtin_discovery_source() {
+    let dir = agent_dir(
+        r#"return {providers = {
+          {name = "openai", url = "http://127.0.0.1:8090/v1", protocol = "openai",
+           auth = "none", catalog = function(ctx) return {models = {}} end}
+        }}"#,
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers": {"openai": {"apiKey": "fixture-models-json-key", "headers": {}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut registry = ModelRegistry::create_for_agent_dir(auth(), dir.path());
+    let error = registry
+        .get_error()
+        .expect("the collision is reported instead of silently applied");
+    assert!(
+        error.contains("collides with a builtin provider id"),
+        "{error}"
+    );
+    let (_custom, inputs) = registry.prepare_catalog(true);
+    assert!(
+        inputs.sources.iter().any(|source| source.id == "openai"),
+        "the builtin keeps its CatalogFormat discovery source"
+    );
 }

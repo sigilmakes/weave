@@ -126,6 +126,15 @@ fn fact_default_definition(
     Ok(definition)
 }
 
+fn fill_definition(mut definition: ModelDefinition, defaults: &ModelDefinition) -> ModelDefinition {
+    definition.context_window = definition.context_window.or(defaults.context_window);
+    definition.max_tokens = definition.max_tokens.or(defaults.max_tokens);
+    definition.reasoning = definition.reasoning.or(defaults.reasoning);
+    definition.input = definition.input.or_else(|| defaults.input.clone());
+    definition.cost = definition.cost.or_else(|| defaults.cost.clone());
+    definition
+}
+
 fn fact_models(
     fact: &ProviderFact,
     defaults: &ModelDefinition,
@@ -144,19 +153,14 @@ fn fact_models(
         return Ok(None);
     }
     let mut filled = Vec::with_capacity(models.len());
-    for mut model in models {
+    for model in models {
         if model.id.is_empty() {
             return Err(format!(
                 "Provider fact \"{}\" from plugin \"{}\": a model needs an id",
                 fact.name, fact.plugin
             ));
         }
-        model.context_window = model.context_window.or(defaults.context_window);
-        model.max_tokens = model.max_tokens.or(defaults.max_tokens);
-        model.reasoning = model.reasoning.or(defaults.reasoning);
-        model.input = model.input.or_else(|| defaults.input.clone());
-        model.cost = model.cost.or_else(|| defaults.cost.clone());
-        filled.push(model);
+        filled.push(fill_definition(model, defaults));
     }
     Ok(Some(filled))
 }
@@ -256,6 +260,125 @@ fn resolve_value(value: &str, local_only: bool) -> Option<String> {
     crate::auth::resolve_config_value::resolve_config_value(value)
 }
 
+fn project_model(
+    models: &mut Vec<Model>,
+    provider: &str,
+    config: &ProviderConfig,
+    definition: &ModelDefinition,
+) {
+    let Some(model) = custom::model_from_definition(provider, config, definition, None) else {
+        return;
+    };
+    match models
+        .iter_mut()
+        .find(|existing| existing.provider == model.provider && existing.id == model.id)
+    {
+        Some(existing) => *existing = model,
+        None => models.push(model),
+    }
+}
+
+/// The cache scope for a plugin catalog snapshot. It never runs a `!command`
+/// credential: env and literal references resolve, a command keeps its reference,
+/// so the reader and the refresh compute the same digest.
+pub(super) fn plugin_catalog_scope(fact: &ProviderFact) -> crate::plugins::CatalogScope {
+    let mut headers = BTreeMap::new();
+    if let Some(declared) = fact
+        .headers
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<BTreeMap<String, String>>(value.clone()).ok())
+    {
+        for (name, value) in declared {
+            headers.insert(name.to_ascii_lowercase(), scope_credential(&value));
+        }
+    }
+    if let Some(reference) = fact.auth.as_ref().and_then(credential_reference) {
+        if let Some((api, _)) = fact.protocol.as_deref().and_then(protocol_route) {
+            headers
+                .entry(credential_header(api).into())
+                .or_insert_with(|| scope_credential(reference));
+        }
+    }
+    crate::plugins::CatalogScope {
+        base_url: fact.url.clone().unwrap_or_default(),
+        headers: headers.into_iter().collect(),
+    }
+}
+
+fn credential_reference(auth: &serde_json::Value) -> Option<&str> {
+    match auth {
+        serde_json::Value::String(value) if value.eq_ignore_ascii_case("none") => None,
+        serde_json::Value::String(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+fn scope_credential(value: &str) -> String {
+    if value.starts_with('!') {
+        value.to_string()
+    } else {
+        resolve_value(value, false).unwrap_or_else(|| value.to_string())
+    }
+}
+
+/// The credential header an installed wire API expects. The protocol selects
+/// the transport, never a catalog format.
+fn credential_header(api: &str) -> &'static str {
+    match api {
+        "anthropic-messages" => "x-api-key",
+        "google-generative-ai" => "x-goog-api-key",
+        _ => "authorization",
+    }
+}
+
+/// The host-authorized request behind a plugin catalog callback. `protocol`
+/// still names the wire transport, and that transport's auth header carries the
+/// declared credential; no catalog format is selected here.
+pub(super) fn plugin_catalog_request(
+    fact: &ProviderFact,
+) -> Result<crate::plugins::CatalogRequest, String> {
+    let config = provider_config_from_fact(fact)?;
+    let Some(base_url) = config.base_url.clone() else {
+        return Err(format!(
+            "Provider fact \"{}\" from plugin \"{}\": url is required",
+            fact.name, fact.plugin
+        ));
+    };
+    let mut headers = BTreeMap::new();
+    if let Some(declared) = &config.headers {
+        for (name, value) in declared {
+            let value = resolve_value(value, false).ok_or_else(|| {
+                format!(
+                    "Provider fact \"{}\" from plugin \"{}\": header \"{name}\" is unavailable",
+                    fact.name, fact.plugin
+                )
+            })?;
+            headers.insert(name.to_ascii_lowercase(), value);
+        }
+    }
+    if !config.keyless {
+        if let Some(key) = config
+            .api_key
+            .as_deref()
+            .and_then(|value| resolve_value(value, false))
+        {
+            let header = credential_header(config.api.as_deref().unwrap_or_default());
+            let value = if header == "authorization" {
+                format!("Bearer {key}")
+            } else {
+                key
+            };
+            // A declared header is the author's explicit scheme; the generated
+            // credential only fills the gap, exactly as discovery does.
+            headers.entry(header.into()).or_insert(value);
+        }
+    }
+    Ok(crate::plugins::CatalogRequest {
+        base_url,
+        headers: headers.into_iter().collect(),
+    })
+}
+
 fn same_origin(left: &str, right: &str) -> bool {
     reqwest::Url::parse(left)
         .ok()
@@ -277,6 +400,19 @@ fn account_id(token: &str) -> Option<String> {
 }
 
 impl ModelRegistry {
+    /// A materialized provider fact that declares a catalog callback owns its
+    /// model list. Its `protocol` still names the wire transport, but it never
+    /// selects a `CatalogFormat` discovery source. A fact named after a builtin
+    /// is rejected by `merge_provider_facts`, so it must not suppress the
+    /// builtin's own discovery.
+    fn has_plugin_catalog(&self, provider: &str) -> bool {
+        !is_builtin_provider(provider)
+            && self
+                .provider_facts
+                .iter()
+                .any(|fact| fact.name == provider && fact.catalog.is_some())
+    }
+
     /// Fold the session-free plugin facts into the models.json result. Facts
     /// and models.json providers share one map, so request configs, auth
     /// predicates, discovery, and model projection all read the same provider.
@@ -301,19 +437,27 @@ impl ModelRegistry {
                 }
             };
             let models = config.models.clone().unwrap_or_default();
+            let defaults = config
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.defaults.clone())
+                .unwrap_or_default();
             result.providers.insert(fact.name.clone(), config.clone());
             materialized.insert(fact.name.clone());
+            // A cached catalog fills the fact default shape. An explicit fact
+            // model for the same id stays the author's final word.
+            let scope = plugin_catalog_scope(fact);
+            let cached = self.plugin_catalog.models(fact, &scope).unwrap_or_default();
+            for definition in &cached {
+                project_model(
+                    &mut result.models,
+                    &fact.name,
+                    &config,
+                    &fill_definition(definition.clone(), &defaults),
+                );
+            }
             for definition in &models {
-                if let Some(model) =
-                    custom::model_from_definition(&fact.name, &config, definition, None)
-                {
-                    match result.models.iter_mut().find(|existing| {
-                        existing.provider == model.provider && existing.id == model.id
-                    }) {
-                        Some(existing) => *existing = model,
-                        None => result.models.push(model),
-                    }
-                }
+                project_model(&mut result.models, &fact.name, &config, definition);
             }
         }
         materialized
@@ -372,6 +516,8 @@ impl ModelRegistry {
                         "prime-inference-public".to_string(),
                         "prime-inference-private".to_string(),
                     ]
+                } else if self.has_plugin_catalog(provider) {
+                    Vec::new()
                 } else if builtin_format(provider).is_some()
                     || custom
                         .providers
@@ -385,6 +531,9 @@ impl ModelRegistry {
             })
             .collect();
         for provider in providers {
+            if self.has_plugin_catalog(&provider) {
+                continue;
+            }
             let config = custom.providers.get(&provider).cloned().unwrap_or_default();
             let Some(format) = config
                 .discovery

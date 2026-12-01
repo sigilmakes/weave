@@ -1099,3 +1099,11 @@ fn a_provider_fact_entry_without_run_is_not_a_session_contribution() {
     let snapshot = host().reconcile(vec![source("local", plugin)]).unwrap();
     assert!(snapshot.contributions.is_empty());
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_provider_catalog_callback_is_not_a_session_contribution() {
+    let plugin = r#"return {providers={{name="local-openai",url="http://127.0.0.1:8080/v1",protocol="openai",auth="none",catalog=function(ctx) return {models={}} end}}}"#;
+    let snapshot = host().reconcile(vec![source("local", plugin)]).unwrap();
+    assert!(snapshot.contributions.is_empty());
+}
