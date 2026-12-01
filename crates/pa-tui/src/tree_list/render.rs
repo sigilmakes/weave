@@ -129,6 +129,14 @@ impl TreeList {
                 Span::raw("")
             };
             let mut content = tree_display::entry_display_text(theme, &node.data, &self.tool_calls);
+            if node.data.superseded() {
+                // Superseded history stays in place and selectable; the dim run
+                // says the request no longer carries it.
+                let dim = theme.fg_style(ThemeColor::Dim);
+                for span in &mut content {
+                    span.style = span.style.patch(dim);
+                }
+            }
             if is_selected {
                 // TS `theme.bold(...)` wraps the whole display text, but
                 // the writer re-emits the inner fg reset, so only the

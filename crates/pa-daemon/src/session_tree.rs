@@ -32,18 +32,28 @@ pub fn session_view(store: &SessionFile) -> SessionView {
     pa_core::session::view::from_log(&rows, store.leaf_id(), &[])
 }
 
-/// `get_session_tree`: every recorded row in file order with its active label,
-/// the wire `flatNodes` shape, derived from one [`SessionView`].
+/// `get_session_tree`: every recorded row in file order with its active label
+/// and its place in the composed view, the wire `flatNodes` shape, derived from
+/// one [`SessionView`].
 #[must_use]
 pub fn flat_nodes(view: &SessionView) -> Vec<Value> {
     view.rows
         .iter()
         .map(|row| {
             let entry = serde_json::to_value(&row.entry).unwrap_or(Value::Null);
-            let mut node = json!({ "entry": entry });
+            let mut node = json!({
+                "entry": entry,
+                "place": serde_json::to_value(&row.place).unwrap_or(Value::Null),
+            });
             if let Some(label) = &row.label {
                 node["label"] = json!(label.text);
                 node["labelTimestamp"] = json!(label.timestamp);
+            }
+            if let Some(position) = row.view_position {
+                node["viewPosition"] = json!(position);
+            }
+            if let Some(replaced) = &row.replaced_by {
+                node["replacedBy"] = json!(replaced);
             }
             node
         })
@@ -659,5 +669,71 @@ mod tests {
             assert!(SessionFile::open(&path).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn the_flat_tree_carries_place_and_view_position() {
+        use pa_types::session::{
+            AgentMessage, ContextEditEntry, ContextEditPatch, ContextPlacement, EntryBase,
+            FileEntry,
+        };
+        use pa_types::session_view::InputRow;
+
+        let base = |id: &str, parent: Option<&str>| EntryBase {
+            id: Some(id.to_string()),
+            parent_id: parent.map(str::to_string),
+            timestamp: Some("2026-01-01T00:00:00Z".to_string()),
+            rest: serde_json::Map::new(),
+        };
+        let user = |id: &str, parent: Option<&str>, text: &str| FileEntry::Message {
+            message: AgentMessage::User(pa_types::ai::UserMessage {
+                content: pa_types::ai::UserContent::Text(text.to_string()),
+                timestamp: 0,
+                rest: serde_json::Map::new(),
+            }),
+            base: base(id, parent),
+        };
+        let entries = vec![
+            user("u0", None, "one"),
+            user("u1", Some("u0"), "two"),
+            user("summary", Some("u0"), "condensed two"),
+            FileEntry::ContextEdit {
+                payload: ContextEditEntry {
+                    by: "agent".to_string(),
+                    changes: Vec::new(),
+                    patch: Some(ContextEditPatch {
+                        hide: vec!["u1".to_string()],
+                        place: vec![ContextPlacement {
+                            id: "summary".to_string(),
+                            after: Some("u0".to_string()),
+                        }],
+                        notes: Vec::new(),
+                    }),
+                    note: None,
+                    effect: None,
+                },
+                base: base("e1", Some("u1")),
+            },
+        ];
+        let rows: Vec<InputRow> = entries.into_iter().map(InputRow::owned).collect();
+        let view = pa_core::session::view::from_log(&rows, Some("e1"), &[]);
+        let flat = flat_nodes(&view);
+        assert_eq!(flat.len(), 4);
+        assert_eq!(flat[0]["viewPosition"], json!(0));
+        assert_eq!(flat[1]["place"]["kind"], json!("dropped"));
+        assert_eq!(
+            flat[2]["viewPosition"],
+            json!(1),
+            "the imported row is on the spine"
+        );
+        assert_eq!(flat[2]["place"]["kind"], json!("inView"));
+        assert_eq!(flat[3]["place"]["kind"], json!("applied"));
+        assert_eq!(
+            flat[3]["viewPosition"],
+            json!(2),
+            "a commit sits at the seam it changed"
+        );
+        assert_eq!(flat[1]["place"]["by"], json!("e1"));
     }
 }

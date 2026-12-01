@@ -129,6 +129,11 @@ pub struct Row {
     /// Active label for this row's id, if any.
     pub label: Option<Label>,
     pub place: Place,
+    /// Position on the composed spine: the live view position for a row the
+    /// request carries, or the seam where an applied `context_edit` commit
+    /// changed the view. `None` for a row the view does not reach, so a reader
+    /// can draw the composition as the spine and everything else below it.
+    pub view_position: Option<u32>,
     /// Set when an edit replaced this row's text; the new text is the live
     /// entry at `place`'s position.
     pub replaced_by: Option<String>,

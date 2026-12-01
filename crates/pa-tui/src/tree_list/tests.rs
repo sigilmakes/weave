@@ -19,6 +19,8 @@ fn message_node(id: &str, parent: Option<&str>, timestamp: &str, text: &str) -> 
         },
         label: None,
         label_timestamp: None,
+        view_position: None,
+        place: None,
     }
 }
 
@@ -49,6 +51,8 @@ fn assistant_node(id: &str, parent: Option<&str>, timestamp: &str) -> TreeNodeDa
         },
         label: None,
         label_timestamp: None,
+        view_position: None,
+        place: None,
     }
 }
 
@@ -91,6 +95,8 @@ fn settings_node(id: &str, parent: Option<&str>, timestamp: &str) -> TreeNodeDat
         },
         label: None,
         label_timestamp: None,
+        view_position: None,
+        place: None,
     }
 }
 

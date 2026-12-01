@@ -64,6 +64,10 @@ pub struct EditCounts {
 #[derive(Debug, Clone)]
 pub struct Applied {
     pub counts: EditCounts,
+    /// The view position the commit occupies: the entry count after the last
+    /// change it made. A reader draws the commit at that seam, so the rows it
+    /// imported sit above it and the surviving rows behind it below.
+    pub seam: u32,
     /// The live view size before this row applied.
     pub before: Size,
     /// The live view size after this row applied.
@@ -887,6 +891,7 @@ impl HistoryWalk {
             .unwrap_or_default();
         let mut view = Vec::with_capacity(snapshot.len() + inserted.len());
         let mut hidden = Vec::new();
+        let mut seam: Option<usize> = None;
         let mut counts = EditCounts::default();
         let mut touched: Vec<(usize, u8, Touch)> =
             Vec::with_capacity(dropped.len() + replaced.len() + inserted.len());
@@ -896,6 +901,7 @@ impl HistoryWalk {
                 let insert_turn = inserted[cursor].1;
                 let inserted_entry = &inserted[cursor].2;
                 view.push(inserted_entry.clone());
+                seam = Some(view.len());
                 counts.inserted += 1;
                 touched.push((
                     inserted[cursor].0,
@@ -912,6 +918,7 @@ impl HistoryWalk {
             }
             if dropped.contains(&position) {
                 hidden.push(entry.clone());
+                seam.get_or_insert(view.len());
                 counts.dropped += 1;
                 touched.push((
                     position,
@@ -927,6 +934,7 @@ impl HistoryWalk {
                 continue;
             }
             if let Some(entry) = replaced.get(&position) {
+                seam.get_or_insert(view.len());
                 counts.replaced += 1;
                 touched.push((
                     position,
@@ -948,6 +956,7 @@ impl HistoryWalk {
             let insert_turn = inserted[cursor].1;
             let inserted_entry = &inserted[cursor].2;
             view.push(inserted_entry.clone());
+            seam = Some(view.len());
             counts.inserted += 1;
             touched.push((
                 inserted[cursor].0,
@@ -962,6 +971,7 @@ impl HistoryWalk {
             ));
             cursor += 1;
         }
+        let seam = seam.unwrap_or(view.len());
         for text in notes {
             let turn = view.last().map_or(1, |entry| entry.turn);
             let note = HistoryEntry {
@@ -1048,6 +1058,7 @@ impl HistoryWalk {
         }
         Ok(Applied {
             counts,
+            seam: u32::try_from(seam).unwrap_or(u32::MAX),
             before,
             after,
             drift_delta: self.usage_drift.tokens - before_drift.tokens,

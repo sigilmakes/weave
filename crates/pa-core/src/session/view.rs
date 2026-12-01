@@ -93,6 +93,16 @@ pub fn from_log(
             .replaced_by
             .get(&index)
             .map(|source| row_id(&entries, *source));
+        let view_position = match &place {
+            Place::InView { position } => Some(*position),
+            // A commit that applied sits where the view changed: the entries in
+            // front of it are the seam it occupies on the spine.
+            Place::Applied => match trace.edit_results.get(&index) {
+                Some(WalkEditResult::Applied(applied)) => Some(applied.seam),
+                _ => None,
+            },
+            _ => None,
+        };
         out.push(Row {
             index,
             entry: row.entry.clone(),
@@ -101,6 +111,7 @@ pub fn from_log(
             children: children.get(index).copied().unwrap_or(0),
             label: row.entry.id().and_then(|id| labels.get(id)).cloned(),
             place,
+            view_position,
             replaced_by,
             effect,
         });

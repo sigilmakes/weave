@@ -673,6 +673,11 @@ fn a_commit_projects_the_imported_row_in_view_and_the_hidden_rows_by_its_id() {
         .find(|row| row.entry.id() == Some("c8"))
         .unwrap();
     assert_eq!(imported.place, Place::InView { position: 1 });
+    assert_eq!(
+        imported.view_position,
+        Some(1),
+        "the imported row is on the spine"
+    );
     let hidden = view
         .rows
         .iter()
@@ -690,6 +695,11 @@ fn a_commit_projects_the_imported_row_in_view_and_the_hidden_rows_by_its_id() {
         .find(|row| row.entry.id() == Some("e1"))
         .unwrap();
     assert_eq!(commit_row.place, Place::Applied);
+    assert_eq!(
+        commit_row.view_position,
+        Some(2),
+        "a commit sits after the entry it imported: the placed row precedes it"
+    );
     let effect = commit_row.effect.as_ref().expect("the effect it measured");
     assert_eq!(
         effect

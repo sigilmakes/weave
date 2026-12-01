@@ -179,32 +179,35 @@ impl TreeList {
         self.tool_calls = tree_display::collect_tool_calls(&entries);
     }
 
-    /// The ids on the root-to-current-leaf path (the `•` markers).
+    /// The ids on the root-to-current-leaf path (the `•` markers), walked over
+    /// the same display parents the tree was built from: the composed spine, not
+    /// the derivation chain a commit imports rows across.
     fn build_active_path(&mut self) {
         self.active_path.clear();
         let Some(leaf) = self.current_leaf_id.clone() else {
             return;
         };
-        // An id-indexed walk: a scan per hop turns the walk quadratic on
-        // a linear session. The visited set terminates a corrupted
-        // parent cycle.
+        let nodes: Vec<TreeNodeData> = self.flat.iter().map(|node| node.data.clone()).collect();
+        let parents = crate::tree_nodes::display_parents(&nodes);
         let index_by_id: HashMap<&str, usize> = self
             .flat
             .iter()
             .enumerate()
             .filter_map(|(index, node)| node.data.entry.id().map(|id| (id, index)))
             .collect();
+        // An id-indexed walk: a scan per hop turns the walk quadratic on
+        // a linear session. The visited set terminates a corrupted
+        // parent cycle.
         let mut visited: HashSet<usize> = HashSet::new();
-        let mut current = Some(leaf);
-        while let Some(id) = current {
-            let Some(&index) = index_by_id.get(id.as_str()) else {
-                break;
-            };
+        let mut current = index_by_id.get(leaf.as_str()).copied();
+        while let Some(index) = current {
             if !visited.insert(index) {
                 break;
             }
-            self.active_path.insert(id);
-            current = self.flat[index].data.entry.parent_id().map(str::to_string);
+            if let Some(id) = self.flat[index].data.entry.id() {
+                self.active_path.insert(id.to_string());
+            }
+            current = parents[index];
         }
     }
 
