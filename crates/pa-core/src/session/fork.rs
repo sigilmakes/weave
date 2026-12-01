@@ -93,11 +93,17 @@ impl ContextFork {
         }
     }
 
-    /// Resolve the window against the parent's own rows. Pure: no filesystem.
+    /// Resolve the window against the parent's composed view. Pure: no
+    /// filesystem.
+    ///
+    /// The borrow is the view the parent's model saw at the pin, not its
+    /// derivation path: a row the parent's commit hid is not borrowed, and a
+    /// row its commit imported is. The prefix is chained in view order, so the
+    /// child's walk reads it as one request.
     ///
     /// # Errors
     ///
-    /// Refuses a leaf point on an empty parent, a point off the parent's path,
+    /// Refuses a leaf point on an empty parent, a point off the composed view,
     /// and a parent path that contains a cycle.
     pub fn plan(
         &self,
@@ -128,29 +134,27 @@ impl ContextFork {
                 })?,
             ForkPoint::Entry(id) => id.clone(),
         };
-        let path = path_to_entry(parent_rows, &pin).ok_or_else(|| ForkError::PointNotOnPath {
+        let view = view_entries(parent_rows, &pin).ok_or_else(|| ForkError::PointNotOnPath {
             entry: pin.clone(),
             leaf: parent_leaf.map(str::to_owned),
         })?;
         if let ForkSpan::FromEntry(id) = &self.span {
-            if !path
-                .iter()
-                .any(|index| parent_rows[*index].id() == Some(id.as_str()))
-            {
+            if !view.iter().any(|entry| entry.id() == Some(id.as_str())) {
                 return Err(ForkError::PointNotOnPath {
                     entry: id.clone(),
                     leaf: parent_leaf.map(str::to_owned),
                 });
             }
         }
-        let (prefix, clamp) = self.window(parent_rows, &path);
+        let (kept, clamp) = self.window(&view);
+        let prefix = chain(&kept, None);
         let first_kept_entry_id = prefix
             .first()
             .and_then(|entry| entry.id())
             .map(str::to_owned);
         let mut reserved_ids: Vec<String> = prefix
             .iter()
-            .filter_map(|e| e.id())
+            .filter_map(|entry| entry.id())
             .map(str::to_owned)
             .collect();
         reserved_ids.sort();
@@ -177,28 +181,24 @@ impl ContextFork {
         })
     }
 
-    fn window(
-        &self,
-        parent_rows: &[FileEntry],
-        path: &[usize],
-    ) -> (Vec<FileEntry>, Option<String>) {
+    fn window(&self, view: &[FileEntry]) -> (Vec<FileEntry>, Option<String>) {
         let (start, clamp) = match &self.span {
             ForkSpan::Whole => (0, None),
             ForkSpan::TailEntries(count) => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
-                let start = path.len().saturating_sub(count);
-                let clamp = (count > path.len()).then(|| {
+                let start = view.len().saturating_sub(count);
+                let clamp = (count > view.len()).then(|| {
                     format!(
                         "tail of {count} entries clamped to the parent's {}",
-                        path.len()
+                        view.len()
                     )
                 });
                 (start, clamp)
             }
             ForkSpan::FromEntry(id) => {
-                let start = path
+                let start = view
                     .iter()
-                    .position(|index| parent_rows[*index].id() == Some(id.as_str()))
+                    .position(|entry| entry.id() == Some(id.as_str()))
                     .unwrap_or(0);
                 (start, None)
             }
@@ -206,18 +206,18 @@ impl ContextFork {
                 let target = usize::try_from(*count).unwrap_or(usize::MAX);
                 if target == 0 {
                     (
-                        path.len(),
+                        view.len(),
                         Some("tail of 0 messages keeps no rows".to_string()),
                     )
                 } else {
-                    let visible = path
+                    let visible = view
                         .iter()
-                        .filter(|index| is_request_visible_message(&parent_rows[**index]))
+                        .filter(|entry| is_request_visible_message(entry))
                         .count();
                     let mut seen = 0usize;
                     let mut start = 0usize;
-                    for (position, index) in path.iter().enumerate().rev() {
-                        if !is_request_visible_message(&parent_rows[*index]) {
+                    for (position, entry) in view.iter().enumerate().rev() {
+                        if !is_request_visible_message(entry) {
                             continue;
                         }
                         seen += 1;
@@ -236,18 +236,18 @@ impl ContextFork {
                 let target = usize::try_from(*count).unwrap_or(usize::MAX);
                 if target == 0 {
                     (
-                        path.len(),
+                        view.len(),
                         Some("tail of 0 turns keeps no rows".to_string()),
                     )
                 } else {
-                    let turns = path
+                    let turns = view
                         .iter()
-                        .filter(|index| is_user_turn_entry(&parent_rows[**index]))
+                        .filter(|entry| is_user_turn_entry(entry))
                         .count();
                     let mut seen = 0usize;
                     let mut start = 0usize;
-                    for (position, index) in path.iter().enumerate().rev() {
-                        if !is_user_turn_entry(&parent_rows[*index]) {
+                    for (position, entry) in view.iter().enumerate().rev() {
+                        if !is_user_turn_entry(entry) {
                             continue;
                         }
                         seen += 1;
@@ -263,10 +263,10 @@ impl ContextFork {
             }
         };
         (
-            path[start..]
+            view[start..]
                 .iter()
-                .map(|index| parent_rows[*index].clone())
-                .filter(|entry| !matches!(entry, FileEntry::Header { .. }))
+                .filter(|entry| !borrow_excluded(entry))
+                .cloned()
                 .collect(),
             clamp,
         )
@@ -605,74 +605,50 @@ fn compose_hop(
         });
         return;
     }
-    let leaf = active_leaf(&rows);
-    let Some(path) = path_to_entry(&rows, &payload.parent_entry_id) else {
-        composed.unresolved.push(UnresolvedFork {
-            session: session.session_id,
-            missing: payload.parent_entry_id,
-            reason: format!(
-                "pinned entry is not on the parent path to {}",
-                leaf.as_deref().unwrap_or("<no leaf>")
-            ),
-        });
-        return;
-    };
-    // The parent's own inherited prefix precedes its path window.
+    // Compose the parent's own inherited prefix first: the window below is
+    // taken from the view that prefix completes.
     let parent_fork = fork_row_on_branch(&rows);
-    let parent_first = match &parent_fork {
-        Some(ForkRow::Typed(payload)) => payload.first_kept_entry_id.clone(),
+    let parent_pin = match &parent_fork {
+        Some(ForkRow::Typed(payload)) => Some(payload.parent_entry_id.clone()),
         _ => None,
     };
-    let parent_start = parent_first
-        .as_deref()
-        .and_then(|id| path.iter().position(|index| rows[*index].id() == Some(id)))
-        .unwrap_or(0);
     if let Some(parent_fork) = parent_fork {
         compose_hop(parent_fork, source, visited, depth + 1, composed, own_ids);
     }
-    let start = payload
-        .first_kept_entry_id
-        .as_deref()
-        .and_then(|id| path.iter().position(|index| rows[*index].id() == Some(id)))
-        .filter(|start| *start <= path.len().saturating_sub(1))
-        .unwrap_or(parent_start)
-        .max(parent_start);
-    if let Some(id) = payload.first_kept_entry_id.as_deref() {
-        if path.iter().any(|index| rows[*index].id() == Some(id)) {
-            if start > parent_start {
-                // The window starts after the parent's first own row, so the
-                // parent's inherited prefix is outside it.
-                composed.prefix.clear();
-            }
-        } else if let Some(position) = composed
-            .prefix
-            .iter()
-            .position(|borrowed| borrowed.entry.id() == Some(id))
-        {
-            composed.prefix = composed.prefix.split_off(position);
-        }
-    }
-    let pin_position = path.len().saturating_sub(1);
-    let kept: Vec<usize> = path[start..=pin_position]
-        .iter()
-        .copied()
-        .filter(|index| {
-            !matches!(
-                rows[*index],
-                FileEntry::Header { .. } | FileEntry::ContextFork { .. }
-            )
-        })
-        .collect();
     let connect_to = composed
         .prefix
         .last()
         .and_then(|borrowed| borrowed.entry.id())
         .map(str::to_owned);
-    for (position, index) in kept.iter().enumerate() {
-        let mut entry = rows[*index].clone();
-        if position == 0 {
-            entry = reparent(entry, connect_to.as_deref());
-        }
+    let mut parent_rows: Vec<FileEntry> = composed
+        .prefix
+        .iter()
+        .map(|borrowed| borrowed.entry.clone())
+        .collect();
+    parent_rows.extend(match &parent_pin {
+        Some(pin) => attach(rows.clone(), connect_to.as_deref(), pin),
+        None => rows.clone(),
+    });
+    let Some(view) = view_entries(&parent_rows, &payload.parent_entry_id) else {
+        let leaf = active_leaf(&rows);
+        composed.prefix.clear();
+        composed.unresolved.push(UnresolvedFork {
+            session: session.session_id,
+            missing: payload.parent_entry_id,
+            reason: format!(
+                "pinned entry is not in the parent's view at {}",
+                leaf.as_deref().unwrap_or("<no leaf>")
+            ),
+        });
+        return;
+    };
+    let start = payload
+        .first_kept_entry_id
+        .as_deref()
+        .and_then(|id| view.iter().position(|entry| entry.id() == Some(id)))
+        .unwrap_or(0);
+    let kept = chain(&view[start..], None);
+    for entry in &kept {
         if let Some(id) = entry.id() {
             if own_ids.contains(id) {
                 composed.collisions.push(ForkCollision {
@@ -681,12 +657,127 @@ fn compose_hop(
                 });
             }
         }
-        composed.prefix.push(BorrowedEntry {
-            session: session.session_id.clone(),
-            entry,
-        });
     }
+    let inherited: HashMap<String, String> = composed
+        .prefix
+        .iter()
+        .filter_map(|borrowed| {
+            borrowed
+                .entry
+                .id()
+                .map(|id| (id.to_string(), borrowed.session.clone()))
+        })
+        .collect();
+    composed.prefix = kept
+        .into_iter()
+        .map(|entry| {
+            let origin = entry
+                .id()
+                .and_then(|id| inherited.get(id).cloned())
+                .unwrap_or_else(|| session.session_id.clone());
+            BorrowedEntry {
+                session: origin,
+                entry,
+            }
+        })
+        .collect();
     composed.hops = composed.hops.max(depth);
+}
+
+/// The parent's composed view at `pin`, as the record rows to borrow.
+///
+/// Walks the parent's own composition (its patches and its inherited prefix
+/// included) and returns the rows the request carried, in request order: the
+/// messages the walk kept, with the settings rows that stood beside them. A
+/// `changes`-styled row keeps its record row, which is what the parent's walk
+/// sent before the change existed.
+fn view_entries(rows: &[FileEntry], pin: &str) -> Option<Vec<FileEntry>> {
+    let records = crate::session::view::rows_without_header(rows);
+    let inputs: Vec<pa_types::session_view::InputRow> = records
+        .iter()
+        .cloned()
+        .map(pa_types::session_view::InputRow::owned)
+        .collect();
+    let view = crate::session::view::from_log(&inputs, Some(pin), &[]);
+    let reached = view.rows.iter().any(|row| {
+        row.entry.id() == Some(pin)
+            && matches!(
+                row.place,
+                pa_types::session_view::Place::InView { .. }
+                    | pa_types::session_view::Place::NotSent
+                    | pa_types::session_view::Place::Applied
+            )
+    });
+    if !reached {
+        return None;
+    }
+    let live: Vec<(u32, usize)> = view
+        .rows
+        .iter()
+        .filter_map(|row| match row.place {
+            pa_types::session_view::Place::InView { position } => Some((position, row.index)),
+            _ => None,
+        })
+        .collect();
+    let mut ordered: Vec<(u32, usize, &FileEntry)> = Vec::new();
+    for row in &view.rows {
+        if borrow_excluded(&row.entry) {
+            continue;
+        }
+        match row.place {
+            pa_types::session_view::Place::InView { position } => {
+                ordered.push((position, row.index, &row.entry));
+            }
+            pa_types::session_view::Place::NotSent => {
+                let anchor = live
+                    .iter()
+                    .filter(|(_, index)| *index < row.index)
+                    .map(|(position, _)| position + 1)
+                    .max()
+                    .unwrap_or(0);
+                ordered.push((anchor, row.index, &row.entry));
+            }
+            pa_types::session_view::Place::Applied => {
+                ordered.push((row.view_position.unwrap_or(0), row.index, &row.entry));
+            }
+            _ => {}
+        }
+    }
+    ordered.sort_by_key(|(anchor, index, _)| (*anchor, *index));
+    Some(
+        ordered
+            .into_iter()
+            .map(|(_, _, entry)| entry.clone())
+            .collect(),
+    )
+}
+
+/// A row a borrow never copies: the header belongs to the parent, and a fork
+/// row is the parent's own link to *its* parent. A commit row is not content;
+/// the window it produced is already what the borrow takes.
+fn borrow_excluded(entry: &FileEntry) -> bool {
+    match entry {
+        FileEntry::Header { .. } | FileEntry::ContextFork { .. } => true,
+        // A commit names rows by id: the view it produced is already what the
+        // borrow takes. A `changes` row carries text no row does, so it stays.
+        FileEntry::ContextEdit { payload, .. } => payload.patch.is_some(),
+        _ => false,
+    }
+}
+
+/// Re-chain borrowed rows in the order they are read, so the child walks them
+/// as one request: each row's `parentId` becomes the row before it.
+fn chain(entries: &[FileEntry], connect_to: Option<&str>) -> Vec<FileEntry> {
+    let mut previous = connect_to.map(str::to_owned);
+    entries
+        .iter()
+        .map(|entry| {
+            let id = entry.id().map(str::to_owned);
+            let chained = reparent(entry.clone(), previous.as_deref());
+            previous = id;
+            chained
+        })
+        .collect()
 }
 
 fn own_id_set(own: &[FileEntry]) -> HashSet<String> {
@@ -1209,7 +1300,7 @@ mod tests {
         assert!(composed.prefix.is_empty());
         assert!(composed.unresolved[0]
             .reason
-            .contains("not on the parent path"));
+            .contains("not in the parent's view"));
     }
 
     #[test]
@@ -1334,5 +1425,144 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn commit(id: &str, parent: &str, hide: &[&str], place: &[(&str, &str)]) -> String {
+        let places: Vec<String> = place
+            .iter()
+            .map(|(id, after)| format!(r#"{{"id":"{id}","after":"{after}"}}"#))
+            .collect();
+        let hide: Vec<String> = hide.iter().map(|id| format!(r#""{id}""#)).collect();
+        format!(
+            r#"{{"type":"context_edit","id":"{id}","parentId":"{parent}","timestamp":"2026-01-01T00:00:04Z","by":"agent","patch":{{"hide":[{}],"place":[{}]}}}}"#,
+            hide.join(","),
+            places.join(",")
+        )
+    }
+
+    /// A window that starts after a commit's `after` anchor carries neither the
+    /// anchor nor the row the commit imported, so the commit stays out of the
+    /// prefix and the child reads the parent's window as it stood.
+    #[test]
+    fn a_window_that_cuts_a_commits_anchor_carries_no_half_composition() {
+        let parent = parse(&[
+            &header("p"),
+            &user("u0", "", "one"),
+            &user("u1", "u0", "condensed away"),
+            &user("s0", "u0", "condensed"),
+            &commit("e1", "u1", &["u1"], &[("s0", "u0")]),
+        ]);
+        let view: Vec<String> = crate::session::walk_history(&parent, Some("e1"))
+            .entries
+            .iter()
+            .filter_map(|entry| entry.id.clone())
+            .collect();
+        assert_eq!(view, vec!["u0", "s0"]);
+
+        let plan = ContextFork {
+            parent: SessionRef::new("p", None),
+            at: ForkPoint::Leaf,
+            span: ForkSpan::TailMessages(1),
+            retention: ForkRetention::Shared,
+            by: ForkAuthor::Agent,
+        }
+        .plan(&parent, Some("e1"))
+        .expect("plan");
+        assert_eq!(
+            plan.prefix
+                .iter()
+                .map(|entry| entry.id().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["s0"],
+            "the window starts after the commit's anchor, so only the import is kept"
+        );
+        assert_eq!(plan.first_kept_entry_id.as_deref(), Some("s0"));
+
+        let own = child_rows(&fork_row("f1", "c", "p", "e1", "s0"));
+        let composed = compose(&own, &MemorySource::new([("p", parent)]));
+        assert!(composed.unresolved.is_empty(), "{:?}", composed.unresolved);
+        assert_eq!(
+            composed
+                .prefix
+                .iter()
+                .map(|borrowed| borrowed.entry.id().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["s0"]
+        );
+        let mut rows: Vec<FileEntry> = composed
+            .prefix
+            .iter()
+            .map(|borrowed| borrowed.entry.clone())
+            .collect();
+        rows.extend(attach(
+            own,
+            composed.prefix.last().and_then(|b| b.entry.id()),
+            "e1",
+        ));
+        let walk = crate::session::walk_history(&rows, Some("own"));
+        assert_eq!(
+            walk.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["condensed", "own turn"],
+            "the child reads the parent's window, not a half composition"
+        );
+        assert_eq!(walk.skipped_edits, 0, "no commit row rides in the prefix");
+    }
+
+    #[test]
+    fn a_fork_borrows_the_parents_composed_view_not_its_derivation_path() {
+        let parent = parse(&[
+            &header("p"),
+            &user("u0", "", "one"),
+            &user("u1", "u0", "condensed away"),
+            &user("s1", "u0", "condensed"),
+            &user("u2", "u1", "two"),
+            &commit("e1", "u2", &["u1"], &[("s1", "u0")]),
+        ]);
+        let view: Vec<String> = crate::session::walk_history(&parent, Some("e1"))
+            .entries
+            .iter()
+            .filter_map(|entry| entry.id.clone())
+            .collect();
+        assert_eq!(view, vec!["u0", "s1", "u2"]);
+
+        let own = child_rows(&fork_row("f1", "c", "p", "e1", "u0"));
+        let composed = compose(&own, &MemorySource::new([("p", parent.clone())]));
+        assert!(composed.unresolved.is_empty(), "{:?}", composed.unresolved);
+        assert_eq!(
+            composed
+                .prefix
+                .iter()
+                .map(|borrowed| borrowed.entry.id().unwrap())
+                .collect::<Vec<_>>(),
+            view,
+            "the borrowed prefix is the parent's view"
+        );
+        assert_eq!(
+            composed.prefix[1].entry.parent_id(),
+            Some("u0"),
+            "the imported row is chained onto the row it followed"
+        );
+        assert_eq!(
+            composed.prefix[2].entry.parent_id(),
+            Some("s1"),
+            "the row after the edit follows the import"
+        );
+
+        let plan = ContextFork::shared_at_leaf(SessionRef::new("p", None))
+            .plan(&parent, Some("e1"))
+            .expect("plan");
+        assert_eq!(
+            plan.prefix,
+            composed
+                .prefix
+                .iter()
+                .map(|b| b.entry.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u0"));
+        assert_eq!(plan.reserved_ids, vec!["s1", "u0", "u2"]);
     }
 }

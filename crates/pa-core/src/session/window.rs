@@ -856,6 +856,13 @@ impl WindowedSessionStore {
     }
     /// Fold a newly persisted linear entry without hydrating historical bodies.
     pub fn append_entry(&mut self, entry: FileEntry) {
+        self.append_entry_with(entry, true);
+    }
+
+    /// Fold a persisted entry, choosing whether it becomes the active leaf. A
+    /// row a commit imports is written beside the branch, so the branch stays
+    /// where it was until the commit lands.
+    pub fn append_entry_with(&mut self, entry: FileEntry, advance_leaf: bool) {
         if !self.bodies.is_detached() {
             if let FileEntry::ChildUsageAttributed { payload, .. } = &entry {
                 // A live append must fold into the retained assistant copy too, or
@@ -882,7 +889,9 @@ impl WindowedSessionStore {
         self.settings.service_tier = self.snapshot.tier;
         self.settings.model.clone_from(&self.snapshot.model);
         if let Some(id) = entry.id() {
-            id.clone_into(&mut self.leaf_id);
+            if advance_leaf {
+                id.clone_into(&mut self.leaf_id);
+            }
         }
         if !self.bodies.is_detached() {
             self.entries.push(entry);

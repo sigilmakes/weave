@@ -472,6 +472,7 @@ mod tests {
         ContextEditEntry {
             by: "agent".to_string(),
             changes: Vec::new(),
+            patch: None,
             note: None,
             effect,
         }

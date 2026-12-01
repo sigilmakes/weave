@@ -1265,6 +1265,7 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
             role: pa_types::session::ContextRole::User,
             after: pa_types::session::ContextAnchor::Start,
         }],
+        patch: None,
         note: None,
         effect: Some(why()),
     };
@@ -1285,6 +1286,7 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
             role: pa_types::session::ContextRole::User,
             after: pa_types::session::ContextAnchor::Start,
         }],
+        patch: None,
         note: None,
         effect: Some(why()),
     };

@@ -7,12 +7,56 @@ use std::collections::HashMap;
 use pa_types::session::FileEntry;
 use serde_json::Value;
 
-/// One wire flat node: the full entry plus its active label.
+/// What the daemon's projection says one row contributes to the request. The
+/// wire shape is the session view's own `Place`: a kind tag plus, for a row in
+/// the view, its position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreePlace {
+    pub kind: String,
+    pub position: Option<u32>,
+}
+
+impl TreePlace {
+    fn from_wire(value: &Value) -> Option<Self> {
+        let kind = value.get("kind")?.as_str()?.to_string();
+        let position = value
+            .get("position")
+            .and_then(Value::as_u64)
+            .and_then(|position| u32::try_from(position).ok());
+        Some(Self { kind, position })
+    }
+}
+
+/// One wire flat node: the full entry, its active label, and its place on the
+/// composed spine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeNodeData {
     pub entry: FileEntry,
     pub label: Option<String>,
     pub label_timestamp: Option<String>,
+    /// Position in the composed view, or the seam an applied edit occupies.
+    /// `None` when the view does not reach the row.
+    pub view_position: Option<u32>,
+    /// The projection's place for this row; `None` from a daemon that predates
+    /// the composition fields.
+    pub place: Option<TreePlace>,
+}
+
+impl TreeNodeData {
+    /// Whether the request no longer carries this row: a commit hid it, a
+    /// compaction covered it, its tool call left the view, the edit that
+    /// recorded it no longer resolves, or it sits on another branch. An older
+    /// daemon sends no place, and then nothing is dimmed.
+    #[must_use]
+    pub fn superseded(&self) -> bool {
+        if self.view_position.is_some() {
+            return false;
+        }
+        matches!(
+            self.place.as_ref().map(|place| place.kind.as_str()),
+            Some("dropped" | "covered" | "unpaired" | "stale" | "notSent" | "offPath")
+        )
+    }
 }
 
 /// Parse the `get_session_tree` response data into flat nodes.
@@ -34,11 +78,56 @@ pub fn parse_flat_nodes(data: &Value) -> Vec<TreeNodeData> {
                             .get("labelTimestamp")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        view_position: node
+                            .get("viewPosition")
+                            .and_then(Value::as_u64)
+                            .and_then(|position| u32::try_from(position).ok()),
+                        place: node.get("place").and_then(TreePlace::from_wire),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The display parent of every flat node: `None` for a root, else the index of
+/// the node it hangs under.
+///
+/// The composed view is the spine. Rows the view carries — and the commits that
+/// changed it — chain in view order, so a row imported mid-view hangs under the
+/// row it follows, not under the row it derives from. Every other row keeps its
+/// derivation parent, which is what makes the history an edit superseded a
+/// branch hanging below the spine rather than a step along it. Without view
+/// positions the whole map is the `parentId` graph, exactly as before.
+#[must_use]
+pub fn display_parents(flat: &[TreeNodeData]) -> Vec<Option<usize>> {
+    let by_id: HashMap<&str, usize> = flat
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| node.entry.id().map(|id| (id, index)))
+        .collect();
+    let mut parents: Vec<Option<usize>> = flat
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            node.entry
+                .parent_id()
+                .and_then(|id| by_id.get(id))
+                .copied()
+                .filter(|&parent| parent != index)
+        })
+        .collect();
+    let mut spine: Vec<usize> = (0..flat.len())
+        .filter(|index| flat[*index].view_position.is_some())
+        .collect();
+    spine.sort_by_key(|index| (flat[*index].view_position, *index));
+    for pair in spine.windows(2) {
+        parents[pair[1]] = Some(pair[0]);
+    }
+    if let Some(&first) = spine.first() {
+        parents[first] = None;
+    }
+    parents
 }
 
 /// A tree node: its data plus its children (siblings sorted by timestamp,
@@ -91,11 +180,7 @@ enum BuildStep {
 /// timestamp, oldest first. The construction walks an explicit
 /// worklist, never the call stack.
 pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
-    let by_id: HashMap<String, usize> = flat
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| node.entry.id().map(|id| (id.to_string(), index)))
-        .collect();
+    let parents = display_parents(&flat);
     let mut slots: Vec<Option<TreeNode>> = flat
         .into_iter()
         .map(|data| {
@@ -105,33 +190,18 @@ pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
             })
         })
         .collect();
-    // One child-index list per node, resolved before any node leaves its
-    // slot (a child attaches to the LAST parent occurrence, TS order).
+    // One child-index list per node, resolved before any node leaves its slot.
     let child_indices: Vec<Vec<usize>> = {
         let mut lists = vec![Vec::new(); slots.len()];
-        for (index, slot) in slots.iter().enumerate() {
-            let parent_index = slot
-                .as_ref()
-                .and_then(|node| node.parent_id())
-                .and_then(|id| by_id.get(id))
-                .copied()
-                .filter(|&parent| parent != index);
-            if let Some(parent) = parent_index {
-                lists[parent].push(index);
+        for (index, parent) in parents.iter().enumerate() {
+            if let Some(parent) = parent {
+                lists[*parent].push(index);
             }
         }
         lists
     };
     let roots: Vec<usize> = (0..slots.len())
-        .filter(|&index| {
-            slots[index]
-                .as_ref()
-                .and_then(|node| node.parent_id())
-                .and_then(|id| by_id.get(id))
-                .copied()
-                .unwrap_or(index)
-                == index
-        })
+        .filter(|&index| parents[index].is_none())
         .collect();
     // A node enters the worklist once, so the walk terminates on any
     // input, parent cycles included (cycle members are never roots).
@@ -157,7 +227,21 @@ pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
                     .iter()
                     .filter_map(|child| built[*child].take())
                     .collect();
-                children.sort_by(|a, b| a.timestamp().cmp(b.timestamp()));
+                // The spine first, in view order; everything else in the order
+                // the record wrote it.
+                children.sort_by(|a, b| {
+                    a.data
+                        .view_position
+                        .is_none()
+                        .cmp(&b.data.view_position.is_none())
+                        .then(
+                            a.data
+                                .view_position
+                                .unwrap_or_default()
+                                .cmp(&b.data.view_position.unwrap_or_default()),
+                        )
+                        .then_with(|| a.timestamp().cmp(b.timestamp()))
+                });
                 node.children = children;
                 built[index] = Some(node);
             }
@@ -173,6 +257,22 @@ pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
 mod tests {
     use super::*;
     use serde_json::Map;
+
+    fn placed(
+        id: &str,
+        parent: Option<&str>,
+        timestamp: &str,
+        view_position: Option<u32>,
+        kind: &str,
+    ) -> TreeNodeData {
+        let mut node = node(id, parent, timestamp);
+        node.view_position = view_position;
+        node.place = Some(TreePlace {
+            kind: kind.to_string(),
+            position: view_position,
+        });
+        node
+    }
 
     fn node(id: &str, parent: Option<&str>, timestamp: &str) -> TreeNodeData {
         TreeNodeData {
@@ -191,6 +291,8 @@ mod tests {
             },
             label: None,
             label_timestamp: None,
+            view_position: None,
+            place: None,
         }
     }
 
@@ -282,5 +384,123 @@ mod tests {
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].entry.id(), Some("c1"));
         assert_eq!(flat[0].label.as_deref(), Some("mark"));
+    }
+
+    #[test]
+    fn the_composed_view_is_the_spine_and_superseded_rows_hang_below_it() {
+        // setup → hello → greeting was the derivation chain; the view composes
+        // setup → fish → request → tool call → [edit] → tool result, so the two
+        // superseded rows hang under the row they derive from.
+        let flat = vec![
+            placed("setup", None, "2024-01-01T00:00:00.000Z", Some(0), "inView"),
+            placed(
+                "hello",
+                Some("setup"),
+                "2024-01-01T00:00:01.000Z",
+                None,
+                "dropped",
+            ),
+            placed(
+                "greeting",
+                Some("hello"),
+                "2024-01-01T00:00:02.000Z",
+                None,
+                "dropped",
+            ),
+            placed(
+                "fish",
+                Some("setup"),
+                "2024-01-01T00:00:03.000Z",
+                Some(1),
+                "inView",
+            ),
+            placed(
+                "request",
+                Some("greeting"),
+                "2024-01-01T00:00:04.000Z",
+                Some(2),
+                "inView",
+            ),
+            placed(
+                "call",
+                Some("request"),
+                "2024-01-01T00:00:05.000Z",
+                Some(3),
+                "inView",
+            ),
+            placed(
+                "edit",
+                Some("call"),
+                "2024-01-01T00:00:06.000Z",
+                Some(4),
+                "applied",
+            ),
+            placed(
+                "result",
+                Some("edit"),
+                "2024-01-01T00:00:07.000Z",
+                Some(5),
+                "inView",
+            ),
+        ];
+        let tree = build_tree(flat);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].id(), Some("setup"));
+        let roots: Vec<Option<&str>> = tree[0].children.iter().map(TreeNode::id).collect();
+        assert_eq!(
+            roots,
+            vec![Some("fish"), Some("hello")],
+            "the spine child sorts before the superseded branch"
+        );
+        let spine: Vec<Option<&str>> = {
+            let mut out = Vec::new();
+            let mut current = Some(&tree[0].children[0]);
+            while let Some(node) = current {
+                out.push(node.id());
+                current = node.children.first();
+            }
+            out
+        };
+        assert_eq!(
+            spine,
+            vec![
+                Some("fish"),
+                Some("request"),
+                Some("call"),
+                Some("edit"),
+                Some("result")
+            ],
+            "request is composed under fish even though it derives from greeting"
+        );
+        let superseded = &tree[0].children[1];
+        assert_eq!(superseded.children[0].id(), Some("greeting"));
+        assert!(superseded.data.superseded());
+        assert!(!tree[0].children[0].data.superseded());
+    }
+
+    #[test]
+    fn a_row_a_commit_imports_keeps_its_derivation_parent_when_the_view_is_absent() {
+        let flat = vec![
+            node("setup", None, "2024-01-01T00:00:00.000Z"),
+            node("a", Some("setup"), "2024-01-01T00:00:01.000Z"),
+        ];
+        let tree = build_tree(flat);
+        assert_eq!(tree[0].children[0].id(), Some("a"));
+    }
+
+    #[test]
+    fn a_row_the_view_does_not_reach_is_not_superseded_by_default() {
+        let mut plain = node("a", None, "2024-01-01T00:00:00.000Z");
+        assert!(!plain.superseded(), "no projection means nothing to dim");
+        plain.place = Some(TreePlace {
+            kind: "offPath".to_string(),
+            position: None,
+        });
+        assert!(plain.superseded());
+        plain.place = Some(TreePlace {
+            kind: "applied".to_string(),
+            position: None,
+        });
+        assert!(!plain.superseded());
     }
 }

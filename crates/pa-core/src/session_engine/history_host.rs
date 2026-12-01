@@ -122,17 +122,36 @@ pub fn refresh_hook(
                     let arrived: Vec<pa_agent::types::AgentMessage> =
                         current.get(seen..).unwrap_or_default().to_vec();
                     *current = view;
-                    for message in arrived {
-                        if !current.contains(&message) {
-                            current.push(message);
-                        }
-                    }
+                    adopt_arrivals(current, arrived);
                 })
                 .await;
             Ok(Some(merged))
         })
             as pa_agent::BoxFut<'static, anyhow::Result<Option<Vec<pa_agent::types::AgentMessage>>>>
     })
+}
+
+/// Keep the messages that arrived while the view was being assembled.
+///
+/// An edit that committed the in-flight exchange made those rows part of the
+/// view itself, so the transcript's tail and the arrivals' head overlap by
+/// reference. Only that overlap is dropped: a message the transcript merely
+/// repeats elsewhere is still an arrival and is appended.
+fn adopt_arrivals(
+    view: &mut Vec<pa_agent::types::AgentMessage>,
+    arrived: Vec<pa_agent::types::AgentMessage>,
+) {
+    let limit = arrived.len().min(view.len());
+    let overlap = (0..=limit)
+        .rev()
+        .find(|shared| {
+            view[view.len() - shared..]
+                .iter()
+                .zip(&arrived)
+                .all(|(current, arrival)| current == arrival)
+        })
+        .unwrap_or(0);
+    view.extend(arrived.into_iter().skip(overlap));
 }
 
 fn bound_runtime(
@@ -185,6 +204,11 @@ fn selector_of(data: &Value) -> Value {
 /// it names. A message appended between the snapshot and the append makes the
 /// plan address a different view, so it is re-planned exactly once; a second
 /// change refuses with nothing written.
+///
+/// The commit is the `context_edit` row. The content it imports is written
+/// first, as ordinary message rows beside the branch, so every reader of the
+/// log finds it; the commit row then becomes the active leaf, which is the
+/// revision the rest of the turn derives from.
 async fn edit(
     requests: &Arc<TurnBoundaryRequests>,
     runtime: &TurnBoundaryRuntime,
@@ -201,20 +225,35 @@ async fn edit(
             Ok(plan) => plan,
             Err(refusal) => return Ok(refusal.value("edit", selector)),
         };
-        let mut entry = plan.entry;
-        if head.version < 4 {
-            if starts_at_the_first_turn(&entry) {
-                return Ok(region::Refusal::new(
-                    "needs-v4",
-                    format!(
-                        "the span starts at the first turn, which needs the v4 start anchor; this log is format v{}",
-                        head.version
-                    ),
-                )
-                .value("edit", selector));
+        let before = region::size(&walk);
+        let timestamp = now_millis();
+        // A composition commit needs a format that can hold it and a region
+        // every member of which has an id. Anything else falls back to the
+        // change-list form the log already speaks.
+        let commit = plan
+            .commit
+            .clone()
+            .filter(|_| head.version >= crate::session::CURRENT_SESSION_VERSION);
+        let mut pending: Vec<FileEntry> = Vec::new();
+        let entry = if let Some(commit) = &commit {
+            committed_entry(commit, timestamp, head.leaf.as_deref(), &mut pending, &plan)
+        } else {
+            let mut entry = plan.entry.clone();
+            if head.version < 4 {
+                if starts_at_the_first_turn(&entry) {
+                    return Ok(region::Refusal::new(
+                        "needs-v4",
+                        format!(
+                            "the span starts at the first turn, which needs the v4 start anchor; this log is format v{}",
+                            head.version
+                        ),
+                    )
+                    .value("edit", selector));
+                }
+                entry.effect = None;
             }
-            entry.effect = None;
-        }
+            entry
+        };
         let required = crate::session::edit_version(&entry);
         if required > head.version {
             return Ok(region::Refusal::new(
@@ -226,25 +265,55 @@ async fn edit(
             )
             .value("edit", selector));
         }
-        let before = region::size(&walk);
-        if let Err(message) = walk.apply(&entry, now_millis()) {
+        // The plan is proved against the record plus the rows it is about to
+        // write, so a commit that cannot compose is refused before anything
+        // lands.
+        let mut composed_entries = entries.clone();
+        composed_entries.extend(pending.iter().cloned());
+        if let Err(message) = walk.apply_edit(&entry, &composed_entries, timestamp) {
             return Ok(region::Refusal::refused(message).value("edit", selector));
         }
         let after = region::size(&walk);
-        let written = {
+        let mut written: Option<(String, Vec<String>)> = None;
+        {
             let mut session = runtime.session.lock().await;
-            let unchanged = record_head(&session) == head;
-            if unchanged {
-                session.append_context_edit(entry.clone())?;
+            if record_head(&session) == head {
+                // A placed row hangs off the pre-edit leaf, not off the anchor the
+                // patch composes it after: the derivation path stays the record's
+                // own order, so a log that lost the commit between the row and the
+                // commit still opens on the whole pre-edit context. Each further
+                // row of the same edit continues that chain.
+                let mut placed_ids = Vec::new();
+                let mut parent = head.leaf.clone();
+                for placed in commit.iter().flat_map(|commit| commit.place.iter()) {
+                    let message = replacement_message(&placed.text, timestamp);
+                    let id = session.append_placed_message(message, parent.as_deref())?;
+                    parent = Some(id.clone());
+                    placed_ids.push(id);
+                }
+                let row = match &entry.patch {
+                    Some(patch) if !placed_ids.is_empty() => {
+                        let mut patch = patch.clone();
+                        for (placement, id) in patch.place.iter_mut().zip(&placed_ids) {
+                            placement.id.clone_from(id);
+                        }
+                        pa_types::session::ContextEditEntry {
+                            patch: Some(patch),
+                            ..entry.clone()
+                        }
+                    }
+                    _ => entry.clone(),
+                };
+                let id = session.append_context_edit(row)?;
+                written = Some((id, placed_ids));
             }
-            unchanged
-        };
-        if !written {
+        }
+        let Some((commit_id, placed_ids)) = written else {
             if attempt == 0 {
                 continue;
             }
             return Ok(region::Refusal::stale().value("edit", selector));
-        }
+        };
         requests.mark_refresh();
         let used_after = requests
             .assemble_live_view()
@@ -265,9 +334,73 @@ async fn edit(
             "used_after": used_after,
             "kept_notes": plan.kept_notes,
             "widened": plan.widened,
+            "commit": commit_id,
+            "placed": placed_ids,
         }));
     }
     Ok(region::Refusal::stale().value("edit", selector))
+}
+
+/// The commit row, with the ids the composition will name. The rows it imports
+/// do not exist yet, so the plan is assembled under local ids and the caller
+/// replaces them with the ids the log minted.
+fn committed_entry(
+    commit: &collapse::PatchPlan,
+    timestamp: u64,
+    leaf: Option<&str>,
+    pending: &mut Vec<FileEntry>,
+    plan: &collapse::Plan,
+) -> pa_types::session::ContextEditEntry {
+    let mut parent = leaf.map(str::to_owned);
+    let place: Vec<pa_types::session::ContextPlacement> = commit
+        .place
+        .iter()
+        .enumerate()
+        .map(|(slot, placed)| {
+            let id = format!("pending-{slot}");
+            pending.push(FileEntry::Message {
+                message: replacement_message(&placed.text, timestamp),
+                base: pa_types::session::EntryBase {
+                    id: Some(id.clone()),
+                    parent_id: parent.clone(),
+                    timestamp: Some(crate::session::manager::format_iso_now()),
+                    rest: pa_types::JsonMap::new(),
+                },
+            });
+            parent = Some(id.clone());
+            pa_types::session::ContextPlacement {
+                id,
+                after: placed.after.clone(),
+            }
+        })
+        .collect();
+    let effect = plan
+        .entry
+        .effect
+        .clone()
+        .map(|effect| pa_types::session::ContextEditNote {
+            anchor_kind: pa_types::session::ContextAnchorKind::Ids,
+            ..effect
+        });
+    pa_types::session::ContextEditEntry {
+        by: "agent".to_string(),
+        changes: Vec::new(),
+        patch: Some(pa_types::session::ContextEditPatch {
+            hide: commit.hide.clone(),
+            place,
+            notes: commit.notes.clone(),
+        }),
+        note: None,
+        effect,
+    }
+}
+
+fn replacement_message(text: &str, timestamp: u64) -> pa_types::session::AgentMessage {
+    pa_types::session::AgentMessage::User(pa_types::ai::UserMessage {
+        content: pa_types::ai::UserContent::Text(text.to_string()),
+        timestamp,
+        rest: pa_types::JsonMap::new(),
+    })
 }
 
 fn starts_at_the_first_turn(entry: &pa_types::session::ContextEditEntry) -> bool {
@@ -327,7 +460,7 @@ mod tests {
     use pa_agent::agent::{Agent, AgentInitialState, AgentOptions};
     use pa_agent::types::ThinkingLevel;
     use pa_types::ai::{UserContent, UserMessage};
-    use pa_types::session::{AgentMessage, ContextEditEntry, FileEntry};
+    use pa_types::session::{AgentMessage, FileEntry};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
 
@@ -712,49 +845,122 @@ mod tests {
 
     #[tokio::test]
     #[pa_test_scratch::pa_test]
-    async fn a_position_is_recorded_as_an_id() {
-        let (_dir, session, _file) = padded_session(8);
-        let (requests, handlers, _session, _tmp) = registered(session);
-        handler(&handlers, "history.edit")(payload(json!({
+    async fn an_edit_commits_the_replacement_as_a_message_row_and_ids_for_the_rest() {
+        let (dir, session, file) = padded_session(8);
+        let session_dir = dir.path().join("session");
+        let (requests, handlers, session_before, _tmp) = registered(session);
+        let leaf_before = session_before
+            .lock()
+            .await
+            .get_leaf_id()
+            .map(str::to_string);
+        let written = handler(&handlers, "history.edit")(payload(json!({
             "selector": {"turn": 2, "text": "tiny"},
         })))
         .await
         .unwrap();
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["placed"].as_array().unwrap().len(), 1, "{written}");
+
         let runtime = requests.bound().unwrap();
         let session = runtime.session.lock().await;
-        let row = session
-            .retained_entries()
-            .iter()
-            .find_map(|entry| match entry {
-                FileEntry::ContextEdit { payload, .. } => Some(payload.clone()),
-                _ => None,
-            })
-            .unwrap();
-        let ContextEditEntry { changes, .. } = row;
-        assert!(!changes.is_empty());
-        for change in changes {
-            match change {
-                pa_types::session::ContextChange::Drop {
-                    at: pa_types::session::ContextTarget::Range(range),
-                } => {
-                    assert!(matches!(
-                        range.start,
-                        pa_types::session::ContextRangeEnd::EntryId(_)
-                    ));
-                    assert!(matches!(
-                        range.end,
-                        pa_types::session::ContextRangeEnd::EntryId(_)
-                    ));
-                }
-                pa_types::session::ContextChange::Insert { after, .. } => {
-                    assert!(matches!(
-                        after,
-                        pa_types::session::ContextAnchor::EntryId(_)
-                    ));
-                }
-                other => panic!("unexpected change {other:?}"),
-            }
+        let rows = session.retained_entries();
+        let FileEntry::ContextEdit { payload, base } = rows.last().expect("the commit row") else {
+            panic!("the commit row is last: {rows:?}");
+        };
+        assert!(
+            payload.changes.is_empty(),
+            "a commit names rows; it carries no content"
+        );
+        let patch = payload.patch.as_ref().expect("the composition it records");
+        assert_eq!(patch.hide.len(), 1, "turn 2 is one row");
+        assert_eq!(patch.place.len(), 1);
+        let placed = &patch.place[0];
+        for id in &patch.hide {
+            assert!(
+                rows.iter().any(|entry| entry.id() == Some(id.as_str())),
+                "a hidden id names a row: {id}"
+            );
         }
+        let placed_row = rows
+            .iter()
+            .find(|entry| entry.id() == Some(placed.id.as_str()))
+            .expect("the replacement is a real row");
+        let FileEntry::Message {
+            message: AgentMessage::User(user),
+            base: placed_base,
+        } = placed_row
+        else {
+            panic!("the replacement is an ordinary message row: {placed_row:?}");
+        };
+        assert_eq!(user.content.text(), "tiny");
+        assert_eq!(
+            placed_base.parent_id, leaf_before,
+            "the row derives from the leaf the edit started from, not from the \
+             anchor it lands after: a log that lost the commit still opens on \
+             the pre-edit context"
+        );
+        assert_ne!(
+            placed_base.parent_id, placed.after,
+            "the anchor is a composition fact, not the row's parent"
+        );
+        assert_eq!(
+            session.get_leaf_id(),
+            base.id.as_deref(),
+            "the commit row is the active revision"
+        );
+        let commit_id = base.id.clone();
+        assert_eq!(edit_rows(&session), 1, "one commit, whatever the region");
+        let composed = sent_texts(&session);
+        assert_eq!(
+            composed.len(),
+            8,
+            "one turn left the view, its replacement took the place"
+        );
+        assert_eq!(composed.get(1).map(String::as_str), Some("tiny"));
+        assert!(composed.iter().all(|text| !text.starts_with("m1")));
+        drop(session);
+
+        // The file is the record: reopening composes the same view, with no
+        // cache, sidecar, or in-memory state behind it.
+        let reopened = SessionManager::open(dir.path(), &session_dir, &file).unwrap();
+        assert_eq!(sent_texts(&reopened), composed);
+        assert_eq!(reopened.get_leaf_id(), commit_id.as_deref());
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_mid_view_collapse_places_its_row_between_the_neighbours() {
+        let (_dir, session, _file) = padded_session(8);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let written = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turns": [3, 5], "text": "turns 3-5, condensed"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["turns"], json!([[3, 5]]));
+
+        let runtime = requests.bound().unwrap();
+        let session = runtime.session.lock().await;
+        let texts = sent_texts(&session);
+        assert_eq!(texts.len(), 6, "three turns left, one summary arrived");
+        assert!(texts[0].starts_with("m0"));
+        assert!(texts[1].starts_with("m1"));
+        assert_eq!(texts[2], "turns 3-5, condensed");
+        assert!(texts[3].starts_with("m5"), "{texts:?}");
+
+        let rows = session.retained_entries();
+        let FileEntry::ContextEdit { payload, .. } = rows.last().unwrap() else {
+            panic!("the commit is the last row");
+        };
+        let patch = payload.patch.as_ref().unwrap();
+        assert_eq!(patch.place.len(), 1);
+        assert_eq!(
+            patch.place[0].after.as_deref(),
+            Some(session.retained_entries()[2].id().unwrap_or_default()),
+            "the summary lands after the row before the region"
+        );
     }
 
     #[tokio::test]
@@ -787,13 +993,11 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(matches!(
-            note.changes[0],
-            pa_types::session::ContextChange::Insert {
-                role: pa_types::session::ContextRole::Notes,
-                ..
-            }
-        ));
+        assert!(note.changes.is_empty(), "the note is not a change list");
+        assert_eq!(
+            note.patch.expect("the note commit").notes,
+            vec!["STATE: reading native.rs:417".to_string()]
+        );
     }
 
     fn v3_session() -> (tempfile::TempDir, SessionManager, std::path::PathBuf) {
@@ -1339,5 +1543,40 @@ mod tests {
             1,
             "only the note is a row; the search and the refusal wrote nothing"
         );
+    }
+
+    fn loop_message(text: &str) -> pa_agent::types::AgentMessage {
+        pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::User(
+            pa_agent::types::UserMessage {
+                content: pa_agent::types::UserContent::Text(text.to_string()),
+                timestamp: 0,
+                rest: pa_types::JsonMap::new(),
+            },
+        ))
+    }
+
+    #[test]
+    fn an_adopted_exchange_is_kept_once_and_a_repeat_elsewhere_is_kept() {
+        let call = loop_message("call");
+        let result = loop_message("result");
+        let mut view = vec![loop_message("m0"), call.clone()];
+        adopt_arrivals(&mut view, vec![call, result.clone()]);
+        assert_eq!(
+            view,
+            vec![loop_message("m0"), loop_message("call"), result.clone()],
+            "the committed exchange arrives once, by reference"
+        );
+
+        let mut repeated = vec![loop_message("m0"), loop_message("m1")];
+        adopt_arrivals(&mut repeated, vec![loop_message("m0")]);
+        assert_eq!(
+            repeated,
+            vec![loop_message("m0"), loop_message("m1"), loop_message("m0")],
+            "a message the view repeats elsewhere is still an arrival"
+        );
+
+        let mut empty: Vec<pa_agent::types::AgentMessage> = Vec::new();
+        adopt_arrivals(&mut empty, vec![result.clone()]);
+        assert_eq!(empty, vec![result]);
     }
 }

@@ -99,7 +99,11 @@ impl TreeSelector {
     /// Re-open helper: after a cancelled branch summary, TS re-shows
     /// the selector with the same selection.
     pub fn set_initial_selection(&mut self, entry_id: Option<&str>) {
-        self.list.move_selection_to(entry_id);
+        // `None` keeps the leaf the fresh list already selected. Moving to it
+        // would land the cursor on the last row instead.
+        if entry_id.is_some() {
+            self.list.move_selection_to(entry_id);
+        }
     }
 
     /// Apply a saved label locally.

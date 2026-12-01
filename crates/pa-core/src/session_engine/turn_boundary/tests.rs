@@ -520,6 +520,7 @@ async fn no_live_view_falls_back_to_the_edit_aware_walk() {
                     pa_types::session::ContextSelector::Position(0),
                 ),
             }],
+            patch: None,
             note: None,
             effect: None,
         })

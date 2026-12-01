@@ -64,6 +64,10 @@ pub struct EditCounts {
 #[derive(Debug, Clone)]
 pub struct Applied {
     pub counts: EditCounts,
+    /// The view position the commit occupies: the entry count after the last
+    /// change it made. A reader draws the commit at that seam, so the rows it
+    /// imported sit above it and the surviving rows behind it below.
+    pub seam: u32,
     /// The live view size before this row applied.
     pub before: Size,
     /// The live view size after this row applied.
@@ -76,6 +80,16 @@ pub struct Applied {
     pub touched: Vec<Touch>,
 }
 
+/// What one edit resolved against the view it was planned against, before the
+/// view is rebuilt: the rows that leave, the rows that take another row's
+/// place, the rows imported at a position, and the notes appended at the end.
+struct EditCommit {
+    dropped: HashSet<usize>,
+    replaced: HashMap<usize, HistoryEntry>,
+    inserted: Vec<(usize, u32, HistoryEntry)>,
+    notes: Vec<String>,
+}
+
 /// Which row removed an entry from the live view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HiddenBy {
@@ -83,6 +97,19 @@ pub(crate) enum HiddenBy {
     Compaction(usize),
     /// The row's tool call is not in the view, so the provider would refuse it.
     Unpaired,
+}
+
+/// Why a change list that counts view positions cannot be replayed once a
+/// composition commit has moved the view: the positions it recorded address a
+/// view the record no longer expresses, so it would drop or replace other rows.
+const COMPOSED_POSITIONS: &str = "context_edit addresses the view by position, and an earlier commit composed this record's view; the row was planned against a view this record no longer expresses";
+
+/// Whether a change list was planned against view positions rather than ids.
+fn positional(edit: &ContextEditEntry) -> bool {
+    edit.patch.is_none()
+        && edit.effect.as_ref().is_some_and(|effect| {
+            effect.anchor_kind == pa_types::session::ContextAnchorKind::Position
+        })
 }
 
 /// The outcome of one recorded edit row, as the walk applied it.
@@ -143,6 +170,9 @@ pub struct HistoryWalk {
     trace: WalkTrace,
     /// The edit row currently being applied, as `(record index, id)`.
     current_edit: Option<(usize, Option<String>)>,
+    /// A composition commit on this path applied, so the view is no longer the
+    /// record's derivation order.
+    composed: bool,
 }
 
 /// One request window resolved back to record or edit-row ids.
@@ -217,6 +247,7 @@ pub fn walk_history(entries: &[FileEntry], leaf_id: Option<&str>) -> HistoryWalk
         usage_drift: UsageDrift::default(),
         trace: WalkTrace::default(),
         current_edit: None,
+        composed: false,
     };
     let Some(leaf_index) = leaf_index else {
         return walk;
@@ -388,10 +419,17 @@ impl HistoryWalk {
                 let payload = payload.clone();
                 let timestamp = timestamp_to_millis(entries[index].timestamp());
                 self.current_edit = Some((index, entries[index].id().map(str::to_owned)));
-                let outcome = self.apply(&payload, timestamp);
+                let outcome = if self.composed && positional(&payload) {
+                    Err(COMPOSED_POSITIONS.to_string())
+                } else {
+                    self.apply_edit(&payload, entries, timestamp)
+                };
                 self.current_edit = None;
                 match outcome {
                     Ok(applied) => {
+                        if payload.patch.is_some() {
+                            self.composed = true;
+                        }
                         self.trace
                             .edit_results
                             .insert(index, WalkEditResult::Applied(applied));
@@ -575,14 +613,12 @@ impl HistoryWalk {
         let before = view_size(&snapshot);
         let before_turns = turn_numbers(&snapshot);
         let before_drift = self.usage_drift;
-        let was_anchor_lost = before_drift.anchor_lost;
-        let edit_source = self.current_edit.as_ref().map(|(index, _)| *index);
+        let anchor = last_usage_anchor(&snapshot);
         let edit_id = self
             .current_edit
             .as_ref()
             .and_then(|(_, id)| id.clone())
             .unwrap_or_default();
-        let anchor = last_usage_anchor(&snapshot);
         let mut drift = self.usage_drift;
         let mut anchor_lost = drift.anchor_lost;
         let mut dropped: HashSet<usize> = HashSet::new();
@@ -686,9 +722,200 @@ impl HistoryWalk {
                 }
             }
         }
+        self.commit_view(
+            &snapshot,
+            EditCommit {
+                dropped,
+                replaced,
+                inserted,
+                notes: Vec::new(),
+            },
+            &before_turns,
+            before,
+            before_drift,
+            drift,
+            anchor_lost,
+        )
+    }
+
+    /// Apply one recorded edit row in whichever vocabulary it carries: a patch
+    /// commit composes rows that already exist, a change list brings its own
+    /// content. One row never holds both.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule and the identifier that rejected the edit.
+    pub fn apply_edit(
+        &mut self,
+        edit: &ContextEditEntry,
+        entries: &[FileEntry],
+        timestamp: u64,
+    ) -> Result<Applied, String> {
+        match &edit.patch {
+            Some(patch) => self.apply_patch(patch, entries),
+            None => self.apply(edit, timestamp),
+        }
+    }
+
+    /// Apply one composition commit: hide the recorded rows it names, import the
+    /// recorded rows it places, and append its notes. Identifiers are the whole
+    /// vocabulary, so nothing here reads a position of the previous view except
+    /// the anchor a placement names.
+    ///
+    /// The patch is all-or-nothing. If a hide names a row the view no longer
+    /// holds, or a placement names a row that is absent, unreadable, already in
+    /// the view, or carried by a row that is not a message, the commit does not
+    /// apply at all and the view shows more than the model asked for, never
+    /// less.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule and the identifier that rejected the commit.
+    fn apply_patch(
+        &mut self,
+        patch: &pa_types::session::ContextEditPatch,
+        entries: &[FileEntry],
+    ) -> Result<Applied, String> {
+        self.drop_unpaired_results();
+        let snapshot = self.entries.clone();
+        let before = view_size(&snapshot);
+        let before_turns = turn_numbers(&snapshot);
+        let before_drift = self.usage_drift;
+        let anchor = last_usage_anchor(&snapshot);
+        let mut drift = self.usage_drift;
+        let mut anchor_lost = drift.anchor_lost;
+        let mut dropped: HashSet<usize> = HashSet::new();
+        for id in &patch.hide {
+            let position = position_of(&snapshot, id).ok_or_else(|| {
+                format!("context_edit patch hides {id}, which is not in the current view")
+            })?;
+            if !dropped.insert(position) {
+                continue;
+            }
+            let entry = &snapshot[position];
+            if entry.message.is_some() {
+                if anchor.is_some_and(|anchor| position == anchor) {
+                    anchor_lost = true;
+                } else if anchor.is_some_and(|anchor| position < anchor) {
+                    drift.tokens -= token_delta(entry);
+                }
+            }
+        }
+        let by_id: HashMap<&str, usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.id().map(|id| (id, index)))
+            .collect();
+        let mut placed: HashSet<&str> = HashSet::new();
+        let mut inserted: Vec<(usize, u32, HistoryEntry)> = Vec::new();
+        for placement in &patch.place {
+            if !placed.insert(placement.id.as_str()) {
+                return Err(format!("context_edit patch places {} twice", placement.id));
+            }
+            let record = *by_id.get(placement.id.as_str()).ok_or_else(|| {
+                format!(
+                    "context_edit patch places {}, which is not a row in this session",
+                    placement.id
+                )
+            })?;
+            if position_of(&snapshot, &placement.id).is_some() {
+                return Err(format!(
+                    "context_edit patch places {}, which is already in the view",
+                    placement.id
+                ));
+            }
+            if dropped.contains(&record) {
+                return Err(format!(
+                    "context_edit patch both hides and places {}",
+                    placement.id
+                ));
+            }
+            let message = message_from_entry(&entries[record]).ok_or_else(|| {
+                format!(
+                    "context_edit patch places {}, which carries no message",
+                    placement.id
+                )
+            })?;
+            let after = match &placement.after {
+                None => None,
+                Some(after) => Some(position_of(&snapshot, after).ok_or_else(|| {
+                    format!(
+                        "context_edit patch places {} after {after}, which is not in the current view",
+                        placement.id
+                    )
+                })?),
+            };
+            let neighbour = match after {
+                Some(position) => snapshot.get(position),
+                None => snapshot.first(),
+            };
+            let entry = HistoryEntry {
+                id: Some(placement.id.clone()),
+                source: Some(record),
+                role: role_of(&message),
+                tokens: estimate_tokens(&message),
+                text: message_text(&message),
+                message: Some(message),
+                turn: neighbour.map_or(1, |entry| entry.turn),
+                seq: record,
+                inserted: None,
+            };
+            if anchor.is_some_and(|anchor| after.map_or(0, |at| at + 1) <= anchor) {
+                drift.tokens += token_delta(&entry);
+            }
+            let turn = after
+                .and_then(|position| before_turns.get(position))
+                .copied()
+                .unwrap_or(1);
+            inserted.push((after.map_or(0, |position| position + 1), turn, entry));
+        }
+        self.commit_view(
+            &snapshot,
+            EditCommit {
+                dropped,
+                replaced: HashMap::new(),
+                inserted,
+                notes: patch.notes.clone(),
+            },
+            &before_turns,
+            before,
+            before_drift,
+            drift,
+            anchor_lost,
+        )
+    }
+
+    /// Assemble one edit's result over the view it was planned against: the
+    /// hidden rows leave, the replacements take their place, the imported rows
+    /// take their slots, and the notes land at the end. Recording the outcome
+    /// and the drift correction is this call's whole remaining job.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_view(
+        &mut self,
+        snapshot: &[HistoryEntry],
+        commit: EditCommit,
+        before_turns: &[u32],
+        before: Size,
+        before_drift: UsageDrift,
+        drift: UsageDrift,
+        mut anchor_lost: bool,
+    ) -> Result<Applied, String> {
+        let EditCommit {
+            dropped,
+            replaced,
+            mut inserted,
+            notes,
+        } = commit;
         inserted.sort_by_key(|(position, _, _)| *position);
+        let edit_source = self.current_edit.as_ref().map(|(index, _)| *index);
+        let edit_id = self
+            .current_edit
+            .as_ref()
+            .and_then(|(_, id)| id.clone())
+            .unwrap_or_default();
         let mut view = Vec::with_capacity(snapshot.len() + inserted.len());
         let mut hidden = Vec::new();
+        let mut seam: Option<usize> = None;
         let mut counts = EditCounts::default();
         let mut touched: Vec<(usize, u8, Touch)> =
             Vec::with_capacity(dropped.len() + replaced.len() + inserted.len());
@@ -698,6 +925,7 @@ impl HistoryWalk {
                 let insert_turn = inserted[cursor].1;
                 let inserted_entry = &inserted[cursor].2;
                 view.push(inserted_entry.clone());
+                seam = Some(view.len());
                 counts.inserted += 1;
                 touched.push((
                     inserted[cursor].0,
@@ -714,6 +942,7 @@ impl HistoryWalk {
             }
             if dropped.contains(&position) {
                 hidden.push(entry.clone());
+                seam.get_or_insert(view.len());
                 counts.dropped += 1;
                 touched.push((
                     position,
@@ -729,6 +958,7 @@ impl HistoryWalk {
                 continue;
             }
             if let Some(entry) = replaced.get(&position) {
+                seam.get_or_insert(view.len());
                 counts.replaced += 1;
                 touched.push((
                     position,
@@ -750,6 +980,7 @@ impl HistoryWalk {
             let insert_turn = inserted[cursor].1;
             let inserted_entry = &inserted[cursor].2;
             view.push(inserted_entry.clone());
+            seam = Some(view.len());
             counts.inserted += 1;
             touched.push((
                 inserted[cursor].0,
@@ -764,7 +995,41 @@ impl HistoryWalk {
             ));
             cursor += 1;
         }
-        check_tool_calls(&snapshot, &view, &dropped)?;
+        let seam = seam.unwrap_or(view.len());
+        for text in notes {
+            let turn = view.last().map_or(1, |entry| entry.turn);
+            let note = HistoryEntry {
+                id: None,
+                source: None,
+                role: ContextRole::Notes,
+                tokens: text_tokens(&text),
+                text,
+                message: None,
+                turn,
+                seq: self.next_seq,
+                inserted: self.current_edit.as_ref().and_then(|(_, id)| {
+                    id.as_ref().map(|edit| InsertedRef {
+                        edit: edit.clone(),
+                        slot: 0,
+                    })
+                }),
+            };
+            self.next_seq += 1;
+            counts.inserted += 1;
+            touched.push((
+                view.len(),
+                3,
+                Touch {
+                    kind: TouchKind::Insert,
+                    reference: entry_reference(&note, &edit_id),
+                    turn: u32::try_from(turn).unwrap_or(u32::MAX),
+                    tokens_before: 0,
+                    tokens_after: note.tokens,
+                },
+            ));
+            view.push(note);
+        }
+        check_tool_calls(snapshot, &view, &dropped)?;
         let touched_sources: HashSet<usize> = dropped
             .iter()
             .chain(replaced.keys())
@@ -817,10 +1082,11 @@ impl HistoryWalk {
         }
         Ok(Applied {
             counts,
+            seam: u32::try_from(seam).unwrap_or(u32::MAX),
             before,
             after,
             drift_delta: self.usage_drift.tokens - before_drift.tokens,
-            anchor_lost: self.usage_drift.anchor_lost && !was_anchor_lost,
+            anchor_lost: self.usage_drift.anchor_lost && !before_drift.anchor_lost,
             touched: touched.into_iter().map(|(_, _, touch)| touch).collect(),
         })
     }
@@ -1434,6 +1700,7 @@ mod tests {
         ContextEditEntry {
             by: "agent".to_string(),
             changes,
+            patch: None,
             note: None,
             effect: None,
         }
@@ -1516,6 +1783,283 @@ mod tests {
         assert_eq!(walk.entries[3].role, ContextRole::Notes);
         assert_eq!(walk.entries[3].text, "STATE: reading native.rs:417");
         assert_eq!(texts(&walk.messages()), before);
+    }
+
+    fn patch_row(id: &str, parent: &str, patch: &serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "context_edit",
+            "id": id,
+            "parentId": parent,
+            "timestamp": "2024-01-01T00:00:03.000Z",
+            "by": "agent",
+            "patch": patch,
+        })
+        .to_string()
+    }
+
+    /// A commit names rows that already exist: the replacement is an ordinary
+    /// message row beside the branch, and the commit only wires it in.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_commit_hides_named_rows_and_places_a_recorded_row_after_an_anchor() {
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            user_row("u2", "u1", "m2"),
+            user_row("u3", "u2", "m3"),
+            user_row("c8", "u0", "collapsed: m1 and m2 because"),
+            patch_row(
+                "e1",
+                "u3",
+                &serde_json::json!({
+                    "hide": ["u1", "u2"],
+                    "place": [{"id": "c8", "after": "u0"}],
+                }),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e1"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m0", "collapsed: m1 and m2 because", "m3"]
+        );
+        assert_eq!(
+            walk.entries
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("u0".to_string()),
+                Some("c8".to_string()),
+                Some("u3".to_string())
+            ],
+            "the imported row keeps its record identity"
+        );
+        assert_eq!(
+            walk.entries[1].source.map(|index| entries[index].id()),
+            Some(Some("c8")),
+            "the view points at the row, not at a copy of its text"
+        );
+        assert_eq!(walk.hidden.len(), 2, "the record keeps what left the view");
+        assert_eq!(walk.skipped_edits, 0);
+    }
+
+    /// Composition is all-or-nothing per commit. A patch that names a row it
+    /// cannot resolve is left out whole, so the view shows more than the model
+    /// asked for, never less.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_patch_that_cannot_resolve_is_skipped_whole() {
+        for patch in [
+            serde_json::json!({"hide": ["u1"], "place": [{"id": "absent", "after": "u0"}]}),
+            serde_json::json!({"hide": ["u1"], "place": [{"id": "u2", "after": "u0"}]}),
+            serde_json::json!({"hide": ["absent"], "place": []}),
+            serde_json::json!({"hide": ["u1"], "place": [{"id": "u2", "after": "absent"}]}),
+            serde_json::json!({"hide": ["u1"], "place": [{"id": "e1", "after": "u0"}]}),
+        ] {
+            let lines = [
+                header(),
+                user_row("u0", "", "m0"),
+                user_row("u1", "u0", "m1"),
+                user_row("u2", "u1", "m2"),
+                user_row("u3", "u2", "m3"),
+                patch_row("e1", "u3", &patch),
+            ];
+            let entries = parse_session_entries(&lines.join(
+                "
+",
+            ));
+            let walk = walk_history(&entries, Some("e1"));
+            assert_eq!(
+                texts(&walk.messages()),
+                vec!["m0", "m1", "m2", "m3"],
+                "nothing was hidden either: {patch}"
+            );
+            assert_eq!(walk.skipped_edits, 1, "{patch}");
+            assert_eq!(walk.hidden.len(), 0, "{patch}");
+        }
+    }
+
+    /// A change list a build wrote before it composed views counts view
+    /// positions. Once a commit has moved the view, those positions address
+    /// other rows, so the walk refuses the row instead of dropping the wrong
+    /// ones.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_position_anchored_change_after_a_commit_is_refused_not_misapplied() {
+        let positional = |id: &str, parent: &str| {
+            serde_json::json!({
+                "type": "context_edit",
+                "id": id,
+                "parentId": parent,
+                "timestamp": "2024-01-01T00:00:03.000Z",
+                "by": "agent",
+                "changes": [{"op": "drop", "at": [0, 1]}],
+                "effect": {
+                    "kind": "drop",
+                    "turns": [1, 1],
+                    "widened": false,
+                    "tokensBefore": 1,
+                    "tokensAfter": 0,
+                    "anchorKind": "position",
+                },
+            })
+            .to_string()
+        };
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            user_row("u2", "u1", "m2"),
+            user_row("s0", "u0", "condensed"),
+            patch_row(
+                "e1",
+                "u2",
+                &serde_json::json!({"hide": ["u1"], "place": [{"id": "s0", "after": "u0"}]}),
+            ),
+            positional("e2", "e1"),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e2"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m0", "condensed", "m2"],
+            "the composed view stands and the positional row dropped nothing"
+        );
+        assert_eq!(walk.skipped_edits, 1);
+        assert!(matches!(
+            walk.trace().edit_results.get(&6),
+            Some(WalkEditResult::Stale(reason)) if reason.contains("no longer expresses")
+        ));
+
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            positional("e1", "u1"),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e1"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m1"],
+            "without a commit the same row still drops position 0"
+        );
+        assert_eq!(walk.skipped_edits, 0);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_commit_appends_its_notes_to_the_view_and_never_to_the_request() {
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            assistant_row("a0", "u0", &serde_json::json!([text_block("m1")])),
+            patch_row(
+                "e1",
+                "a0",
+                &serde_json::json!({"notes": ["STATE: reading native.rs:417"]}),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e1"));
+        assert_eq!(texts(&walk.messages()), vec!["m0", "m1"]);
+        assert_eq!(walk.entries.len(), 3);
+        assert_eq!(walk.entries[2].role, ContextRole::Notes);
+        assert_eq!(walk.entries[2].text, "STATE: reading native.rs:417");
+    }
+
+    /// A log keeps the rows an older writer made: a v4 change list replays
+    /// exactly as it did, and a later commit composes on top of it.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_change_row_and_a_commit_row_compose_in_one_path() {
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            user_row("u2", "u1", "m2"),
+            user_row("u3", "u2", "m3"),
+            edit_row(
+                "e1",
+                "u3",
+                &serde_json::json!([{"op": "replace", "at": 0, "text": "older summary"}]),
+            ),
+            user_row("u4", "e1", "m4"),
+            user_row("c9", "u0", "newer summary"),
+            patch_row(
+                "e2",
+                "u4",
+                &serde_json::json!({
+                    "hide": ["u1", "u2", "u3"],
+                    "place": [{"id": "c9", "after": "u0"}],
+                    "notes": ["kept for the operator"],
+                }),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e2"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["older summary", "newer summary", "m4"],
+            "the change list still replaces, and the commit composes over it"
+        );
+        assert_eq!(walk.entries[3].role, ContextRole::Notes);
+    }
+
+    /// The placement anchor is a view entry, so a commit reads the view it was
+    /// planned against and a middle insertion lands in the middle.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_placement_in_the_middle_keeps_the_rows_on_both_sides() {
+        let lines = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            user_row("u2", "u1", "m2"),
+            user_row("u3", "u2", "m3"),
+            user_row("c8", "u1", "summary of m2"),
+            patch_row(
+                "e1",
+                "u3",
+                &serde_json::json!({
+                    "hide": ["u2"],
+                    "place": [{"id": "c8", "after": "u1"}],
+                }),
+            ),
+        ];
+        let entries = parse_session_entries(&lines.join(
+            "
+",
+        ));
+        let walk = walk_history(&entries, Some("e1"));
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m0", "m1", "summary of m2", "m3"]
+        );
+        assert_eq!(
+            walk.entries
+                .iter()
+                .map(|entry| entry.id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("u0"), Some("u1"), Some("c8"), Some("u3")]
+        );
     }
 
     #[pa_test_scratch::pa_test]

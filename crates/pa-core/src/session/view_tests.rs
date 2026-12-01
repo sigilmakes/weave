@@ -1,8 +1,8 @@
 use serde_json::{json, Map};
 
 use pa_types::session::{
-    ContextChange, ContextEditEntry, ContextSelector, ContextTarget, CustomEntry, EntryBase,
-    FileEntry,
+    ContextChange, ContextEditEntry, ContextEditPatch, ContextPlacement, ContextSelector,
+    ContextTarget, CustomEntry, EntryBase, FileEntry,
 };
 use pa_types::session_view::{EntryRef, InputRow, Place, TouchKind};
 
@@ -69,6 +69,20 @@ fn edit(id: &str, parent: &str, changes: Vec<ContextChange>) -> FileEntry {
         payload: ContextEditEntry {
             by: "agent".to_string(),
             changes,
+            patch: None,
+            note: None,
+            effect: None,
+        },
+        base: base(id, Some(parent)),
+    }
+}
+
+fn commit(id: &str, parent: &str, patch: ContextEditPatch) -> FileEntry {
+    FileEntry::ContextEdit {
+        payload: ContextEditEntry {
+            by: "agent".to_string(),
+            changes: Vec::new(),
+            patch: Some(patch),
             note: None,
             effect: None,
         },
@@ -626,5 +640,117 @@ fn the_live_estimate_agrees_with_the_request_after_a_tool_pair_repair() {
                 .map(|entry| entry.tokens)
                 .sum::<u64>(),
         "the reply's own text stays; the call block does not"
+    );
+}
+
+/// An edit writes the row it imports before the commit that names it. A log
+/// that stopped between the two still opens on the whole pre-edit context: the
+/// imported row hangs off the leaf the edit started from, so its derivation
+/// path is the record's own order plus that row, never a branch cut at the
+/// anchor the patch composes it after.
+#[test]
+fn a_tail_that_lost_its_commit_keeps_the_pre_edit_context() {
+    let entries = vec![
+        user("u0", None, "m0"),
+        user("u1", Some("u0"), "m1"),
+        user("u2", Some("u1"), "m2"),
+        user("c8", Some("u2"), "summary"),
+    ];
+    let walk = crate::session::walk_history(&entries, Some("c8"));
+    assert_eq!(
+        walk.entries
+            .iter()
+            .map(|entry| entry.id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["u0", "u1", "u2", "c8"],
+        "the reopen reads the record's path, not the anchor"
+    );
+
+    let mut committed = entries;
+    committed.push(commit(
+        "e1",
+        "u2",
+        ContextEditPatch {
+            hide: vec!["u1".to_string()],
+            place: vec![ContextPlacement {
+                id: "c8".to_string(),
+                after: Some("u0".to_string()),
+            }],
+            notes: Vec::new(),
+        },
+    ));
+    let view = from_log(&rows(committed), Some("e1"), &[]);
+    assert_eq!(
+        ids(&view),
+        vec!["u0", "c8", "u2"],
+        "the commit's composition wins once it lands"
+    );
+}
+
+/// A commit's imported row is in the view at its composed position, and the
+/// rows it hides are recorded as dropped by the commit that hid them.
+#[test]
+fn a_commit_projects_the_imported_row_in_view_and_the_hidden_rows_by_its_id() {
+    let entries = vec![
+        user("u0", None, "m0"),
+        user("u1", Some("u0"), "m1"),
+        user("u2", Some("u1"), "m2"),
+        user("c8", Some("u0"), "summary"),
+        commit(
+            "e1",
+            "u2",
+            ContextEditPatch {
+                hide: vec!["u1".to_string()],
+                place: vec![ContextPlacement {
+                    id: "c8".to_string(),
+                    after: Some("u0".to_string()),
+                }],
+                notes: Vec::new(),
+            },
+        ),
+    ];
+    let view = from_log(&rows(entries), Some("e1"), &[]);
+    assert_eq!(ids(&view), vec!["u0", "c8", "u2"]);
+    let imported = view
+        .rows
+        .iter()
+        .find(|row| row.entry.id() == Some("c8"))
+        .unwrap();
+    assert_eq!(imported.place, Place::InView { position: 1 });
+    assert_eq!(
+        imported.view_position,
+        Some(1),
+        "the imported row is on the spine"
+    );
+    let hidden = view
+        .rows
+        .iter()
+        .find(|row| row.entry.id() == Some("u1"))
+        .unwrap();
+    assert_eq!(
+        hidden.place,
+        Place::Dropped {
+            by: "e1".to_string()
+        }
+    );
+    let commit_row = view
+        .rows
+        .iter()
+        .find(|row| row.entry.id() == Some("e1"))
+        .unwrap();
+    assert_eq!(commit_row.place, Place::Applied);
+    assert_eq!(
+        commit_row.view_position,
+        Some(2),
+        "a commit sits after the entry it imported: the placed row precedes it"
+    );
+    let effect = commit_row.effect.as_ref().expect("the effect it measured");
+    assert_eq!(
+        effect
+            .touched
+            .iter()
+            .map(|touch| touch.kind)
+            .collect::<Vec<_>>(),
+        vec![TouchKind::Drop, TouchKind::Insert]
     );
 }

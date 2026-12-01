@@ -164,10 +164,12 @@ pub fn edit_version(payload: &pa_types::session::ContextEditEntry) -> u32 {
     }
 }
 
-/// Whether a context edit uses a v4-only form: the start anchor or the effect.
+/// Whether a context edit uses a v4-only form: a composition patch, the start
+/// anchor, or the effect.
 #[must_use]
 pub fn edit_requires_v4(payload: &pa_types::session::ContextEditEntry) -> bool {
-    payload.effect.is_some()
+    payload.patch.is_some()
+        || payload.effect.is_some()
         || payload.changes.iter().any(|change| {
             matches!(
                 change,
