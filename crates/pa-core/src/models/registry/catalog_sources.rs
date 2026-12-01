@@ -126,6 +126,15 @@ fn fact_default_definition(
     Ok(definition)
 }
 
+fn fill_definition(mut definition: ModelDefinition, defaults: &ModelDefinition) -> ModelDefinition {
+    definition.context_window = definition.context_window.or(defaults.context_window);
+    definition.max_tokens = definition.max_tokens.or(defaults.max_tokens);
+    definition.reasoning = definition.reasoning.or(defaults.reasoning);
+    definition.input = definition.input.or_else(|| defaults.input.clone());
+    definition.cost = definition.cost.or_else(|| defaults.cost.clone());
+    definition
+}
+
 fn fact_models(
     fact: &ProviderFact,
     defaults: &ModelDefinition,
@@ -144,19 +153,14 @@ fn fact_models(
         return Ok(None);
     }
     let mut filled = Vec::with_capacity(models.len());
-    for mut model in models {
+    for model in models {
         if model.id.is_empty() {
             return Err(format!(
                 "Provider fact \"{}\" from plugin \"{}\": a model needs an id",
                 fact.name, fact.plugin
             ));
         }
-        model.context_window = model.context_window.or(defaults.context_window);
-        model.max_tokens = model.max_tokens.or(defaults.max_tokens);
-        model.reasoning = model.reasoning.or(defaults.reasoning);
-        model.input = model.input.or_else(|| defaults.input.clone());
-        model.cost = model.cost.or_else(|| defaults.cost.clone());
-        filled.push(model);
+        filled.push(fill_definition(model, defaults));
     }
     Ok(Some(filled))
 }
@@ -256,6 +260,24 @@ fn resolve_value(value: &str, local_only: bool) -> Option<String> {
     crate::auth::resolve_config_value::resolve_config_value(value)
 }
 
+fn project_model(
+    models: &mut Vec<Model>,
+    provider: &str,
+    config: &ProviderConfig,
+    definition: &ModelDefinition,
+) {
+    let Some(model) = custom::model_from_definition(provider, config, definition, None) else {
+        return;
+    };
+    match models
+        .iter_mut()
+        .find(|existing| existing.provider == model.provider && existing.id == model.id)
+    {
+        Some(existing) => *existing = model,
+        None => models.push(model),
+    }
+}
+
 fn same_origin(left: &str, right: &str) -> bool {
     reqwest::Url::parse(left)
         .ok()
@@ -304,16 +326,7 @@ impl ModelRegistry {
             result.providers.insert(fact.name.clone(), config.clone());
             materialized.insert(fact.name.clone());
             for definition in &models {
-                if let Some(model) =
-                    custom::model_from_definition(&fact.name, &config, definition, None)
-                {
-                    match result.models.iter_mut().find(|existing| {
-                        existing.provider == model.provider && existing.id == model.id
-                    }) {
-                        Some(existing) => *existing = model,
-                        None => result.models.push(model),
-                    }
-                }
+                project_model(&mut result.models, &fact.name, &config, definition);
             }
         }
         materialized
