@@ -21,16 +21,25 @@ use pa_core::prompts::model_prompts::MODEL_PROMPTS_TOML;
 use pa_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
 };
+use pa_core::session_engine::compaction::DEFAULT_THRESHOLD_PERCENT;
 use pa_core::skills::load_skills_from_dir;
 
-/// The workspace bundled skills directory (source-checkout layout):
-/// pa-core lives at `<root>/crates/pa-core`.
-fn bundled_skills_dir() -> std::path::PathBuf {
+/// The source checkout root: pa-core lives at `<root>/crates/pa-core`.
+fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("workspace root")
-        .join("skills")
+}
+
+fn read_workspace_file(relative: &str) -> String {
+    std::fs::read_to_string(workspace_root().join(relative))
+        .unwrap_or_else(|error| panic!("read {relative}: {error}"))
+}
+
+/// The workspace bundled skills directory (source-checkout layout).
+fn bundled_skills_dir() -> std::path::PathBuf {
+    workspace_root().join("skills")
 }
 
 fn sorted_bundled_skills() -> Vec<pa_core::skills::Skill> {
@@ -61,12 +70,29 @@ const DYNAMIC_ONLY_MARKERS: &[&str] = &[
 #[pa_test_scratch::pa_test]
 #[test]
 fn static_layers_contain_no_dynamic_content() {
-    for (name, text) in [
-        ("core", CORE_LAYER),
-        ("usage", USAGE_LAYER),
-        ("opinionated", OPINIONATED_LAYER),
-        ("model-prompts", MODEL_PROMPTS_TOML),
-    ] {
+    let mut layers: Vec<(String, String)> = vec![
+        ("core".to_string(), CORE_LAYER.to_string()),
+        ("usage".to_string(), USAGE_LAYER.to_string()),
+        ("opinionated".to_string(), OPINIONATED_LAYER.to_string()),
+        ("model-prompts".to_string(), MODEL_PROMPTS_TOML.to_string()),
+    ];
+    let layers_dir = workspace_root().join("crates/pa-core/src/prompts/layers");
+    for entry in std::fs::read_dir(&layers_dir).expect("read the layer directory") {
+        let path = entry.expect("layer entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        layers.push((
+            name,
+            std::fs::read_to_string(&path).expect("read layer file"),
+        ));
+    }
+    for (name, text) in &layers {
         for marker in DYNAMIC_ONLY_MARKERS {
             assert!(
                 !text.contains(marker),
@@ -581,4 +607,446 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
     assert!(second
         .assembled
         .contains("await mcp.list_tools(\"notion\")"));
+}
+
+// Runtime signature and field parity
+
+/// One documented programmatic tool: the core-layer token, the Python source
+/// that defines it, and the function name inside that source.
+const DOCUMENTED_FUNCTION_SURFACE: &[(&str, &str, &str)] = &[
+    ("bash", "prime-agent-runtime/src/rlm/bash.py", "bash"),
+    ("edit.run", "skills/edit/src/edit/__init__.py", "run"),
+    (
+        "websearch.run",
+        "skills/websearch/src/websearch/websearch.py",
+        "run",
+    ),
+    (
+        "attach_image",
+        "skills/attach-image/src/attach_image/attach_image.py",
+        "run",
+    ),
+    (
+        "history.status",
+        "prime-agent-runtime/src/rlm/history.py",
+        "status",
+    ),
+    (
+        "history.read",
+        "prime-agent-runtime/src/rlm/history.py",
+        "read",
+    ),
+    (
+        "history.edit",
+        "prime-agent-runtime/src/rlm/history.py",
+        "edit",
+    ),
+    (
+        "rlm.spawn",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "spawn",
+    ),
+    (
+        "rlm.create_session",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "create_session",
+    ),
+    (
+        "rlm.find_models",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "find_models",
+    ),
+    (
+        "rlm.list_subagents",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "list_subagents",
+    ),
+    (
+        "rlm.delete_subagent",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "delete_subagent",
+    ),
+    (
+        "rlm.rename",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "rename",
+    ),
+    (
+        "rlm.collect",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "collect",
+    ),
+    (
+        "rlm.progress_note",
+        "prime-agent-runtime/src/rlm/__init__.py",
+        "progress_note",
+    ),
+    (
+        "agent_message.send",
+        "skills/agent-message/src/agent_message/__init__.py",
+        "send",
+    ),
+    (
+        "agent_observe.list_agents",
+        "skills/agent-observe/src/agent_observe/__init__.py",
+        "list_agents",
+    ),
+    (
+        "agent_observe.get_agent",
+        "skills/agent-observe/src/agent_observe/__init__.py",
+        "get_agent",
+    ),
+    (
+        "agent_observe.recent_messages",
+        "skills/agent-observe/src/agent_observe/__init__.py",
+        "recent_messages",
+    ),
+    (
+        "compact.run",
+        "skills/compact/src/compact/__init__.py",
+        "run",
+    ),
+    (
+        "compact.status",
+        "skills/compact/src/compact/__init__.py",
+        "status",
+    ),
+    ("goal.create", "skills/goal/src/goal/__init__.py", "create"),
+    ("goal.get", "skills/goal/src/goal/__init__.py", "get"),
+    (
+        "goal.complete",
+        "skills/goal/src/goal/__init__.py",
+        "complete",
+    ),
+    (
+        "rlm_heartbeat.create",
+        "skills/rlm-heartbeat/src/rlm_heartbeat/__init__.py",
+        "create",
+    ),
+    (
+        "rlm_heartbeat.list",
+        "skills/rlm-heartbeat/src/rlm_heartbeat/__init__.py",
+        "list",
+    ),
+    (
+        "rlm_heartbeat.update",
+        "skills/rlm-heartbeat/src/rlm_heartbeat/__init__.py",
+        "update",
+    ),
+    (
+        "rlm_heartbeat.delete",
+        "skills/rlm-heartbeat/src/rlm_heartbeat/__init__.py",
+        "delete",
+    ),
+    (
+        "mcp.list_tools",
+        "prime-agent-runtime/src/rlm/mcp.py",
+        "list_tools",
+    ),
+    (
+        "mcp.call_tool",
+        "prime-agent-runtime/src/rlm/mcp.py",
+        "call_tool",
+    ),
+    (
+        "mcp.search_tools",
+        "prime-agent-runtime/src/rlm/mcp.py",
+        "search_tools",
+    ),
+    (
+        "mcp.describe_tool",
+        "prime-agent-runtime/src/rlm/mcp.py",
+        "describe_tool",
+    ),
+    ("mcp.reload", "prime-agent-runtime/src/rlm/mcp.py", "reload"),
+];
+
+/// The runtime and skill dataclasses whose fields the core layer documents.
+const DOCUMENTED_DATACLASSES: &[(&str, &str)] = &[
+    ("RLMSpawnHandle", "prime-agent-runtime/src/rlm/__init__.py"),
+    (
+        "RLMCreateSessionHandle",
+        "prime-agent-runtime/src/rlm/__init__.py",
+    ),
+    ("RLMSubagent", "prime-agent-runtime/src/rlm/__init__.py"),
+    (
+        "RLMSubagentActivity",
+        "prime-agent-runtime/src/rlm/__init__.py",
+    ),
+    ("RLMChildResult", "prime-agent-runtime/src/rlm/__init__.py"),
+    (
+        "RLMProgressNoteResult",
+        "prime-agent-runtime/src/rlm/__init__.py",
+    ),
+    ("RLMModel", "prime-agent-runtime/src/rlm/__init__.py"),
+];
+
+/// The text between the `(` at `open` and its matching `)`.
+fn parenthesized(source: &str, open: usize) -> Option<&str> {
+    let mut depth = 0usize;
+    for (offset, character) in source[open..].char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&source[open + 1..open + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for character in text.chars() {
+        match character {
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if depth == 0 => parts.push(std::mem::take(&mut current)),
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+/// Parameter names in declaration order, without `self`, `*`, or `**`.
+fn parameter_names(parameters: &str) -> Vec<String> {
+    split_top_level(parameters)
+        .into_iter()
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() || part == "*" || part == "/" {
+                return None;
+            }
+            let name = part
+                .split([':', '='])
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_start_matches('*')
+                .trim();
+            if name.is_empty() || name == "self" || name == "cls" {
+                return None;
+            }
+            Some(name.to_string())
+        })
+        .collect()
+}
+
+fn documented_signature(token: &str) -> Option<String> {
+    for line in CORE_LAYER.lines() {
+        let Some(rest) = line.strip_prefix("- `") else {
+            continue;
+        };
+        let Some(end) = rest.find('`') else {
+            continue;
+        };
+        let signature = &rest[..end];
+        if signature.split('(').next() == Some(token) {
+            return Some(signature.to_string());
+        }
+    }
+    None
+}
+
+fn documented_parameters(token: &str) -> Vec<String> {
+    let signature = documented_signature(token)
+        .unwrap_or_else(|| panic!("the core layer documents no signature for {token}"));
+    let open = signature
+        .find('(')
+        .unwrap_or_else(|| panic!("the {token} signature has no parameter list"));
+    parameter_names(parenthesized(&signature, open).expect("a closed parameter list"))
+}
+
+fn python_function_parameters(source: &str, function: &str) -> Option<Vec<String>> {
+    let needle = format!("def {function}(");
+    let at = source.find(&needle)?;
+    let open = at + needle.len() - 1;
+    Some(parameter_names(
+        parenthesized(source, open).expect("a closed parameter list"),
+    ))
+}
+
+/// Dataclass field names in declaration order; a docstring and any nested
+/// block are skipped.
+fn python_dataclass_fields(source: &str, class_name: &str) -> Vec<String> {
+    let needle = format!("class {class_name}:");
+    let Some(at) = source.find(&needle) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    let mut in_docstring = false;
+    for line in source[at + needle.len()..].lines() {
+        if !line.is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        let trimmed = line.trim_start();
+        let triple = "\"\"\"";
+        if in_docstring {
+            in_docstring = !trimmed.ends_with(triple);
+            continue;
+        }
+        if trimmed.starts_with(triple) {
+            in_docstring = !(trimmed.len() > triple.len() && trimmed.ends_with(triple));
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("    ") else {
+            continue;
+        };
+        if rest.starts_with(' ') {
+            continue;
+        }
+        let name = rest.split(':').next().unwrap_or_default().trim();
+        if !name.is_empty()
+            && name != "pass"
+            && name
+                .chars()
+                .all(|character| character.is_alphanumeric() || character == '_')
+        {
+            fields.push(name.to_string());
+        }
+    }
+    fields
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn core_layer_signatures_match_the_python_surface() {
+    for (token, relative, function) in DOCUMENTED_FUNCTION_SURFACE {
+        let source = read_workspace_file(relative);
+        let runtime = python_function_parameters(&source, function)
+            .unwrap_or_else(|| panic!("{relative} defines no function {function} for {token}"));
+        assert_eq!(
+            documented_parameters(token),
+            runtime,
+            "the core layer's {token} signature no longer matches {relative}; \
+             a new parameter or return-level field must be documented there"
+        );
+    }
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn core_layer_documents_every_runtime_field() {
+    for (class, relative) in DOCUMENTED_DATACLASSES {
+        let source = read_workspace_file(relative);
+        let fields = python_dataclass_fields(&source, class);
+        assert!(!fields.is_empty(), "{relative} has no dataclass {class}");
+        for field in fields {
+            assert!(
+                CORE_LAYER.contains(&field),
+                "the core layer documents no {class}.{field}; keep the handle, roster, \
+                 and result field lists whole when the runtime gains a field"
+            );
+        }
+    }
+}
+
+/// The `fn` body that starts at `signature`, through its closing brace.
+fn rust_function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let at = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} is not in the source"));
+    let rest = &source[at..];
+    let end = rest.find("\n}\n").map_or(rest.len(), |end| end + 3);
+    &rest[..end]
+}
+
+/// The history surface the core layer documents must be the host's own keys.
+#[pa_test_scratch::pa_test]
+#[test]
+fn core_layer_documents_every_history_selector_and_result_key() {
+    let region_source = read_workspace_file("crates/pa-core/src/session/region.rs");
+    let selector_block = rust_function_body(&region_source, "const SELECTOR_KEYS");
+    let selector_block = &selector_block[..selector_block.find(']').expect("a closed key list")];
+    for key in all_string_literals(selector_block) {
+        assert!(
+            CORE_LAYER.contains(&format!("\"{key}\":")),
+            "the host accepts the history selector {key:?} but the core layer never shows it"
+        );
+    }
+    for signature in ["pub fn status(", "fn read_region(", "fn search("] {
+        for key in all_string_literals(rust_function_body(&region_source, signature)) {
+            let is_identifier = !key.is_empty()
+                && key != "ok"
+                && key
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character == '_');
+            if !is_identifier {
+                continue;
+            }
+            assert!(
+                CORE_LAYER.contains(&format!("`{key}`")),
+                "a history result carries the key {key:?} but the core layer never names it"
+            );
+        }
+    }
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn core_layer_matches_the_compaction_threshold_default() {
+    let percent = DEFAULT_THRESHOLD_PERCENT;
+    assert!(
+        CORE_LAYER.contains(&format!("default {percent}%")),
+        "the core layer's compaction threshold no longer matches DEFAULT_THRESHOLD_PERCENT"
+    );
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_session_without_the_python_repl_names_its_native_tools() {
+    let options = BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        selected_tools: Some(vec!["bash", "edit"]),
+        skills: sorted_bundled_skills(),
+        ..Default::default()
+    };
+    let prompt = system_prompt_breakdown(&options).assembled;
+    assert!(
+        prompt.contains("The model-facing tools in this session are `bash`, `edit`."),
+        "a session without python_repl must name the tools it does have"
+    );
+    assert!(
+        !prompt.contains("Weave harness has one tool"),
+        "the static layer must not claim a single tool the tail replaces"
+    );
+    assert!(
+        !prompt.contains("Pre-installed Python packages:"),
+        "a session with no kernel must not be told to install packages into one"
+    );
+
+    let default = system_prompt_breakdown(&BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        ..Default::default()
+    })
+    .assembled;
+    assert!(default.contains("Pre-installed Python packages:"));
+    assert!(!default.contains("The model-facing tools in this session are"));
+
+    let child = system_prompt_breakdown(&BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        rlm_depth: Some(1),
+        ..Default::default()
+    })
+    .assembled;
+    assert!(
+        child.contains("You are a child agent; the agent that spawned you is your parent."),
+        "a child without a recorded parent name must still read a true sentence"
+    );
+    assert!(!child.contains("spawned by your parent agent"));
 }
