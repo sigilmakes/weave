@@ -281,6 +281,16 @@ fn project_model(
 /// The host-authorized request behind a plugin catalog callback. `protocol`
 /// still names the wire transport, and that transport's auth header carries the
 /// declared credential; no catalog format is selected here.
+/// The credential header an installed wire API expects. The protocol selects
+/// the transport, never a catalog format.
+fn credential_header(api: &str) -> &'static str {
+    match api {
+        "anthropic-messages" => "x-api-key",
+        "google-generative-ai" => "x-goog-api-key",
+        _ => "authorization",
+    }
+}
+
 pub(super) fn plugin_catalog_request(
     fact: &ProviderFact,
 ) -> Result<crate::plugins::CatalogRequest, String> {
@@ -309,17 +319,15 @@ pub(super) fn plugin_catalog_request(
             .as_deref()
             .and_then(|value| resolve_value(value, false))
         {
-            let header = match config.api.as_deref().unwrap_or_default() {
-                "anthropic-messages" => "x-api-key",
-                "google-generative-ai" => "x-goog-api-key",
-                _ => "authorization",
-            };
+            let header = credential_header(config.api.as_deref().unwrap_or_default());
             let value = if header == "authorization" {
                 format!("Bearer {key}")
             } else {
                 key
             };
-            headers.insert(header.into(), value);
+            // A declared header is the author's explicit scheme; the generated
+            // credential only fills the gap, exactly as discovery does.
+            headers.entry(header.into()).or_insert(value);
         }
     }
     Ok(crate::plugins::CatalogRequest {

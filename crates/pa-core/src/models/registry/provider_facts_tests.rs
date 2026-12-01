@@ -315,3 +315,23 @@ async fn a_catalog_fact_refreshes_through_the_host_and_skips_format_discovery() 
     assert!(head.contains("x-api-key: fixture-token"), "{head}");
     assert!(!head.contains("authorization:"), "{head}");
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_declared_credential_header_overrides_the_generated_one() {
+    let dir = agent_dir(
+        r#"return {providers = {
+          {name = "local-gateway", url = "http://127.0.0.1:8090/v1", protocol = "anthropic",
+           auth = "fixture-token", headers = {["X-Api-Key"] = "declared-key"}}
+        }}"#,
+    );
+    let registry = ModelRegistry::create_for_agent_dir(auth(), dir.path());
+    let request = super::catalog_sources::plugin_catalog_request(&registry.provider_facts[0])
+        .expect("the fact has an authorized request");
+    let headers: std::collections::BTreeMap<_, _> = request.headers.into_iter().collect();
+    assert_eq!(
+        headers.get("x-api-key").map(String::as_str),
+        Some("declared-key")
+    );
+    assert!(!headers.contains_key("authorization"));
+}
