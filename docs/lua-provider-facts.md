@@ -733,7 +733,27 @@ Request headers are host-owned:
 - Offline mode skips the callback entirely (no request, no credential
   resolution), and the last good snapshot still merges.
 
-### 11.4 Tests
+### 11.4 Mapping contract
+
+The host sees only what the callback returns, so three consequences are
+deliberate:
+
+- A callback that catches a `fetch_json` error and returns `{ models = {} }` is
+  telling the host the provider serves no models. That is a successful refresh
+  with an empty catalog, and it replaces the last good snapshot. To keep the
+  previous models, let the error propagate — return no value or call `error()` —
+  and the host keeps them. There is no payload inspection to guess whether a
+  mapping "really" succeeded, and no separate error channel.
+- A 401 or 403 keeps the last good snapshot, like any other failure. A plugin
+  catalog cannot revoke its provider's models; a successful empty list is the
+  only way to clear them.
+- The callback is trusted local code, with the same trust as the provider facts
+  and the rest of the plugin chunk. The host does not interpret provider fields:
+  it constrains the request it makes (origin pinning, GET only, the declared
+  credential), validates the returned shape, and stores the result. Everything
+  inside `models` and `mcpServers` remains the provider's claim.
+
+### 11.5 Tests
 
 - `plugins::manifest::tests::a_catalog_callback_is_captured_without_becoming_fact_data`
   and `a_catalog_field_that_is_not_a_function_is_rejected` cover extraction.
