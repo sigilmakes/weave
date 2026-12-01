@@ -393,9 +393,11 @@ pub fn size(walk: &HistoryWalk) -> Value {
 ///
 /// `estimate` counts what the request carries, so a row whose tool call the
 /// repair left out is counted for its remaining text only; `hidden` and
-/// `unpaired_calls` say what the view and the request do not carry. `largest`
-/// ranks rows by their own weight, so in a repaired session its `tokens` can
-/// sum above `estimate`: the row is still there, part of it is not sent.
+/// `unpaired_calls` say what the view and the request do not carry, and
+/// `skipped_edits` says how many edits no longer resolve against the record.
+/// `largest` ranks rows by their own weight, so in a repaired session its
+/// `tokens` can sum above `estimate`: the row is still there, part of it is not
+/// sent.
 #[must_use]
 pub fn status(walk: &HistoryWalk, window: Option<u64>, used: Option<u64>) -> Value {
     let turns = turn_numbers(walk);
@@ -427,6 +429,7 @@ pub fn status(walk: &HistoryWalk, window: Option<u64>, used: Option<u64>) -> Val
         "hidden": walk.hidden.len(),
         "hidden_estimate": hidden_estimate,
         "unpaired_calls": walk.unpaired_calls(),
+        "skipped_edits": walk.skipped_edits,
         "largest": largest,
     })
 }
@@ -895,6 +898,7 @@ mod tests {
         assert_eq!(status["hidden"], 1);
         assert!(status["hidden_estimate"].as_u64().unwrap() > 0);
         assert_eq!(status["unpaired_calls"], 0);
+        assert_eq!(status["skipped_edits"], 0);
     }
 
     fn lines_of(texts: &[&str]) -> Vec<String> {
