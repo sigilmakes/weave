@@ -4,7 +4,9 @@ Provider facts are the session-free half of the Lua plugin host: a plugin chunk
 returns a `providers` table that is evaluated once, converted to bounded pure
 JSON, and folded into the model registry as `models.json`-shaped providers.
 Facts describe a *transport* and optionally a fixed model list; when the model
-list is omitted the registry discovers models from the provider's endpoint.
+list is omitted the registry discovers models from the provider's endpoint. A
+fact may instead declare a `catalog` callback that maps provider data; the host
+owns the request, cache, and validation around it (section 11).
 
 This document is the authoritative reference for the fact-to-discovery mapping.
 Line numbers refer to `origin/main` at `bbcdb6ad7`; the keyless transport fix
@@ -27,6 +29,8 @@ pub struct ProviderFact {
     pub headers: Option<serde_json::Value>,
     pub defaults: Option<serde_json::Value>,
     pub limits: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub(crate) catalog: Option<CatalogCallback>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -39,6 +43,10 @@ pub struct ProviderFact {
 - `name`, `url`, `protocol` are interpreted by the fact layer; `auth`,
   `headers`, `defaults`, `limits` are carried as owned JSON and parsed later by
   the provider adapter in `catalog_sources.rs`.
+- `catalog` is the declaration's callback, held host-side as `CatalogCallback`
+  (plugin name, provider name, chunk source, and the entry's `config`). It is
+  `#[serde(skip)]`: it never enters the pure fact JSON, the revision digest, or
+  `extra`, and only a file-backed entry can carry it. See section 11.
 - `extra` (the `#[serde(flatten)]` catch-all) holds every remaining key. The
   only key the adapter reads from it is `models`; any other extra key
   (including `discovery`) is silently ignored. See "Boundaries and non-goals".
@@ -305,6 +313,10 @@ payload `normalize_rows` (`discovery.rs:599`) keeps only the `id` per row (the
 `OpenAi` arm of `normalize_rows` adds nothing), so every discovered id inherits
 the full configured default shape.
 
+If the fact declares a `catalog` callback, the derived `CatalogFormat`
+discovery source is not built at all: `catalog_inputs` skips the provider, so
+`protocol` stays transport-only. See section 11.
+
 ### When discovery fetches
 
 - `wv model list [search]` -> `crates/pa-cli/src/list_models.rs`
@@ -375,6 +387,10 @@ discovered models.
   and removes any project-scope `plugins` (typed or malformed) so a cloned
   repo's `.weave/agent/settings.json` cannot execute Lua. Project `plugins`
   entries are dropped at merge.
+- A `catalog` callback is invoked by the model registry, not by the fact pass,
+  in a fresh VM of its own with exactly one capability: the origin-pinned
+  `ctx.fetch_json` described in section 11. It cannot reach the session host's
+  `ctx.call`/`ctx.emit`, the network directly, or another plugin's `config`.
 - The fact pass evaluates each enabled, file-backed, global plugin in a fresh
   VM with **no host capabilities**: `runtime::evaluate`
   (`crates/pa-core/src/plugins/runtime.rs:63`) sets only `null` and the owned
@@ -407,9 +423,12 @@ discovered models.
 
 Provider facts cannot:
 
-- run Lua HTTP during fact evaluation (no network adapter; see section 4),
+- run Lua HTTP during fact evaluation (no network adapter; see section 4). A
+  `catalog` callback is the one host-mediated exception, and it runs during a
+  refresh, never during fact evaluation,
 - mutate the runtime registry (facts are read-only data folded once at
-  `prepare_catalog`; there is no fact callback),
+  `prepare_catalog`; the catalog callback only supplies provider models to the
+  same fold),
 - add arbitrary protocol adapters (the protocol table is fixed in
   `protocol_route`),
 - override the discovery URL from the fact. `provider_config_from_fact` always
@@ -574,3 +593,146 @@ private `prepare_catalog(true)` path, and asserts the `local-openai`
 `ResolvedSource` has url `http://127.0.0.1:8080/v1/models`, format `OpenAi`, and
 `UnknownModelPolicy::ConfiguredDefaults` carrying the 32768/8192 text-only
 non-reasoning default. No network.
+
+## 11. Catalog callbacks
+
+A provider fact may declare `catalog = function(ctx) ... end`. The callback maps
+provider data into model definitions; the host owns everything around it: the
+HTTP request, credential and header injection, origin pinning, the cache,
+freshness gating, last-good fallback, validation, and persistence. No provider
+name, vendor field, or discovery format is known to Weave for this path.
+
+```lua
+return {
+  providers = {
+    {
+      name = "local-gateway",
+      url = "http://127.0.0.1:8080/v1",
+      protocol = "openai",
+      auth = "none",
+      catalog = function(ctx)
+        local payload = ctx.fetch_json("/v1/models")
+        local models = {}
+        for _, row in ipairs(payload.data) do
+          models[#models + 1] = {
+            id = row.id,
+            name = row.display_name,
+            contextWindow = row.context,
+            maxTokens = row.max_output,
+            reasoning = row.capabilities.reasoning,
+            input = { "text" },
+          }
+        end
+        return { models = models }
+      end,
+    },
+  },
+}
+```
+
+The entry keeps every fact field. A `catalog` value that is not a function
+fails fact extraction with a `providers[i]` path. The fact pass removes the
+callback before the pure-data conversion, so it is neither `extra` data nor part
+of the fact revision digest; the catalog cache scope does include the callback
+source, so editing the mapping starts a fresh snapshot. A provider entry with
+`run` cannot also declare `catalog`: the session host rejects the unknown field,
+and the fact pass rejects the `run` function.
+
+### 11.1 `ctx`
+
+| Member | Contract |
+| --- | --- |
+| `base_url` | String. The validated fact `url`. The same value pins every fetch's origin. |
+| `fetch_json(path, options?)` | Async JSON GET. See below. |
+| `allow_network` | Boolean. `false` when `PI_OFFLINE` is set; `fetch_json` then fails without a request. |
+| `signal` | Table with `cancelled = false`. The host enforces the call deadline itself; the field is the reserved cancellation slot. |
+
+`fetch_json(path, options?)`:
+
+- `options` is optional; `{method = "GET"}` is the only accepted member and
+  value. Any other key, a non-string method, or a non-GET method fails.
+- A relative `path` appends to the base path: base `/v1` plus `models` is
+  `/v1/models`. A path starting with `/` resolves from the origin root. An
+  absolute `http(s)` URL must share the base origin.
+- The request carries `accept: application/json` and `cache-control: no-cache`,
+  refuses redirects, has a five-second timeout and an 8 MiB response cap, and
+  returns the decoded JSON value. A non-success status, a redirect, invalid
+  JSON, or a timeout raises a Lua error the callback may `pcall`.
+
+Request headers are host-owned:
+
+- the fact `headers` map, with each value resolved exactly like a `models.json`
+  config value (a `!command`, an environment variable, or a literal; a failed
+  command fails the request); header names are lowercased,
+- plus one generated credential header unless the fact is keyless (`auth =
+  null` or `"none"`): `x-api-key` when `protocol` maps to the
+  `anthropic-messages` wire API, `x-goog-api-key` for
+  `google-generative-ai`, and `authorization: Bearer <key>` otherwise. Stored
+  provider auth is not consulted; the fact `auth` is the only credential
+  source.
+
+### 11.2 Return shape
+
+```lua
+{ models = { { id, name, contextWindow, maxTokens, reasoning, input, cost? }, ... },
+  mcpServers = optional }
+```
+
+- `models` must be a list. Each entry is a camelCase `ModelDefinition` (`id`,
+  `name`, `api`, `baseUrl`, `reasoning`, `thinkingLevelMap`, `input`, `cost`,
+  `contextWindow`, `maxTokens`, `headers`, `compat`). `id` is required, must be
+  non-empty, at most 1024 UTF-16 units, and free of control characters; the id
+  set is otherwise the provider's business.
+- An empty list is a valid answer: the provider currently serves no models, and
+  that successful refresh replaces the snapshot. Lua has one table type and
+  serializes an empty table as `{}`, so `models = {}` is accepted as the empty
+  list. A non-empty object is not a list and fails validation.
+- `mcpServers`, when present, must be a list (again, `{}` means none). It is
+  validated and retained in the cached payload; there is no host MCP consumer
+  for it yet, so it does not reach the registry.
+- A missing `contextWindow`, `maxTokens`, `reasoning`, `input`, or `cost` falls
+  back to the fact default shape (section 1.7: `defaults`, else `limits`, else
+  32768 / 8192 / `false` / `["text"]` / zero rates). Fact `limits` still clamp
+  the projected metadata, and `max_tokens_explicit` stays true for the fact's
+  configured ceiling.
+- An explicit fact `models` entry for the same id is applied after the cached
+  catalog, so authored configuration keeps the final word.
+
+### 11.3 Cache, freshness, and failure
+
+- One cache per (plugin, provider):
+  `<agent-dir>/models/plugin-provider-<plugin>-<provider>.v1.json`, beside the
+  discovery caches, with the standard `.lock` sidecar. The scope is a SHA-256
+  digest of the callback source plus every declared fact field, including the
+  raw `auth` value.
+- `RefreshPolicy::IfStale` keeps the one-hour gate (picker open). The startup
+  and auth-change triggers are forced, and so is an explicit
+  `refresh_catalogs`/`refresh_catalog_sources`. `load_models` never fetches; it
+  only reads the validated snapshot.
+- Any failure — transport, HTTP status (including 401/403), timeout, or invalid
+  payload — keeps the last good catalog and logs a credential-free warning. A
+  plugin catalog never revokes or deletes its snapshot, so a rejected
+  credential cannot silently empty the provider's model list. If there was
+  never a good snapshot, the provider simply has no models from this callback.
+  A failed refresh never fails a session, and it is not a reported catalog
+  source: the provider has no `CatalogFormat` discovery source to report.
+- The callback runs inside the refresh, before `prepare_catalog`, and has a
+  60-second deadline checked every 10,000 Lua instructions. Exceeding it fails
+  that refresh and keeps the last good catalog.
+- Offline mode skips the callback entirely (no request, no credential
+  resolution), and the last good snapshot still merges.
+
+### 11.4 Tests
+
+- `plugins::manifest::tests::a_catalog_callback_is_captured_without_becoming_fact_data`
+  and `a_catalog_field_that_is_not_a_function_is_rejected` cover extraction.
+- `plugins::catalog::tests::a_catalog_callback_maps_provider_data_into_host_owned_models`
+  covers the mapping, the wire request, and disk reuse across processes.
+- `plugins::catalog::tests::a_failed_refresh_keeps_the_last_good_catalog` covers
+  last-good on an HTTP failure and on an invalid payload.
+- `plugins::catalog::tests::a_catalog_fetch_stays_on_the_provider_origin` and
+  `catalog_fetch_options_are_get_only` cover origin pinning and option
+  validation.
+- `models::registry::provider_facts_tests::a_catalog_fact_refreshes_through_the_host_and_skips_format_discovery`
+  covers the generated credential header, the merged model, and the absence of
+  a `CatalogFormat` discovery source.

@@ -156,9 +156,11 @@ skipped before this check; the fact pass validates its fields instead.
 Provider entries have two mutually exclusive forms. Without `run`, the entry is a
 pure fact: the model registry reads it, the session host registers nothing, and
 the fields are the fact fields (`url`, `protocol`, `auth`, `headers`, `defaults`,
-`limits`, `models`). With `run`, the entry is a session-local streaming provider
-contribution; the fact pass rejects the function, so that plugin cannot also
-contribute provider facts. A single `providers` entry cannot be both.
+`limits`, `models`, optional `catalog`). With `run`, the entry is a session-local
+streaming provider contribution; the fact pass rejects the function, so that
+plugin cannot also contribute provider facts. A single `providers` entry cannot
+be both, and an entry with `run` may not also declare `catalog` (the session host
+fails the unknown declaration field).
 
 Mode defaults:
 
@@ -391,8 +393,11 @@ describes a provider (`name`, `url`, `protocol`, `auth`, `headers`, `defaults`,
 `limits`, optional explicit `models`); the model registry turns it into a
 provider and discovers models dynamically. Facts must be pure data — a function,
 thread, or userdata in a fact fails with
-`<path> must be pure data, found a function` (or the matching type). See
-[provider facts](lua-provider-facts.md).
+`<path> must be pure data, found a function` (or the matching type). The one
+exception is `catalog = function(ctx)`: the fact pass removes the callback
+before the pure-data conversion and hands it to the registry, which owns the
+request, cache, and validation around it. See
+[provider facts](lua-provider-facts.md) and its catalog contract.
 
 ### Session-local streaming contribution (intercepts inference)
 
@@ -517,6 +522,7 @@ hostile-code sandbox. The full safe standard library is present — `io`, `os`,
 | Callback count per field | 128 dense entries |
 | Provider fact bytes | 1 MiB per plugin |
 | Provider fact depth | 32 (counting the provider entry as 0) |
+| Catalog callback deadline | 60 s per refresh (checked every 10,000 instructions) |
 | Streaming update channel | 16 slots |
 | Native stream handles / request leases | 32 / 32 |
 
@@ -527,7 +533,10 @@ busy loop in a callback yields for cancellation.
 
 There are no ambient credentials, no ambient network, and no ambient discovery.
 Network and inference are only reachable through the explicit capability
-adapters in section 9. Provider facts cannot contain functions.
+adapters in section 9. Provider facts cannot contain functions, except the
+`catalog` callback, which the registry invokes itself with one origin-pinned
+fetch adapter; see the
+[catalog contract](lua-provider-facts.md).
 
 ## 12. Minimal plugin
 
