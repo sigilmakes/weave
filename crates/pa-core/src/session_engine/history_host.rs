@@ -122,17 +122,36 @@ pub fn refresh_hook(
                     let arrived: Vec<pa_agent::types::AgentMessage> =
                         current.get(seen..).unwrap_or_default().to_vec();
                     *current = view;
-                    for message in arrived {
-                        if !current.contains(&message) {
-                            current.push(message);
-                        }
-                    }
+                    adopt_arrivals(current, arrived);
                 })
                 .await;
             Ok(Some(merged))
         })
             as pa_agent::BoxFut<'static, anyhow::Result<Option<Vec<pa_agent::types::AgentMessage>>>>
     })
+}
+
+/// Keep the messages that arrived while the view was being assembled.
+///
+/// An edit that committed the in-flight exchange made those rows part of the
+/// view itself, so the transcript's tail and the arrivals' head overlap by
+/// reference. Only that overlap is dropped: a message the transcript merely
+/// repeats elsewhere is still an arrival and is appended.
+fn adopt_arrivals(
+    view: &mut Vec<pa_agent::types::AgentMessage>,
+    arrived: Vec<pa_agent::types::AgentMessage>,
+) {
+    let limit = arrived.len().min(view.len());
+    let overlap = (0..=limit)
+        .rev()
+        .find(|shared| {
+            view[view.len() - shared..]
+                .iter()
+                .zip(&arrived)
+                .all(|(current, arrival)| current == arrival)
+        })
+        .unwrap_or(0);
+    view.extend(arrived.into_iter().skip(overlap));
 }
 
 fn bound_runtime(
@@ -1503,5 +1522,40 @@ mod tests {
             1,
             "only the note is a row; the search and the refusal wrote nothing"
         );
+    }
+
+    fn loop_message(text: &str) -> pa_agent::types::AgentMessage {
+        pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::User(
+            pa_agent::types::UserMessage {
+                content: pa_agent::types::UserContent::Text(text.to_string()),
+                timestamp: 0,
+                rest: pa_types::JsonMap::new(),
+            },
+        ))
+    }
+
+    #[test]
+    fn an_adopted_exchange_is_kept_once_and_a_repeat_elsewhere_is_kept() {
+        let call = loop_message("call");
+        let result = loop_message("result");
+        let mut view = vec![loop_message("m0"), call.clone()];
+        adopt_arrivals(&mut view, vec![call, result.clone()]);
+        assert_eq!(
+            view,
+            vec![loop_message("m0"), loop_message("call"), result.clone()],
+            "the committed exchange arrives once, by reference"
+        );
+
+        let mut repeated = vec![loop_message("m0"), loop_message("m1")];
+        adopt_arrivals(&mut repeated, vec![loop_message("m0")]);
+        assert_eq!(
+            repeated,
+            vec![loop_message("m0"), loop_message("m1"), loop_message("m0")],
+            "a message the view repeats elsewhere is still an arrival"
+        );
+
+        let mut empty: Vec<pa_agent::types::AgentMessage> = Vec::new();
+        adopt_arrivals(&mut empty, vec![result.clone()]);
+        assert_eq!(empty, vec![result]);
     }
 }
