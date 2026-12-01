@@ -181,14 +181,18 @@ async def spawn(
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
-    ``name`` is required and must be unique among siblings.
-    ``model`` selects a child with an exact ``provider/model`` selector.
+    ``name`` is required, at most 64 characters, and unique among siblings.
+    ``model`` selects a child with a ``provider/model`` selector or a short form
+    that matches exactly one model.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
     ``context`` borrows this session's context without copying it: 'full' keeps the
     whole live view, ``{"messages": N}`` keeps the last N request-visible messages,
-    and 'none' (the default) starts empty. A child sees that exact contiguous slice;
-    curate with a narrower slice or edit its own view after spawn.
+    and 'none' (the default) starts empty. The child sees one fixed contiguous
+    slice: the daemon clamps it to a shorter parent or widens it to keep a tool
+    exchange together, and later edits here do not reach it. A session without a
+    child host accepts ``context`` and ignores it, reporting
+    ``context_messages=None``.
     """
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")

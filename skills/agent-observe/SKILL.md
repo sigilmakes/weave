@@ -28,21 +28,23 @@ if child is not None:
 
 ## API
 
-- `await agent_observe.list_agents()` returns `current` and `agents`, the full
-  nuclear family: parent, siblings, and direct children, active or not. Each
-  agent carries `sessionId`, optional `sessionName`, `relationship`
-  (`parent`/`sibling`/`child`), `status`, `isSessionActive`, and the counts and
-  message previews known for it: `latestMessage` for a live session,
-  `firstMessage` for an inactive child. A member with no live session has
-  no `activeSessionId` and no live detail; address it with `agent_message.send`
-  using its `relationship` plus its `sessionName`, or its `sessionId` when the
-  member has no name. For direct children,
-  `await rlm.list_subagents()` also exposes parent-owned lifecycle handles.
-- `await agent_observe.get_agent(target)` returns `agent`, where `agent`
-  contains one live agent summary. `target` is resolved like other live-session
-  selectors: active id, session id/name, or unambiguous suffix.
+- `await agent_observe.list_agents()` returns `{agents: [...]}`, the full
+  nuclear family: parent, siblings, and direct children, active or not, with
+  your own row marked `isCurrent`. Each row carries `activeSessionId` (absent
+  when the member has no live session), `sessionId`, optional `sessionName`,
+  `relationship` (`parent`/`sibling`/`child`), `runtimeKind`, `status`,
+  `activity`, `isCurrent`, `isStreaming`, `isCompacting`, `attachedClients`,
+  `queuedCount`, and `isSessionActive`. Address a member with
+  `agent_message.send` using its `relationship` plus its `sessionName`, or its
+  `sessionId` when the member has no name. For direct children,
+  `await rlm.list_subagents()` also exposes the parent-owned roster rows.
+- `await agent_observe.get_agent(target)` returns `{agent: {...}}` with one
+  live agent summary in the shape above, and fails when the target is not
+  reachable. `target` is resolved like other live-session selectors: active id,
+  session id/name, or unambiguous suffix.
 - `await agent_observe.recent_messages(target, limit=8, max_chars=800)`
-  returns up to `limit` recent bounded message previews for the target session.
+  returns `{messages: [...]}`, up to `limit` bounded previews with `index`,
+  `role`, `timestamp`, `text`, `truncated`, `toolCalls`, and `customType`.
   `limit` must be 1-50, and `max_chars` must be 80-2000.
 
 ## Safety
