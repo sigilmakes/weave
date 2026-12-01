@@ -738,20 +738,6 @@ impl HistoryWalk {
         )
     }
 
-    /// Apply one composition commit: hide the recorded rows it names, import the
-    /// recorded rows it places, and append its notes. Identifiers are the whole
-    /// vocabulary, so nothing here reads a position of the previous view except
-    /// the anchor a placement names.
-    ///
-    /// The patch is all-or-nothing. If a hide names a row the view no longer
-    /// holds, or a placement names a row that is absent, unreadable, already in
-    /// the view, or carried by a row that is not a message, the commit does not
-    /// apply at all and the view shows more than the model asked for, never
-    /// less.
-    ///
-    /// # Errors
-    ///
-    /// Returns the rule and the identifier that rejected the commit.
     /// Apply one recorded edit row in whichever vocabulary it carries: a patch
     /// commit composes rows that already exist, a change list brings its own
     /// content. One row never holds both.
@@ -771,6 +757,20 @@ impl HistoryWalk {
         }
     }
 
+    /// Apply one composition commit: hide the recorded rows it names, import the
+    /// recorded rows it places, and append its notes. Identifiers are the whole
+    /// vocabulary, so nothing here reads a position of the previous view except
+    /// the anchor a placement names.
+    ///
+    /// The patch is all-or-nothing. If a hide names a row the view no longer
+    /// holds, or a placement names a row that is absent, unreadable, already in
+    /// the view, or carried by a row that is not a message, the commit does not
+    /// apply at all and the view shows more than the model asked for, never
+    /// less.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule and the identifier that rejected the commit.
     fn apply_patch(
         &mut self,
         patch: &pa_types::session::ContextEditPatch,
