@@ -419,11 +419,7 @@ impl HistoryWalk {
                 let payload = payload.clone();
                 let timestamp = timestamp_to_millis(entries[index].timestamp());
                 self.current_edit = Some((index, entries[index].id().map(str::to_owned)));
-                let outcome = if self.composed && positional(&payload) {
-                    Err(COMPOSED_POSITIONS.to_string())
-                } else {
-                    self.apply_edit(&payload, entries, timestamp)
-                };
+                let outcome = self.apply_edit(&payload, entries, timestamp);
                 self.current_edit = None;
                 match outcome {
                     Ok(applied) => {
@@ -742,6 +738,12 @@ impl HistoryWalk {
     /// commit composes rows that already exist, a change list brings its own
     /// content. One row never holds both.
     ///
+    /// A change list that counts view positions cannot be replayed once a
+    /// commit has composed this record's view, and the refusal belongs here
+    /// rather than at the replay call site: the write path proves a planned
+    /// row through this same entry point, so a rule only replay enforced let
+    /// the editor accept a row the next walk would drop.
+    ///
     /// # Errors
     ///
     /// Returns the rule and the identifier that rejected the edit.
@@ -751,6 +753,9 @@ impl HistoryWalk {
         entries: &[FileEntry],
         timestamp: u64,
     ) -> Result<Applied, String> {
+        if self.composed && positional(edit) {
+            return Err(COMPOSED_POSITIONS.to_string());
+        }
         match &edit.patch {
             Some(patch) => self.apply_patch(patch, entries),
             None => self.apply(edit, timestamp),
@@ -1956,6 +1961,74 @@ mod tests {
             "without a commit the same row still drops position 0"
         );
         assert_eq!(walk.skipped_edits, 0);
+    }
+
+    /// The rule lives in `apply_edit`, because that is the entry point the write
+    /// path proves a planned row through. A composed walk refuses a positional
+    /// change list there and leaves the view alone; the same row still applies
+    /// where no commit has composed the record.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn apply_edit_refuses_a_positional_row_once_the_view_is_composed() {
+        let positional: ContextEditEntry = serde_json::from_value(serde_json::json!({
+            "by": "agent",
+            "changes": [{"op": "drop", "at": [0, 1]}],
+            "effect": {
+                "kind": "drop",
+                "turns": [1, 1],
+                "widened": false,
+                "tokensBefore": 1,
+                "tokensAfter": 0,
+                "anchorKind": "position",
+            },
+        }))
+        .expect("a positional change list");
+
+        let composed = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+            user_row("u2", "u1", "m2"),
+            user_row("s0", "u0", "condensed"),
+            patch_row(
+                "e1",
+                "u2",
+                &serde_json::json!({"hide": ["u1"], "place": [{"id": "s0", "after": "u0"}]}),
+            ),
+        ];
+        let entries = parse_session_entries(&composed.join(
+            "
+",
+        ));
+        let mut walk = walk_history(&entries, Some("e1"));
+        assert_eq!(texts(&walk.messages()), vec!["m0", "condensed", "m2"]);
+        let before = walk.entries.len();
+        let refused = walk
+            .apply_edit(&positional, &entries, 0)
+            .expect_err("the write path must refuse what replay refuses");
+        assert!(refused.contains("no longer expresses"), "{refused}");
+        assert_eq!(
+            texts(&walk.messages()),
+            vec!["m0", "condensed", "m2"],
+            "a refused row moves nothing"
+        );
+        assert_eq!(walk.entries.len(), before);
+
+        let plain = [
+            header(),
+            user_row("u0", "", "m0"),
+            user_row("u1", "u0", "m1"),
+        ];
+        let entries = parse_session_entries(&plain.join(
+            "
+",
+        ));
+        let mut walk = walk_history(&entries, Some("u1"));
+        let applied = walk
+            .apply_edit(&positional, &entries, 0)
+            .expect("without a commit the row still drops by position");
+        assert_eq!(applied.touched.len(), 1);
+        assert_eq!(texts(&walk.messages()), vec!["m1"]);
     }
 
     #[pa_test_scratch::pa_test]
