@@ -8,6 +8,17 @@ use super::{
 
 impl SessionManager {
     pub(crate) fn append_entry(&mut self, entry: FileEntry) -> std::io::Result<String> {
+        self.append_entry_with(entry, true)
+    }
+
+    /// Append one row, choosing whether it becomes the active leaf. A row a
+    /// commit imports is written beside the branch, not onto it: the commit that
+    /// names it is the revision the branch lands on.
+    pub(crate) fn append_entry_with(
+        &mut self,
+        entry: FileEntry,
+        advance_leaf: bool,
+    ) -> std::io::Result<String> {
         let mut entry = entry;
         self.persist_entry(&mut entry)?;
         if let Some(id) = entry.id().filter(|id| self.by_id.contains_key(*id)) {
@@ -19,11 +30,13 @@ impl SessionManager {
         self.push_composed_own(&owned);
         let entry = self.file_entries[index].clone();
         if let Some(window) = &mut self.window {
-            window.append_entry(entry.clone());
+            window.append_entry_with(entry.clone(), advance_leaf);
         }
         if let Some(id) = entry.id().map(str::to_string) {
             self.by_id.insert(id.clone(), index);
-            self.leaf_id = Some(id);
+            if advance_leaf {
+                self.leaf_id = Some(id);
+            }
         }
         Ok(entry.id().unwrap_or_default().to_owned())
     }
@@ -203,6 +216,23 @@ impl SessionManager {
             base,
         })?;
         Ok(id)
+    }
+
+    /// Append one message row as a child of `parent` and keep the active leaf
+    /// where it is. The row is content a later `context_edit` commit imports, so
+    /// the branch must not move onto it before that commit lands.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error when the durable append fails.
+    pub fn append_placed_message(
+        &mut self,
+        message: AgentMessage,
+        parent: Option<&str>,
+    ) -> std::io::Result<String> {
+        let mut base = self.next_base()?;
+        base.parent_id = parent.map(str::to_owned);
+        self.append_entry_with(FileEntry::Message { message, base }, false)
     }
 
     /// Append one model-authored `context_edit` row as a child of the leaf.

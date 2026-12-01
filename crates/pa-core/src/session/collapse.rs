@@ -23,7 +23,13 @@ use super::region::{bad_selector, newest_addressable, select_for_edit, summary_p
 
 /// One planned write: the row to append, what it does, and the effect it claims.
 pub struct Plan {
+    /// The v3/v4 change-list form of the same edit. A log older than v4 can hold
+    /// only this one, and so can an edit whose region names a row that has no id
+    /// to point at.
     pub entry: ContextEditEntry,
+    /// The composition form: hide named rows, place a message row that already
+    /// exists, append notes. `None` when the region cannot be named by id.
+    pub commit: Option<PatchPlan>,
     /// `replaced`, `dropped`, or `appended`.
     pub action: &'static str,
     /// Pre-edit turn bounds after widening, one pair per edited span.
@@ -33,6 +39,27 @@ pub struct Plan {
     /// The planned span grew beyond the named region: to whole turns, or to
     /// keep a tool call with its result.
     pub widened: bool,
+}
+
+/// The composition one edit commit records. Every member names a row id: the
+/// committed rows are the content, and this plan only wires them into the view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchPlan {
+    pub hide: Vec<String>,
+    /// Replacement and inserted rows to append before the commit, with the row
+    /// each derives from and the view entry each lands after.
+    pub place: Vec<PlacedMessage>,
+    pub notes: Vec<String>,
+}
+
+/// One message row the edit needs in the log before its commit can name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedMessage {
+    pub text: String,
+    /// The row this message derives from; `None` starts a root branch.
+    pub parent: Option<String>,
+    /// The view entry this message lands after; `None` lands at the view start.
+    pub after: Option<String>,
 }
 
 /// A half-open run of live-view positions.
@@ -125,23 +152,31 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
         "replaced"
     };
     let bounds = turn_bounds(&turns, span);
+    let kind = if text.is_empty() {
+        ContextEditKind::Drop
+    } else {
+        ContextEditKind::Collapse
+    };
+    let effect = ContextEditNote {
+        kind,
+        turns: vec![bounds.0, bounds.1],
+        widened: span != named,
+        tokens_before: before,
+        tokens_after: after,
+        anchor_kind,
+    };
     Ok(Plan {
+        commit: patch_plan(walk, &drop_positions, text).map(|place| {
+            let mut commit = place;
+            commit.notes = Vec::new();
+            commit
+        }),
         entry: ContextEditEntry {
             by: "agent".to_string(),
             changes,
+            patch: None,
             note: None,
-            effect: Some(ContextEditNote {
-                kind: if text.is_empty() {
-                    ContextEditKind::Drop
-                } else {
-                    ContextEditKind::Collapse
-                },
-                turns: vec![bounds.0, bounds.1],
-                widened: span != named,
-                tokens_before: before,
-                tokens_after: after,
-                anchor_kind,
-            }),
+            effect: Some(effect),
         },
         action,
         turns: vec![[bounds.0, bounds.1]],
@@ -150,9 +185,46 @@ pub fn plan(walk: &HistoryWalk, entries: &[FileEntry], selector: &Value) -> Resu
     })
 }
 
+/// The id-only form of the same edit: the rows that leave, and the message row
+/// that takes their place. `None` when a row it must name has no id, which only
+/// a v3/v4 change list can address.
+fn patch_plan(walk: &HistoryWalk, drop_positions: &[usize], text: &str) -> Option<PatchPlan> {
+    let hide = drop_positions
+        .iter()
+        .map(|position| walk.entries[*position].id.clone())
+        .collect::<Option<Vec<String>>>()?;
+    if text.is_empty() {
+        return Some(PatchPlan {
+            hide,
+            place: Vec::new(),
+            notes: Vec::new(),
+        });
+    }
+    let start = *drop_positions.first()?;
+    let after = match insertion_anchor(walk, start) {
+        ContextAnchor::EntryId(id) => Some(id),
+        ContextAnchor::Start => None,
+        ContextAnchor::Position(_) => return None,
+    };
+    Some(PatchPlan {
+        hide,
+        place: vec![PlacedMessage {
+            text: text.to_string(),
+            parent: after.clone(),
+            after,
+        }],
+        notes: Vec::new(),
+    })
+}
+
 fn note_plan(text: &str) -> Plan {
     let tokens = text_tokens(text);
     Plan {
+        commit: Some(PatchPlan {
+            hide: Vec::new(),
+            place: Vec::new(),
+            notes: vec![text.to_string()],
+        }),
         entry: ContextEditEntry {
             by: "agent".to_string(),
             changes: vec![ContextChange::Insert {
@@ -160,6 +232,7 @@ fn note_plan(text: &str) -> Plan {
                 role: ContextRole::Notes,
                 after: ContextAnchor::Position(-1),
             }],
+            patch: None,
             note: None,
             effect: Some(ContextEditNote {
                 kind: ContextEditKind::Note,

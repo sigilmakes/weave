@@ -782,6 +782,168 @@ impl pa_agent::types::AgentTool for EngineEditTool {
     }
 }
 
+/// An edit inside a real run adopts the exchange it was committed inside: the
+/// assistant row carrying the call stays one row with one id, the commit row is
+/// the revision the result derives from, and the next request carries each once.
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn an_in_flight_tool_exchange_is_adopted_by_reference() {
+    let model = pa_agent::types::Model {
+        id: "m".into(),
+        name: "m".into(),
+        api: "test".into(),
+        provider: "test".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        cost: pa_agent::types::UsageCost::default(),
+        context_window: 100_000,
+        max_tokens: 100,
+        input: Vec::new(),
+        max_tokens_explicit: false,
+    };
+    let provider = Arc::new(ScriptedProvider::new(model.clone()));
+    provider.push_text_turn("first");
+    provider.push_tool_call_turn(
+        None,
+        vec![("call-1", "history_edit", serde_json::json!({}))],
+    );
+    provider.push_text_turn("second");
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let receipt = Arc::new(std::sync::Mutex::new(None));
+    let engine = create_session(SessionEngineConfig {
+        on_late_sent_agent_message: None,
+        context_startup_boundary: crate::session_engine::ContextStartupBoundary::Current,
+        context_startup_admitted_input_ids: Vec::new(),
+        on_initial_context_selection: None,
+        ollama_cloud: None,
+        semantic_edges: None,
+        cron_store: None,
+        queued_steering_probe: None,
+        should_stop_after_turn: None,
+        image_model_router: None,
+        steering_mode: None,
+        follow_up_mode: None,
+        cwd: cwd.clone(),
+        agent_dir: tmp.path().join("agent"),
+        mcp_manager: None,
+        model: Some(model.clone()),
+        thinking_level: None,
+        stream_fn: Some(provider.stream_fn()),
+        tools: vec![Arc::new(EngineEditTool {
+            requests: Arc::clone(&slot),
+            receipt: Arc::clone(&receipt),
+            selector: serde_json::json!({"turn": 1}),
+        })],
+        custom_system_prompt: None,
+        prompt_guidelines: vec![],
+        generic_mcp_servers: vec![],
+        allow_recursion: None,
+        session_manager: None,
+        extra_host_handlers: None,
+        conversation_log_path: None,
+        additional_skill_paths: vec![],
+        additional_prompt_paths: vec![],
+        extra_builtin_skill_overrides: vec![],
+        rlm_subagent_host: None,
+        rlm_usage_store: None,
+        progress_note_emit: None,
+        rlm_depth: None,
+        daemonless: true,
+        model_info: None,
+        on_background_work_settled: None,
+        prewarm_ipython_kernel: None,
+        queued_goal_context_purge: None,
+    })
+    .await
+    .unwrap();
+    *slot.lock().unwrap() = Some(Arc::clone(&engine.turn_boundary));
+
+    engine
+        .prompt("the turn that leaves", PromptOptions::default())
+        .await
+        .unwrap();
+    engine.session.agent().wait_for_idle().await;
+    engine
+        .prompt("serving the edit", PromptOptions::default())
+        .await
+        .unwrap();
+    engine.session.agent().wait_for_idle().await;
+
+    let written = receipt.lock().unwrap().clone().expect("the edit ran");
+    assert_eq!(written["ok"], true, "{written}");
+    let commit = written["commit"]
+        .as_str()
+        .expect("the commit row")
+        .to_string();
+    let entries = engine.session.entries().await;
+    let calls: Vec<&pa_types::session::FileEntry> = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                pa_types::session::FileEntry::Message {
+                    message: pa_types::session::AgentMessage::Assistant(assistant),
+                    ..
+                } if assistant.content.iter().any(|block| matches!(
+                    block,
+                    pa_types::ai::AssistantContentBlock::ToolCall(call) if call.id == "call-1"
+                ))
+            )
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "the call row is written once");
+    let results: Vec<&pa_types::session::FileEntry> = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                pa_types::session::FileEntry::Message {
+                    message: pa_types::session::AgentMessage::ToolResult(result),
+                    ..
+                } if result.tool_call_id == "call-1"
+            )
+        })
+        .collect();
+    assert_eq!(results.len(), 1, "the result is written once");
+    assert_eq!(
+        results[0].parent_id(),
+        Some(commit.as_str()),
+        "the result derives from the revision the edit landed as"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.id() == Some(commit.as_str())
+                && matches!(entry, pa_types::session::FileEntry::ContextEdit { .. })),
+        "the commit row is the parent"
+    );
+
+    let calls = provider.calls();
+    let last = calls.last().expect("the request after the edit");
+    let assistant_calls = last
+        .messages
+        .iter()
+        .filter(|message| match message {
+            pa_agent::types::Message::Assistant(assistant) => {
+                assistant.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        pa_agent::types::AssistantContent::ToolCall(call) if call.id == "call-1"
+                    )
+                })
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        assistant_calls, 1,
+        "the exchange is adopted, not duplicated"
+    );
+}
+
 /// An edit inside a real run: the request after it must lack the dropped turn,
 /// and `history.status` must report the usage the provider returned for it.
 #[tokio::test]

@@ -536,14 +536,58 @@ impl<'de> Deserialize<'de> for ContextChange {
     }
 }
 
-/// `type: "context_edit"`: model-authored substitution at this point in the
-/// tree. Child of the leaf, like a compaction entry; branch-local and a fork
-/// point.
+/// One recorded row a `context_edit` imports into the view, and where it lands.
+/// `after` names the view entry it follows; absent means the start of the view.
+///
+/// A placement names a row that already exists in the log, never text: the
+/// commit that records the composition points at the content, so every reader
+/// of the log finds the content itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPlacement {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// The composition one `context_edit` commit records: the recorded rows it
+/// takes out of the view, the recorded rows it imports and where, and the
+/// harness notes it appends.
+///
+/// `parent_id` stays the derivation edge; this payload is the composition edge.
+/// A row an older build writes carries [`ContextEditEntry::changes`] instead,
+/// and both replay: a patch is resolved against the view as it stands, and the
+/// whole patch applies or none of it does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextEditPatch {
+    /// Record ids this commit takes out of the view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hide: Vec<String>,
+    /// Record rows this commit imports into the view, in placement order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub place: Vec<ContextPlacement>,
+    /// Harness bookkeeping appended at the end of the view. Never sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// `type: "context_edit"`: the commit that composes one revision of the view.
+/// Child of the leaf it was planned against; the row is the new leaf, so the
+/// next append derives from this revision. Branch-local and a fork point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextEditEntry {
     pub by: String,
+    /// The v3/v4 change list. A patch commit carries none: its content is a row
+    /// of its own, named by `patch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<ContextChange>,
+    /// The composition this commit records. A reader that does not model it
+    /// still applies the changes, and a writer only emits it where the log's
+    /// format can hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<ContextEditPatch>,
     /// A free-form note an older writer attached. A reader that does not model
     /// it still applies the changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1397,6 +1441,77 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_commit_round_trips_and_omits_an_empty_change_list() {
+        let json = r#"{"type":"context_edit","id":"c3","parentId":"c2","timestamp":"2026-11-30T10:00:09.220Z","by":"agent","patch":{"hide":["c4","c5","c6","c7"],"place":[{"id":"c8","after":"c2"},{"id":"c9"}],"notes":["STATE: reading native.rs:417"]},"effect":{"kind":"collapse","turns":[3,6],"widened":false,"tokensBefore":4182,"tokensAfter":310,"anchorKind":"ids"}}"#;
+        assert_roundtrips(json);
+        let FileEntry::ContextEdit { payload, base } = entry(json) else {
+            panic!("expected a context edit entry");
+        };
+        assert_eq!(base.id.as_deref(), Some("c3"));
+        assert_eq!(base.parent_id.as_deref(), Some("c2"));
+        assert!(payload.changes.is_empty(), "a patch carries no change list");
+        let patch = payload.patch.expect("the composition it recorded");
+        assert_eq!(patch.hide, vec!["c4", "c5", "c6", "c7"]);
+        assert_eq!(
+            patch.place,
+            vec![
+                ContextPlacement {
+                    id: "c8".to_string(),
+                    after: Some("c2".to_string()),
+                },
+                ContextPlacement {
+                    id: "c9".to_string(),
+                    after: None,
+                },
+            ]
+        );
+        assert_eq!(patch.notes, vec!["STATE: reading native.rs:417"]);
+        let out = serde_json::to_string(&entry(json)).unwrap();
+        assert!(!out.contains("changes"), "{out}");
+    }
+
+    #[test]
+    fn an_older_edit_row_has_no_patch_and_an_empty_patch_writes_nothing() {
+        let old = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[{"op":"drop","at":[1,3]}]}"#;
+        let FileEntry::ContextEdit { payload, .. } = entry(old) else {
+            panic!("expected a context edit entry");
+        };
+        assert_eq!(payload.patch, None);
+
+        let empty = ContextEditEntry {
+            by: "agent".to_string(),
+            changes: Vec::new(),
+            patch: Some(ContextEditPatch::default()),
+            note: None,
+            effect: None,
+        };
+        let wire = serde_json::to_value(FileEntry::ContextEdit {
+            payload: empty.clone(),
+            base: EntryBase {
+                id: Some("e2".to_string()),
+                parent_id: None,
+                timestamp: Some("2026-11-29T00:00:00Z".to_string()),
+                rest: JsonMap::new(),
+            },
+        })
+        .unwrap();
+        assert!(wire.get("changes").is_none(), "{wire}");
+        assert_eq!(wire["patch"], serde_json::json!({}));
+        assert_eq!(
+            serde_json::from_value::<FileEntry>(wire).unwrap(),
+            FileEntry::ContextEdit {
+                payload: empty,
+                base: EntryBase {
+                    id: Some("e2".to_string()),
+                    parent_id: None,
+                    timestamp: Some("2026-11-29T00:00:00Z".to_string()),
+                    rest: JsonMap::new(),
+                },
+            }
+        );
+    }
+
+    #[test]
     fn edit_effect_is_additive_and_omitted_when_absent() {
         let without = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[]}"#;
         let FileEntry::ContextEdit { payload, .. } = entry(without) else {
@@ -1407,7 +1522,11 @@ mod tests {
         let out = serde_json::to_string(&entry(without)).unwrap();
         assert!(!out.contains("note"), "{out}");
         assert!(!out.contains("effect"), "{out}");
-        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","changes":[],"effect":{"kind":"collapse","turns":[12,19],"widened":true,"tokensBefore":4182,"tokensAfter":310,"anchorKind":"ids"}}"#;
+        assert!(
+            !out.contains("changes"),
+            "an empty change list is not written back: {out}"
+        );
+        let with = r#"{"type":"context_edit","id":"e1","parentId":null,"timestamp":"2026-11-29T00:00:00Z","by":"agent","effect":{"kind":"collapse","turns":[12,19],"widened":true,"tokensBefore":4182,"tokensAfter":310,"anchorKind":"ids"}}"#;
         let FileEntry::ContextEdit { payload, .. } = entry(with) else {
             panic!("expected a context edit entry");
         };
