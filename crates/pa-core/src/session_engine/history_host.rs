@@ -236,7 +236,7 @@ async fn edit(
             .filter(|_| head.version >= crate::session::CURRENT_SESSION_VERSION);
         let mut pending: Vec<FileEntry> = Vec::new();
         let entry = if let Some(commit) = &commit {
-            committed_entry(commit, timestamp, &mut pending, &plan)
+            committed_entry(commit, timestamp, head.leaf.as_deref(), &mut pending, &plan)
         } else {
             let mut entry = plan.entry.clone();
             if head.version < 4 {
@@ -278,11 +278,18 @@ async fn edit(
         {
             let mut session = runtime.session.lock().await;
             if record_head(&session) == head {
+                // A placed row hangs off the pre-edit leaf, not off the anchor the
+                // patch composes it after: the derivation path stays the record's
+                // own order, so a log that lost the commit between the row and the
+                // commit still opens on the whole pre-edit context. Each further
+                // row of the same edit continues that chain.
                 let mut placed_ids = Vec::new();
+                let mut parent = head.leaf.clone();
                 for placed in commit.iter().flat_map(|commit| commit.place.iter()) {
                     let message = replacement_message(&placed.text, timestamp);
-                    placed_ids
-                        .push(session.append_placed_message(message, placed.parent.as_deref())?);
+                    let id = session.append_placed_message(message, parent.as_deref())?;
+                    parent = Some(id.clone());
+                    placed_ids.push(id);
                 }
                 let row = match &entry.patch {
                     Some(patch) if !placed_ids.is_empty() => {
@@ -340,9 +347,11 @@ async fn edit(
 fn committed_entry(
     commit: &collapse::PatchPlan,
     timestamp: u64,
+    leaf: Option<&str>,
     pending: &mut Vec<FileEntry>,
     plan: &collapse::Plan,
 ) -> pa_types::session::ContextEditEntry {
+    let mut parent = leaf.map(str::to_owned);
     let place: Vec<pa_types::session::ContextPlacement> = commit
         .place
         .iter()
@@ -353,11 +362,12 @@ fn committed_entry(
                 message: replacement_message(&placed.text, timestamp),
                 base: pa_types::session::EntryBase {
                     id: Some(id.clone()),
-                    parent_id: placed.parent.clone(),
+                    parent_id: parent.clone(),
                     timestamp: Some(crate::session::manager::format_iso_now()),
                     rest: pa_types::JsonMap::new(),
                 },
             });
+            parent = Some(id.clone());
             pa_types::session::ContextPlacement {
                 id,
                 after: placed.after.clone(),
@@ -838,7 +848,12 @@ mod tests {
     async fn an_edit_commits_the_replacement_as_a_message_row_and_ids_for_the_rest() {
         let (dir, session, file) = padded_session(8);
         let session_dir = dir.path().join("session");
-        let (requests, handlers, _session, _tmp) = registered(session);
+        let (requests, handlers, session_before, _tmp) = registered(session);
+        let leaf_before = session_before
+            .lock()
+            .await
+            .get_leaf_id()
+            .map(str::to_string);
         let written = handler(&handlers, "history.edit")(payload(json!({
             "selector": {"turn": 2, "text": "tiny"},
         })))
@@ -880,8 +895,14 @@ mod tests {
         };
         assert_eq!(user.content.text(), "tiny");
         assert_eq!(
+            placed_base.parent_id, leaf_before,
+            "the row derives from the leaf the edit started from, not from the \
+             anchor it lands after: a log that lost the commit still opens on \
+             the pre-edit context"
+        );
+        assert_ne!(
             placed_base.parent_id, placed.after,
-            "the row derives from the anchor the commit places it after"
+            "the anchor is a composition fact, not the row's parent"
         );
         assert_eq!(
             session.get_leaf_id(),

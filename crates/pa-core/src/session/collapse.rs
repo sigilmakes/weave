@@ -46,8 +46,8 @@ pub struct Plan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PatchPlan {
     pub hide: Vec<String>,
-    /// Replacement and inserted rows to append before the commit, with the row
-    /// each derives from and the view entry each lands after.
+    /// Replacement and inserted rows to append before the commit, with the view
+    /// entry each lands after.
     pub place: Vec<PlacedMessage>,
     pub notes: Vec<String>,
 }
@@ -56,9 +56,9 @@ pub struct PatchPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacedMessage {
     pub text: String,
-    /// The row this message derives from; `None` starts a root branch.
-    pub parent: Option<String>,
     /// The view entry this message lands after; `None` lands at the view start.
+    /// Composition alone: the row derives from the leaf the edit started from,
+    /// so a log without the commit still opens on the pre-edit context.
     pub after: Option<String>,
 }
 
@@ -210,7 +210,6 @@ fn patch_plan(walk: &HistoryWalk, drop_positions: &[usize], text: &str) -> Optio
         hide,
         place: vec![PlacedMessage {
             text: text.to_string(),
-            parent: after.clone(),
             after,
         }],
         notes: Vec::new(),

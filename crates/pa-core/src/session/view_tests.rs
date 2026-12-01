@@ -643,6 +643,50 @@ fn the_live_estimate_agrees_with_the_request_after_a_tool_pair_repair() {
     );
 }
 
+/// An edit writes the row it imports before the commit that names it. A log
+/// that stopped between the two still opens on the whole pre-edit context: the
+/// imported row hangs off the leaf the edit started from, so its derivation
+/// path is the record's own order plus that row, never a branch cut at the
+/// anchor the patch composes it after.
+#[test]
+fn a_tail_that_lost_its_commit_keeps_the_pre_edit_context() {
+    let entries = vec![
+        user("u0", None, "m0"),
+        user("u1", Some("u0"), "m1"),
+        user("u2", Some("u1"), "m2"),
+        user("c8", Some("u2"), "summary"),
+    ];
+    let walk = crate::session::walk_history(&entries, Some("c8"));
+    assert_eq!(
+        walk.entries
+            .iter()
+            .map(|entry| entry.id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["u0", "u1", "u2", "c8"],
+        "the reopen reads the record's path, not the anchor"
+    );
+
+    let mut committed = entries;
+    committed.push(commit(
+        "e1",
+        "u2",
+        ContextEditPatch {
+            hide: vec!["u1".to_string()],
+            place: vec![ContextPlacement {
+                id: "c8".to_string(),
+                after: Some("u0".to_string()),
+            }],
+            notes: Vec::new(),
+        },
+    ));
+    let view = from_log(&rows(committed), Some("e1"), &[]);
+    assert_eq!(
+        ids(&view),
+        vec!["u0", "c8", "u2"],
+        "the commit's composition wins once it lands"
+    );
+}
+
 /// A commit's imported row is in the view at its composed position, and the
 /// rows it hides are recorded as dropped by the commit that hid them.
 #[test]
