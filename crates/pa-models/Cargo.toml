@@ -6,8 +6,8 @@ license.workspace = true
 description = "Live model catalog: fetch, no-cold-start chain, transport pinning, Prime Inference."
 
 [dependencies]
-pa-ai = { path = "../pa-ai", version = "0.2.0" }
-pa-types = { path = "../pa-types", version = "0.2.0" }
+pa-ai = { path = "../pa-ai", version = "0.2.1" }
+pa-types = { path = "../pa-types", version = "0.2.1" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -22,7 +22,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 [dev-dependencies]
-pa-test-scratch = { path = "../pa-test-scratch", version = "0.2.0" }
+pa-test-scratch = { path = "../pa-test-scratch", version = "0.2.1" }
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

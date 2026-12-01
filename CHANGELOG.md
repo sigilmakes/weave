@@ -3,6 +3,15 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.2.1] - 2026-12-01
+
+- A file-backed provider fact may now declare `catalog = function(ctx)`, a plugin callback that maps provider data into model definitions. Weave owns the rest: it makes the request, injects the credential or the fact's declared headers, pins the origin, bounds the call to fifteen seconds, gates it on freshness, validates the reply, and keeps the last good snapshot, so a failed refresh leaves the previous models in place and never fails a session. See `docs/lua-provider-facts.md` and `docs/lua-plugins.md`.
+- A provider with a `catalog` callback is not a discovery source: `protocol` stays transport-only and no derived `/v1/models` refresh is built for it. Its cached models merge into the fact provider with the fact's defaults, and models the fact lists explicitly keep the last word. A fact whose id collides with a builtin keeps the builtin discovery path.
+- The harness system prompt now matches the tool surface it describes: `rlm.spawn`'s `context`, `collect`'s answer text, the history, subagent, and compaction contracts, the append-only log rule beside the transcript path, the receiver selectors `send` accepts, the kernel interpreter for package installs, and `attach_image`'s failure mode. Skill and plugin references are corrected to the replies the host actually sends.
+- The surface guard now compares every documented Python signature and dataclass field with the runtime source, and every accepted history selector and result key with the host, and it scans every prompt layer for dynamic-only content, so documentation drift fails a test instead of shipping.
+- `history.status` adds an additive `skipped_edits` count: an edit whose anchors no longer resolve is skipped on replay, so the reply now reports how many were skipped rather than letting the view silently revert.
+- No session-format change: a log written by 0.2.0 opens without repair or rewrite.
+
 ## [0.2.0] - 2026-11-30
 
 - Lua plugins can now register a provider fact without a fixed model list: the model registry discovers the provider's models from its OpenAI-compatible `/v1/models` endpoint, and chat runs through the native completions transport.
