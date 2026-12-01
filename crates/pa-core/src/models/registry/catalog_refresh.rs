@@ -7,7 +7,7 @@ use pa_types::model_refresh::{
     ModelRefreshStatus,
 };
 
-use super::catalog_sources::{plugin_catalog_request, plugin_catalog_scope};
+use super::catalog_sources::{is_builtin_provider, plugin_catalog_request, plugin_catalog_scope};
 use super::{now_millis, ModelRegistry};
 use crate::models::private_auth::is_offline_mode_enabled;
 
@@ -69,7 +69,10 @@ impl ModelRegistry {
     /// logs; it never fails the refresh or the session.
     async fn refresh_plugin_catalogs(&mut self, policy: RefreshPolicy, sources: Option<&[String]>) {
         for fact in &self.provider_facts {
+            // A fact that collides with a builtin never materializes; the merge
+            // reports the collision and the builtin keeps its own discovery.
             if fact.catalog.is_none()
+                || is_builtin_provider(&fact.name)
                 || !sources.is_none_or(|selected| selected.iter().any(|id| id == &fact.name))
             {
                 continue;

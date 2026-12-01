@@ -400,13 +400,17 @@ fn account_id(token: &str) -> Option<String> {
 }
 
 impl ModelRegistry {
-    /// A provider fact that declares a catalog callback owns its model list. Its
-    /// `protocol` still names the wire transport, but it never selects a
-    /// `CatalogFormat` discovery source.
+    /// A materialized provider fact that declares a catalog callback owns its
+    /// model list. Its `protocol` still names the wire transport, but it never
+    /// selects a `CatalogFormat` discovery source. A fact named after a builtin
+    /// is rejected by `merge_provider_facts`, so it must not suppress the
+    /// builtin's own discovery.
     fn has_plugin_catalog(&self, provider: &str) -> bool {
-        self.provider_facts
-            .iter()
-            .any(|fact| fact.name == provider && fact.catalog.is_some())
+        !is_builtin_provider(provider)
+            && self
+                .provider_facts
+                .iter()
+                .any(|fact| fact.name == provider && fact.catalog.is_some())
     }
 
     /// Fold the session-free plugin facts into the models.json result. Facts

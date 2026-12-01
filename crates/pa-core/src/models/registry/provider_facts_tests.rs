@@ -335,3 +335,33 @@ fn a_declared_credential_header_overrides_the_generated_one() {
     );
     assert!(!headers.contains_key("authorization"));
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_builtin_colliding_catalog_fact_keeps_the_builtin_discovery_source() {
+    let dir = agent_dir(
+        r#"return {providers = {
+          {name = "openai", url = "http://127.0.0.1:8090/v1", protocol = "openai",
+           auth = "none", catalog = function(ctx) return {models = {}} end}
+        }}"#,
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers": {"openai": {"apiKey": "fixture-models-json-key", "headers": {}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut registry = ModelRegistry::create_for_agent_dir(auth(), dir.path());
+    let error = registry
+        .get_error()
+        .expect("the collision is reported instead of silently applied");
+    assert!(
+        error.contains("collides with a builtin provider id"),
+        "{error}"
+    );
+    let (_custom, inputs) = registry.prepare_catalog(true);
+    assert!(
+        inputs.sources.iter().any(|source| source.id == "openai"),
+        "the builtin keeps its CatalogFormat discovery source"
+    );
+}
