@@ -133,6 +133,9 @@ pub struct Row {
     /// request carries, or the seam where an applied `context_edit` commit
     /// changed the view. `None` for a row the view does not reach, so a reader
     /// can draw the composition as the spine and everything else below it.
+    /// Absent in a row a daemon that predates the spine wrote, which reads as
+    /// `None`.
+    #[serde(default)]
     pub view_position: Option<u32>,
     /// Set when an edit replaced this row's text; the new text is the live
     /// entry at `place`'s position.
@@ -322,4 +325,59 @@ pub struct ForkMark {
     pub first_kept_entry: Option<String>,
     /// False when the parent hop could not be resolved.
     pub resolved: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{AgentMessage, EntryBase};
+    use serde_json::Map;
+
+    fn row(view_position: Option<u32>) -> Row {
+        Row {
+            index: 0,
+            entry: FileEntry::Message {
+                message: AgentMessage::User(crate::ai::UserMessage {
+                    content: crate::ai::UserContent::Text("hi".to_string()),
+                    timestamp: 0,
+                    rest: Map::default(),
+                }),
+                base: EntryBase {
+                    id: Some("u1".to_string()),
+                    parent_id: None,
+                    timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+                    rest: Map::default(),
+                },
+            },
+            origin: Origin::Owned,
+            depth: 0,
+            children: 0,
+            label: None,
+            place: Place::InView { position: 0 },
+            view_position,
+            replaced_by: None,
+            effect: None,
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_view_position_reads_as_the_derivation_tree() {
+        let projected = serde_json::to_value(row(Some(7))).expect("encode a projected row");
+        let mut older = projected.clone();
+        older
+            .as_object_mut()
+            .expect("a row object")
+            .remove("viewPosition")
+            .expect("the field the spine added");
+
+        assert_eq!(
+            serde_json::from_value::<Row>(older).expect("an older daemon's row"),
+            row(None),
+            "a reader that predates the spine sees a row with no projection"
+        );
+        assert_eq!(
+            serde_json::from_value::<Row>(projected).expect("round trip"),
+            row(Some(7))
+        );
+    }
 }
