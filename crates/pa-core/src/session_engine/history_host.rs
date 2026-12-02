@@ -1,19 +1,19 @@
-//! The `history.*` host bridge: three calls over the live view — how full the
-//! request is, the exact text of one region or the rows a query matches, and
-//! one write.
+//! The `history.*` host bridge: how full the live view is, the exact text of
+//! one view region or one recorded row, the rows a record or view search
+//! matches, and one write.
 
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
-use crate::session::{collapse, region, walk_history, HistoryWalk};
+use crate::session::{collapse, record, region, walk_history, HistoryWalk};
 use pa_types::session::FileEntry;
 
 use super::turn_boundary::{TurnBoundaryRequests, TurnBoundaryRuntime};
 
-/// Register `history.status`, `history.read`, and `history.edit` against a
-/// turn-boundary runtime.
+/// Register `history.status`, `history.read`, `history.search`, and
+/// `history.edit` against a turn-boundary runtime.
 pub fn register_history_handlers(
     requests: &Arc<TurnBoundaryRequests>,
     handlers: &mut HostRequestHandlers,
@@ -54,8 +54,26 @@ pub fn register_history_handlers(
                 let runtime = bound_runtime(&weak)?;
                 let state = load(&runtime).await?;
                 let selector = selector_of(&payload.data);
+                if selector.get("entry").is_some() {
+                    return Ok(record::read_entry(&state.entries, &selector)
+                        .unwrap_or_else(|refusal| refusal.value("read", &selector)));
+                }
                 Ok(region::read(&state.walk, &state.entries, &selector)
                     .unwrap_or_else(|refusal| refusal.value("read", &selector)))
+            })
+        }),
+    );
+    let weak = Arc::downgrade(requests);
+    handlers.register(
+        "history.search",
+        host_handler(move |payload| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let runtime = bound_runtime(&weak)?;
+                let state = load(&runtime).await?;
+                let selector = selector_of(&payload.data);
+                Ok(record::search(&state.entries, &state.walk, &selector)
+                    .unwrap_or_else(|refusal| refusal.value("search", &selector)))
             })
         }),
     );
@@ -1480,7 +1498,7 @@ mod tests {
 
     #[tokio::test]
     #[pa_test_scratch::pa_test]
-    async fn a_query_answers_with_matching_rows_and_never_writes() {
+    async fn a_search_answers_with_record_matches_and_never_writes() {
         let (_dir, session, file) = session_with_texts(&[
             "first llama-swap run".to_string(),
             "second".to_string(),
@@ -1488,13 +1506,15 @@ mod tests {
         ]);
         let before = std::fs::read(&file).unwrap();
         let (requests, handlers, _session, _tmp) = registered(session);
-        let read = handler(&handlers, "history.read");
-        let found = read(payload(json!({"selector": {"query": "llama-swap"}})))
+        let search = handler(&handlers, "history.search");
+        let found = search(payload(json!({"selector": {"query": "llama-swap"}})))
             .await
             .unwrap();
         assert_eq!(found["ok"], true);
         assert_eq!(found["count"], 2);
         assert_eq!(found["truncated"], false);
+        assert!(!found["matches"][0]["entry"].as_str().unwrap().is_empty());
+        assert_eq!(found["matches"][0]["place"], "in_view");
         assert_eq!(found["matches"][0]["turn"], 1);
         assert_eq!(found["matches"][1]["turn"], 3);
         assert!(found["matches"][0]["preview"]
@@ -1512,10 +1532,19 @@ mod tests {
         })))
         .await
         .unwrap();
-        let noted = read(payload(json!({"selector": {"query": "llama-swap"}})))
+        let noted = search(payload(json!({"selector": {"query": "llama-swap"}})))
             .await
             .unwrap();
-        assert_eq!(noted["count"], 2, "a note is not a row the request carries");
+        assert_eq!(noted["count"], 3, "the note is recorded text");
+        assert_eq!(noted["matches"][2]["place"], "not_sent");
+
+        let read = handler(&handlers, "history.read");
+        let owner = found["matches"][0]["entry"].as_str().unwrap().to_string();
+        let entry = read(payload(json!({"selector": {"entry": owner}})))
+            .await
+            .unwrap();
+        assert_eq!(entry["ok"], true);
+        assert_eq!(entry["text"], "first llama-swap run");
 
         let denied = handler(&handlers, "history.edit")(payload(json!({
             "selector": {"query": "x"},
@@ -1526,11 +1555,12 @@ mod tests {
         assert_eq!(denied["error"]["kind"], "bad-selector");
         assert_eq!(denied["error"]["method"], "edit");
 
-        let empty = read(payload(json!({"selector": {"query": "  "}})))
+        let empty = search(payload(json!({"selector": {"query": "  "}})))
             .await
             .unwrap();
         assert_eq!(empty["ok"], false);
         assert_eq!(empty["error"]["kind"], "bad-selector");
+        assert_eq!(empty["error"]["method"], "search");
         assert_eq!(empty["error"]["selector"], json!({"query": "  "}));
         assert_eq!(
             empty["error"]["message"],
@@ -1541,8 +1571,47 @@ mod tests {
         assert_eq!(
             edit_rows(&*runtime.session.lock().await),
             1,
-            "only the note is a row; the search and the refusal wrote nothing"
+            "only the note is a row; the searches, the read and the refusal wrote nothing"
         );
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_collapsed_row_is_searchable_and_readable_through_the_host() {
+        let (_dir, session, _file) = padded_session(6);
+        let (requests, handlers, _session, _tmp) = registered(session);
+        let written = handler(&handlers, "history.edit")(payload(json!({
+            "selector": {"turn": 2, "text": "small"},
+        })))
+        .await
+        .unwrap();
+        assert_eq!(written["ok"], true, "{written}");
+
+        let search = handler(&handlers, "history.search");
+        let found = search(payload(json!({"selector": {"query": "m1"}})))
+            .await
+            .unwrap();
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["matches"][0]["place"], "dropped");
+        assert!(found["matches"][0]["turn"].is_null());
+
+        let live = search(payload(
+            json!({"selector": {"query": "m1", "scope": "view"}}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(live["count"], 0);
+
+        let entry = handler(&handlers, "history.read");
+        let owner = found["matches"][0]["entry"].as_str().unwrap().to_string();
+        let read = entry(payload(json!({"selector": {"entry": owner}})))
+            .await
+            .unwrap();
+        assert_eq!(read["ok"], true);
+        assert!(read["text"].as_str().unwrap().starts_with("m1"));
+
+        let runtime = requests.bound().unwrap();
+        assert_eq!(edit_rows(&*runtime.session.lock().await), 1);
     }
 
     fn loop_message(text: &str) -> pa_agent::types::AgentMessage {

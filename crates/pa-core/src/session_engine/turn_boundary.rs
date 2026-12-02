@@ -293,7 +293,8 @@ impl TurnBoundaryRequests {
         );
     }
 
-    /// Register the model-facing history read and context-edit handlers.
+    /// Register the model-facing history read, search, and context-edit
+    /// handlers.
     pub fn register_history_handlers(self: &Arc<Self>, handlers: &mut HostRequestHandlers) {
         super::history_host::register_history_handlers(self, handlers);
     }

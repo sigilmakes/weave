@@ -637,6 +637,11 @@ const DOCUMENTED_FUNCTION_SURFACE: &[(&str, &str, &str)] = &[
         "read",
     ),
     (
+        "history.search",
+        "prime-agent-runtime/src/rlm/history.py",
+        "search",
+    ),
+    (
         "history.edit",
         "prime-agent-runtime/src/rlm/history.py",
         "edit",
@@ -979,8 +984,18 @@ fn core_layer_documents_every_history_selector_and_result_key() {
             "the host accepts the history selector {key:?} but the core layer never shows it"
         );
     }
-    for signature in ["pub fn status(", "fn read_region(", "fn search("] {
-        for key in all_string_literals(rust_function_body(&region_source, signature)) {
+    assert!(
+        CORE_LAYER.contains("\"entry\":"),
+        "the record read takes the selector \"entry\" but the core layer never shows it"
+    );
+    let record_source = read_workspace_file("crates/pa-core/src/session/record.rs");
+    for (source, signature) in [
+        (region_source.as_str(), "pub fn status("),
+        (region_source.as_str(), "fn read_region("),
+        (record_source.as_str(), "pub(crate) fn search("),
+        (record_source.as_str(), "pub(crate) fn read_entry("),
+    ] {
+        for key in all_string_literals(rust_function_body(source, signature)) {
             let is_identifier = !key.is_empty()
                 && key != "ok"
                 && key
