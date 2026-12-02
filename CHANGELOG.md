@@ -3,6 +3,14 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.4.0] - 2026-12-02
+
+- `history.search` is a new call that reads the durable session record rather than the live view. Its default `scope` is `record`: it scans every recorded row in every branch, including rows a context edit dropped, a compaction covered, the tool-pair repair left unpaired, a rewrite replaced, and rows on another branch. Each match names the owning recorded row (`entry`) and reports its `role`, `preview`, `tokens`, and `place` — `in_view`, `dropped`, `covered`, `unpaired`, `off_path`, `not_sent`, or `stale` — with a `turn` only when the matched text sits in the current view. Up to 20 matches are returned; `count` is every match and `truncated` says more exist. `scope: "view"` keeps the narrower scan over the rows the request carries.
+- `history.read({"entry": "..."})` returns the exact text one recorded row stores: a message row's text, or the text an edit row carries — the legacy `changes` insertions, a commit's `notes`, or a legacy `note`. It is read-only: it composes no view and makes no hidden or off-path row editable, and a row with no text refuses `no-text`.
+- The `query` selector is removed from `history.read`. Searching the view or the record is `history.search`; the turn, `turns`, `last`, and `label` reads are unchanged.
+- The live view stays the authority for edits: `history.edit` still addresses turns in the current view and refuses an `entry` or `query` selector.
+- No session-format change: both a v3 and a v4 log answer the record scan, with no sidecar or index. A native archive's summary is a view-only entry, so record search finds its compaction row while a view search returns only the message rows the request sends.
+
 ## [0.3.0] - 2026-12-01
 
 - `context_edit` is now the commit that composes one revision of the view. It records an additive v4 `patch` — the row ids it takes out of the view, the recorded rows it imports and the anchor each lands after, and the harness notes it appends — instead of carrying content of its own. The replacement text of a collapse is written first as an ordinary `message` row beside the branch, and the commit row becomes the active leaf, so the rest of the turn derives from the revision the model edited.

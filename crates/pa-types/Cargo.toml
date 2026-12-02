@@ -18,7 +18,7 @@ socket2 = "0.6"
 regex = "1"
 
 [dev-dependencies]
-pa-test-scratch = { path = "../pa-test-scratch", version = "0.3.0" }
+pa-test-scratch = { path = "../pa-test-scratch", version = "0.4.0" }
 tempfile = "3"
 
 [lints.clippy]
