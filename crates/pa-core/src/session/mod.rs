@@ -4,6 +4,7 @@ pub mod collapse;
 pub mod discovery;
 pub mod fork;
 mod history;
+pub(crate) mod record;
 pub mod region;
 pub use history::{request_window, RequestWindow};
 pub(crate) use history::{walk_history, HistoryWalk};

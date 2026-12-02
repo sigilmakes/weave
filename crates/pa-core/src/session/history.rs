@@ -1510,11 +1510,11 @@ fn sent_count(entries: &[HistoryEntry]) -> usize {
         .count()
 }
 
-fn text_tokens(text: &str) -> u64 {
+pub(super) fn text_tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(4)
 }
 
-fn role_of(message: &AgentMessage) -> ContextRole {
+pub(super) fn role_of(message: &AgentMessage) -> ContextRole {
     match message {
         AgentMessage::User(_)
         | AgentMessage::BashExecution(_)
@@ -1526,7 +1526,7 @@ fn role_of(message: &AgentMessage) -> ContextRole {
     }
 }
 
-fn message_text(message: &AgentMessage) -> String {
+pub(super) fn message_text(message: &AgentMessage) -> String {
     match message {
         AgentMessage::User(user) => user.content.text(),
         AgentMessage::Custom(custom) => custom.content.text(),
@@ -1609,7 +1609,7 @@ fn text_block(text: &str) -> pa_types::ai::UserContentBlock {
     })
 }
 
-fn message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
+pub(super) fn message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
     match entry {
         FileEntry::Message { message, .. } => Some(message.clone()),
         FileEntry::CustomMessage { payload, .. } => {

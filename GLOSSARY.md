@@ -165,8 +165,12 @@ The span form of `history.edit`: the settled turns a selector names leave the re
 _Avoid_: Summarize, rewrite verb, dry run
 
 **History view**:
-The ordered entries one leaf's request is built from after every compaction and context edit on the path has applied. A note is in the view but never in the request; a compaction row in an archive representation the provider replays stands for the expanded prefix, not one message. It is the view a context edit addresses; `history.status()` reports its size and biggest settled turns, `history.read(selector)` returns the exact text of one region one item per turn, or with a `query` the rows that match it, and `history.edit(selector, text)` makes the one write. It is not the session tree.
+The ordered entries one leaf's request is built from after every compaction and context edit on the path has applied. A note is in the view but never in the request; a compaction row in an archive representation the provider replays stands for the expanded prefix, not one message. It is the view a context edit addresses; `history.status()` reports its size and biggest settled turns, `history.read(selector)` returns the exact text of one region, one item per turn, or one recorded row by `entry`, `history.search(selector)` scans the record or the view, and `history.edit(selector, text)` makes the one write. It is not the session tree.
 _Avoid_: Session tree, canonical history
+
+**Record search**:
+The retrieval of rows from the append-only session record rather than from one leaf's context view. It finds rows a context edit dropped, a compaction covered, the tool-pair repair stranded, a rewrite replaced, or another branch holds, and every match names the owning recorded row with its role, preview, and weight. Each match also reports where the text sits: `in_view` with a current turn, or `dropped`, `covered`, `unpaired`, `off_path`, `not_sent`, or `stale`. It is not an edit, not a memory view, and it never changes the record.
+_Avoid_: Canonical history search, index search
 
 **Compaction strategy**:
 A method for producing a smaller representation of selected history. A compaction strategy is narrower than the policy controlling the entire context view.

@@ -1,7 +1,7 @@
-"""The session's history: how full the request is, one region of it, or the
-rows a query matches.
+"""The session's history: how full the request is, the exact text of one view
+region or recorded row, the rows a search matches, and one write.
 
-Three coroutines, three jobs, and every call is one host round trip.
+Four coroutines, four jobs, and every call is one host round trip.
 
 * ``status()``: the tokens the next request carries (``used``), the model's
   ``window``, the walk's own ``estimate``, ``messages`` — how many messages the
@@ -12,23 +12,37 @@ Three coroutines, three jobs, and every call is one host round trip.
   ``skipped_edits`` for the edits whose anchors no longer resolve.
 * ``read(selector)``: the exact text of one region, one item per turn, with the
   call's ``tokens`` and a ``truncated`` flag when the text did not fit.
-* ``read({"query": "llama-swap"})``: the rows the request carries whose text
-  contains the query as a case-insensitive literal; surrounding whitespace in
-  the query is ignored. Up to 20 ``matches`` report ``turn``, ``role``, a
-  120-character ``preview`` around the first hit, and the row's ``tokens``;
-  ``count`` is every match found, so ``truncated`` says more exist than were
-  returned. Notes, dropped rows, and assistant rows the request leaves out are
-  not searched, and a search writes nothing.
+* ``read({"entry": "add14d86"})``: the exact text one recorded row stores, even
+  when the live view hides, covers, replaces, or cannot reach it. The result
+  carries the row's ``entry``, ``text``, ``tokens``, and ``truncated``. An edit
+  row returns the text it carries: the legacy inserted changes, the notes of a
+  composition commit, or a legacy note. Reading composes no view and makes no
+  row editable.
+* ``search(selector)``: the rows whose text contains the query as a
+  case-insensitive literal; surrounding whitespace in the query is ignored. The
+  default ``record`` scope searches every recorded row in every branch,
+  including rows the view hides, covers, or drops and rows on other branches.
+  ``scope: "view"`` searches only the rows the request carries. Up to 20
+  ``matches`` report the owning ``entry`` id, ``role``, a 120-character
+  ``preview`` around the first hit, ``tokens``, ``place``, and ``turn`` when the
+  matched text sits in the current view; ``count`` is every match found, so
+  ``truncated`` says more exist than were returned. ``place`` is ``in_view``,
+  ``dropped``, ``covered``, ``unpaired``, ``off_path``, ``not_sent``, or
+  ``stale``. Text an edit inserted or appended is searched and read through the
+  edit row that carries it, so every id names a recorded row. A search writes
+  nothing.
 * ``edit(selector, text="")``: replace the span with ``text``; empty text
   drops it; ``{"at_end": True}`` appends a note the request never carries,
   which ``read`` can still show.
 
-A selector is a one-key dict: ``{"turn": 12}``, ``{"turns": [12, 19]}`` (a
-contiguous range, where ``19`` may be ``None`` for the newest settled turn),
-``{"last": 3}``, ``{"label": "checkpoint"}``, ``{"query": "llama-swap"}`` for
-``read`` only, and ``{"at_end": True}`` for ``edit`` only. Turn 1 is the oldest
-turn of the current request, and the newest turn is the one being served, so no
-call rewrites it; numbers are recomputed from the current view on every call.
+A read or edit selector is a one-key dict: ``{"turn": 12}``,
+``{"turns": [12, 19]}`` (a contiguous range, where ``19`` may be ``None`` for
+the newest settled turn), ``{"last": 3}``, ``{"label": "checkpoint"}``,
+``{"entry": "add14d86"}`` for ``read`` only, and ``{"at_end": True}`` for
+``edit`` only. A search dict carries ``query`` and an optional ``scope`` of
+``record`` (the default) or ``view``. Turn 1 is the oldest turn of the current
+request, and the newest turn is the one being served, so no call rewrites it;
+numbers are recomputed from the current view on every call.
 
 ``edit`` answers with ``action`` (``replaced``, ``dropped``, or ``appended``),
 ``turns``, the pre-edit turn bounds it edited after widening, the view's
@@ -62,6 +76,12 @@ def _selector(selector: Any) -> dict[str, Any]:
     return dict(selector)
 
 
+def _search(selector: Any) -> dict[str, Any]:
+    if not isinstance(selector, dict):
+        raise TypeError("history search must be a dict with `query` and an optional `scope`")
+    return dict(selector)
+
+
 def _result(payload: Any, method: str) -> dict[str, Any]:
     if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
         raise RuntimeError(f"history.{method} returned an invalid result")
@@ -90,6 +110,12 @@ class HistoryNamespace:
             "history.read", {"session": self._session, "selector": _selector(selector)}
         )
         return _result(payload, "read")
+
+    async def search(self, selector: dict[str, Any]) -> dict[str, Any]:
+        payload = await self._transport(
+            "history.search", {"session": self._session, "selector": _search(selector)}
+        )
+        return _result(payload, "search")
 
     async def edit(self, selector: dict[str, Any], text: str | None = None) -> dict[str, Any]:
         request = _selector(selector)

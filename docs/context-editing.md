@@ -81,6 +81,8 @@ an edit never sees it.
 A drop removes an entry from the view only. The original message row remains in
 the session file, and a lookup by entry id still returns its text. Nothing is
 rewritten, so the original turns and every compaction archive stay inspectable.
+`history.search` and `history.read({"entry": "..."})` are the model-facing path
+to that record; neither one changes it.
 
 ## Effect on accounting
 
@@ -98,30 +100,84 @@ replay: the record has them, the view does not.
 
 ## Model surface
 
-The model reaches this surface through three coroutines. `history.status()`
+The model reaches this surface through four coroutines. `history.status()`
 reports the request's `used` tokens, the window, the view estimate, how many
 messages the request sends, the largest settled turns, and how many rows the
-view hides; `history.read(selector)`
-returns the exact text of one region, one item per turn, or, with a `query`, the
-rows that match it;
-`history.edit(selector, text)` performs one write. A
-history selector names turns, not positions: turn 1 is the oldest turn of the
-current request, and the newest turn is the one being served, so it is never
-rewritten. An edit records the entry ids it names, so the write survives later
-edits above it.
+view hides; `history.read(selector)` returns the exact text of one view region,
+one item per turn, or one recorded row named by `entry`;
+`history.search(selector)` scans the record or the live view;
+`history.edit(selector, text)` performs one write. A view selector names turns,
+not positions: turn 1 is the oldest turn of the current request, and the newest
+turn is the one being served, so it is never rewritten. An edit records the
+entry ids it names, so the write survives later edits above it.
 
-## Search
+The live view stays the authority for edits and for turn reads. Record search
+and the entry read exist because the view is what the model already sees:
+rows hidden by an edit, covered by compaction, stranded by the tool-pair
+repair, replaced by a rewrite, or recorded on another branch are not in it, even
+though the append-only record keeps them.
 
-`history.read({"query": "llama-swap"})` searches the rows the request carries
-for a case-insensitive literal match; surrounding whitespace in the query is
-ignored. It returns at most 20 `matches`, each with the row's `turn`, `role`, a
-120-character `preview` around the first hit, and its `tokens`. `count` is every
-match found, so `truncated` is true when more exist than the cap returns. Notes,
-rows an edit dropped, and assistant rows the tool-pair repair leaves out of the
-request are not searched. A native archive's summary is a view-only entry with
-no message, so `{"turn": 1}` returns it while a query cannot match it. A search
-only reads: `history.edit` refuses a `query` selector, and the record is
-unchanged.
+## Search and record reads
+
+`history.search({"query": "llama-swap"})` searches every recorded row for a
+case-insensitive literal match; surrounding whitespace in the query is ignored.
+The default `scope` is `record`. `{"query": "...", "scope": "view"}` searches
+only the rows the request carries, which is the narrower question. Both scopes
+return the same shape:
+
+```python
+{"ok": True, "count": 2, "truncated": False, "matches": [
+    {"entry": "9f3c1a", "role": "tool", "preview": "… llama-swap …",
+     "tokens": 412, "place": "covered"},
+    {"entry": "b7e210", "role": "user", "preview": "llama-swap again",
+     "tokens": 8, "place": "in_view", "turn": 12}]}
+```
+
+Each match names the recorded row that owns the text, not a synthetic id. At
+most 20 matches are returned; `count` is every match found, so `truncated` says
+more exist than were returned. `place` is one of:
+
+- `in_view` — the matched text is in the current view and the request carries
+  it.
+- `dropped` — an edit removed the row from the view.
+- `covered` — a compaction summary covers the row.
+- `unpaired` — the tool-pair repair removed a result whose call is not in the
+  view.
+- `off_path` — the row is recorded on another branch.
+- `not_sent` — record text the request does not carry: a note, the pre-edit text
+  of a replaced row, or an assistant row whose calls were stranded.
+- `stale` — the row is an edit that no longer resolves and the replay skipped.
+
+`turn` is present only when the matched text sits in the current view. A hidden
+row's old turn number is not a current position, so it is not reported; a live
+hit reports the turn the text is in now. A note is never sent to the provider,
+so it is `not_sent`, but its view position still has a `turn`. A replaced row's
+pre-edit text is readable, but the view carries different text at that row, so
+it has no `turn`.
+
+`history.read({"entry": "9f3c1a"})` returns the exact text a recorded row
+stores: `entry`, `text`, `tokens`, and `truncated`, with the same 64K-character
+cap as a turn read. For a message row that is the message text. For an edit row
+it is the text the row carries — the legacy `changes` insertions, a composition
+commit's `notes`, or a legacy `note` — joined in that order. A row with no text
+refuses `no-text`, and an id that is not in this session refuses
+`unknown-entry`. The read is read-only: it never composes a view and never makes
+a hidden or off-path row editable.
+
+Record search covers both log formats without a new one. On a v3 log, text that
+a legacy `changes` edit inserted is stored in the edit row; the search reports
+that edit row's id and the read returns the text, even if a later edit dropped
+the inserted row from the view. On a v4 log, a composition commit's `notes` are
+handled the same way, and the replacement messages the commit places are
+ordinary recorded rows with their own ids. A native archive's summary is a
+view-only entry with no message; record search finds its compaction row and
+`{"turn": 1}` returns the same text, while a view search looks only at message
+rows the request sends.
+
+The scan is linear over the session file. There is no sidecar, no index, no
+format change, and no cross-session search. `history.edit` stays live-view-only:
+it refuses an `entry` selector, a `query` selector, and a record row the view
+does not hold.
 
 ## Collapse
 

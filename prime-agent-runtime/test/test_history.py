@@ -59,7 +59,7 @@ class HistorySurfaceTest(unittest.TestCase):
             {"turns": [12, None]},
             {"last": 3},
             {"label": "checkpoint"},
-            {"query": "llama-swap"},
+            {"entry": "add14d86"},
         ):
             asyncio.run(history.read(selector))
         self.assertEqual(
@@ -70,7 +70,7 @@ class HistorySurfaceTest(unittest.TestCase):
                 {"turns": [12, None]},
                 {"last": 3},
                 {"label": "checkpoint"},
-                {"query": "llama-swap"},
+                {"entry": "add14d86"},
             ],
         )
 
@@ -89,39 +89,72 @@ class HistorySurfaceTest(unittest.TestCase):
         self.assertEqual([item["turns" if False else "selector"] for item in result["turns"]], [{"turn": 12}, {"turn": 13}])
         self.assertEqual(result["tokens"], 129)
 
-    def test_a_query_is_a_read_selector_and_returns_matches(self):
+    def test_a_record_read_fetches_one_recorded_row(self):
+        read = {
+            "ok": True,
+            "entry": "add14d86",
+            "text": "the pre-edit turn",
+            "tokens": 42,
+            "truncated": False,
+        }
+        history, host = history_namespace({"history.read": read})
+        result = asyncio.run(history.read({"entry": "add14d86"}))
+        self.assertIs(result, read)
+        self.assertEqual(result["text"], "the pre-edit turn")
+        self.assertEqual(
+            host.calls,
+            [("history.read", {"session": "session-a", "selector": {"entry": "add14d86"}})],
+        )
+
+    def test_a_search_returns_record_matches_with_their_place(self):
         found = {
             "ok": True,
             "matches": [
-                {"turn": 12, "role": "tool", "preview": "\u2026 llama-swap \u2026", "tokens": 42},
+                {
+                    "entry": "9f3c1a",
+                    "role": "tool",
+                    "preview": "\u2026 llama-swap \u2026",
+                    "tokens": 42,
+                    "place": "covered",
+                },
+                {
+                    "entry": "b7e210",
+                    "role": "user",
+                    "preview": "llama-swap again",
+                    "tokens": 8,
+                    "place": "in_view",
+                    "turn": 12,
+                },
             ],
-            "count": 1,
+            "count": 2,
             "truncated": False,
         }
-        history, host = history_namespace({"history.read": found})
-        result = asyncio.run(history.read({"query": "llama-swap"}))
+        history, host = history_namespace({"history.search": found})
+        result = asyncio.run(history.search({"query": "llama-swap"}))
         self.assertIs(result, found)
-        self.assertEqual(result["matches"][0]["turn"], 12)
-        self.assertEqual(result["matches"][0]["role"], "tool")
-        self.assertEqual(result["matches"][0]["tokens"], 42)
+        self.assertEqual(result["matches"][0]["place"], "covered")
+        self.assertEqual(result["matches"][1]["turn"], 12)
         self.assertEqual(
             host.calls,
-            [("history.read", {"session": "session-a", "selector": {"query": "llama-swap"}})],
+            [("history.search", {"session": "session-a", "selector": {"query": "llama-swap"}})],
         )
+
+        asyncio.run(history.search({"query": "llama-swap", "scope": "view"}))
+        self.assertEqual(host.calls[-1][1]["selector"], {"query": "llama-swap", "scope": "view"})
 
     def test_an_empty_query_refusal_is_returned_unchanged(self):
         refusal = {
             "ok": False,
             "error": {
                 "kind": "bad-selector",
-                "method": "read",
+                "method": "search",
                 "selector": {"query": ""},
                 "message": "query must be a non-empty string",
                 "fix": None,
             },
         }
-        history, host = history_namespace({"history.read": refusal})
-        result = asyncio.run(history.read({"query": ""}))
+        history, host = history_namespace({"history.search": refusal})
+        result = asyncio.run(history.search({"query": ""}))
         self.assertIs(result, refusal)
         self.assertEqual(result["error"]["kind"], "bad-selector")
         self.assertEqual(host.calls[-1][1], {"session": "session-a", "selector": {"query": ""}})
@@ -182,6 +215,8 @@ class HistorySurfaceTest(unittest.TestCase):
             lambda: asyncio.run(history.read(12)),
             lambda: asyncio.run(history.read(slice(12, 19))),
             lambda: asyncio.run(history.read("a1b2c3d4")),
+            lambda: asyncio.run(history.search(12)),
+            lambda: asyncio.run(history.search("query")),
             lambda: asyncio.run(history.edit({"turn": 4}, text=5)),
         ):
             with self.assertRaises(TypeError):
