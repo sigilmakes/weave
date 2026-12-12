@@ -45,6 +45,9 @@ SKILL_APIS = {
     "compact": ("status", "run"),
     "edit": ("run",),
     "goal": ("get", "create", "complete"),
+    "read_audio": ("decode_audio_range", "probe_audio", "run"),
+    "read_image": ("run",),
+    "read_video": ("expand_for_prompt", "run"),
     "rlm_heartbeat": ("list", "create", "update", "delete"),
     "websearch": ("run",),
 }

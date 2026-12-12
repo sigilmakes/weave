@@ -16,7 +16,9 @@ fn prompt_images_ride_the_user_message_content() {
             images: vec![pa_agent::types::ImageContent {
                 data: "QUJD".to_string(),
                 mime_type: "image/png".to_string(),
+                rest: serde_json::Map::new(),
             }],
+            media_paths: Vec::new(),
             message: "look at this".to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -87,6 +89,7 @@ fn assistant_updates_stream_live_while_the_turn_runs() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "hi".to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -161,6 +164,7 @@ fn agent_engine_streams_updates_and_final_message() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "hi".to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -253,7 +257,9 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
                 images: vec![pa_agent::types::ImageContent {
                     data: "QUJD".to_string(),
                     mime_type: "image/png".to_string(),
+                    rest: serde_json::Map::new(),
                 }],
+                media_paths: Vec::new(),
                 message: "repeat this exact prompt".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,
@@ -583,6 +589,7 @@ fn cold_real_owner_preserves_legacy_custom_rows_as_generic_custom_rows() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "continue controlled history".into(),
             source: "user".into(),
             agent_message_id: None,
@@ -802,6 +809,7 @@ fn cached_sdk_acceptance_waits_for_build_gate_before_user_receipt() {
             message: "gate-protected prompt".to_owned(),
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             source: "user".to_owned(),
             agent_message_id: None,
             custom_message: None,
@@ -959,6 +967,7 @@ fn lazy_startup_two_accepted_batch_inputs_are_excluded_then_delivered_once() {
                 images: Vec::new(),
             }],
             images: Vec::new(),
+            media_paths: Vec::new(),
             source: "user".to_owned(),
             agent_message_id: None,
             custom_message: None,
@@ -1142,6 +1151,7 @@ fn live_stream_metadata_snapshot_preserves_provider_terminal_and_next_epoch() {
             PromptRequest {
                 batch: Vec::new(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 message: (*text).to_owned(),
                 source: "user".to_owned(),
                 agent_message_id: None,
@@ -1338,7 +1348,7 @@ fn cached_user_and_custom_admissions_are_durable_and_visible_once() {
         engine.set_prompt_context_boundary(leaf);
         let mut done = None;
         engine.run_prompt(index, PromptRequest {
-            message: (*text).to_owned(), batch: Vec::new(), images: Vec::new(), source: "user".to_owned(),
+            message: (*text).to_owned(), batch: Vec::new(), images: Vec::new(), media_paths: Vec::new(), source: "user".to_owned(),
             agent_message_id: None,
             custom_message: (index == 1).then(|| json!({"role":"custom", "customType":"cached-input", "content":text, "display":true, "timestamp":1})),
         }, &|| index == 3, &mut |event| {

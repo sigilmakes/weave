@@ -12490,7 +12490,8 @@
 			},
 			"input": [
 				"text",
-				"image"
+				"image",
+				"audio"
 			],
 			"cost": {
 				"input": 10,
@@ -13113,7 +13114,8 @@
 			},
 			"input": [
 				"text",
-				"image"
+				"image",
+				"audio"
 			],
 			"cost": {
 				"input": 10,

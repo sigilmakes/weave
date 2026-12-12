@@ -12,6 +12,7 @@ dependencies = [
 dev = ["dill"]
 kernel = [
   "pillow>=10.0.0",
+  "av>=14",
   "dill",
   "requests",
   "httpx",

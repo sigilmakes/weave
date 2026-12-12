@@ -454,6 +454,7 @@ async fn lane_work_parking_at_the_gate_cancels_the_stop() {
         queue_key: None,
         admission_id: None,
         images: Vec::new(),
+        media_paths: Vec::new(),
         done: None,
         queue_visible: true,
         policy: TurnPolicy::Queued,

@@ -76,8 +76,8 @@ class ValidationGates(unittest.TestCase):
                 self.assertFalse(any(ord(ch) < 0x20 for ch in model[field]))
             self.assertLessEqual(len(model["provider"]), 128)
             self.assertLessEqual(len(model["baseUrl"]), 2048)
-            self.assertLessEqual(len(model["input"]), 2)
-            self.assertTrue(set(model["input"]) <= {"text", "image"})
+            self.assertLessEqual(len(model["input"]), 3)
+            self.assertTrue(set(model["input"]) <= {"text", "image", "audio"})
             self.assertIn(model["api"], ("anthropic-messages", "openai-completions",
                                         "openai-responses", "bedrock-converse-stream",
                                         "google-generative-ai", "google-vertex",

@@ -170,7 +170,7 @@ fn user_text(message: &pa_agent::types::Message) -> String {
             .iter()
             .filter_map(|part| match part {
                 pa_agent::types::UserPart::Text(text) => Some(text.text.clone()),
-                pa_agent::types::UserPart::Image(_) => None,
+                pa_agent::types::UserPart::Image(_) | pa_agent::types::UserPart::Audio(_) => None,
             })
             .collect::<Vec<_>>()
             .join(" "),

@@ -358,6 +358,7 @@ impl AgentSessionEngine {
                     TurnPrompt::User {
                         text,
                         images,
+                        audios,
                         batch,
                     } => {
                         // The batched co-delivery rows ride the same admission: one run over
@@ -374,7 +375,7 @@ impl AgentSessionEngine {
                         };
                         engine
                             .session
-                            .prompt_with_images(text, images.clone(), options)
+                            .prompt_with_media(text, images.clone(), audios.clone(), options)
                             .await
                             .map(|_| ())
                     }

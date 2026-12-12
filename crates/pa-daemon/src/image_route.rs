@@ -371,6 +371,7 @@ mod tests {
         vec![pa_agent::types::ImageContent {
             data: "aGk=".to_string(),
             mime_type: "image/png".to_string(),
+            rest: serde_json::Map::new(),
         }]
     }
 
@@ -492,6 +493,7 @@ mod tests {
             PromptRequest {
                 batch: Vec::new(),
                 images: one_image(),
+                media_paths: Vec::new(),
                 message: "describe this".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,
@@ -561,6 +563,7 @@ mod tests {
             PromptRequest {
                 batch: Vec::new(),
                 images: one_image(),
+                media_paths: Vec::new(),
                 message: "describe this".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,

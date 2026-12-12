@@ -476,6 +476,24 @@ fn string(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Wire modality arrays (`specs.modalities.input`, `input_modalities`,
+/// `architecture.input_modalities`) as model input facts. Text gates the
+/// list everywhere: a route that cannot accept text is not a chat model.
+/// Repeated entries collapse because each modality contributes once.
+fn input_modalities(modes: &[serde_json::Value]) -> Option<Vec<ModelInput>> {
+    let has = |name: &str| modes.iter().any(|mode| mode.as_str() == Some(name));
+    has("text").then(|| {
+        let mut input = vec![ModelInput::Text];
+        if has("image") {
+            input.push(ModelInput::Image);
+        }
+        if has("audio") {
+            input.push(ModelInput::Audio);
+        }
+        input
+    })
+}
+
 fn normalize(
     format: CatalogFormat,
     payload: &serde_json::Value,
@@ -581,18 +599,7 @@ fn normalize_prime(
             .and_then(|specs| specs.get("modalities"))
             .and_then(|modes| modes.get("input"))
             .and_then(serde_json::Value::as_array)
-            .and_then(|modes| {
-                modes
-                    .iter()
-                    .any(|mode| mode.as_str() == Some("text"))
-                    .then(|| {
-                        let mut input = vec![ModelInput::Text];
-                        if modes.iter().any(|mode| mode.as_str() == Some("image")) {
-                            input.push(ModelInput::Image);
-                        }
-                        input
-                    })
-            });
+            .and_then(|modes| input_modalities(modes));
         let row = Metadata {
             id: id.into(),
             name: entry.name.clone(),
@@ -677,13 +684,7 @@ fn normalize_codex_row(row: &serde_json::Value, metadata: &mut Metadata) {
         .get("input_modalities")
         .and_then(serde_json::Value::as_array)
     {
-        if modes.iter().any(|mode| mode.as_str() == Some("text")) {
-            let mut input = vec![ModelInput::Text];
-            if modes.iter().any(|mode| mode.as_str() == Some("image")) {
-                input.push(ModelInput::Image);
-            }
-            metadata.input = Some(input);
-        }
+        metadata.input = input_modalities(modes);
     }
     if let Some(levels) = row
         .get("supported_reasoning_levels")
@@ -754,11 +755,7 @@ fn normalize_openrouter_row(row: &serde_json::Value, metadata: &mut Metadata) {
                 metadata.denied = true;
             }
             if direction == "input_modalities" && !metadata.denied {
-                let mut input = vec![ModelInput::Text];
-                if modes.iter().any(|mode| mode.as_str() == Some("image")) {
-                    input.push(ModelInput::Image);
-                }
-                metadata.input = Some(input);
+                metadata.input = input_modalities(modes);
             }
         }
     }
@@ -827,11 +824,14 @@ fn normalize_ollama(
             .ok()
             .and_then(|models| models.into_iter().next())
             .and_then(|model| model.thinking_level_map);
-            row.input = Some(if has("vision") {
-                vec![ModelInput::Text, ModelInput::Image]
-            } else {
-                vec![ModelInput::Text]
-            });
+            let mut input = vec![ModelInput::Text];
+            if has("vision") {
+                input.push(ModelInput::Image);
+            }
+            if has("audio") {
+                input.push(ModelInput::Audio);
+            }
+            row.input = Some(input);
             // Published rates are the only cost source for Ollama Cloud. A
             // model without a fetched rate keeps its last-good prices from the
             // prior snapshot, or zero when no source ever reported any. Zero
@@ -867,6 +867,34 @@ fn normalize_ollama(
         result.push(row);
     }
     Ok(result)
+}
+
+/// Discovered modalities become model+api truth. A provider catalog can
+/// report audio for a route the client's converters rewrite into an omission
+/// note; advertising it would make `model.info` promise something the
+/// transport cannot send.
+fn carried_input(input: &[ModelInput], provider: &str, api: &str) -> Vec<ModelInput> {
+    input
+        .iter()
+        .copied()
+        .filter(|mode| !matches!(mode, ModelInput::Audio) || carries_audio(provider, api))
+        .collect()
+}
+
+/// The verified provider/transport pairs whose converters send audio parts.
+/// The API id alone is not evidence: gateways reuse `openai-responses` and
+/// `openai-codex-responses` without carrying audio. Google's `generateContent`
+/// accepts inline audio input and `google_shared` encodes it as `inlineData`,
+/// so both Google transports advertise the modality when a catalog reports it.
+/// Azure and gateway ids stay out: they have no distinct verified shape here.
+fn carries_audio(provider: &str, api: &str) -> bool {
+    matches!(
+        (provider, api),
+        ("openai", "openai-responses")
+            | ("openai-codex", "openai-codex-responses")
+            | ("google", "google-generative-ai")
+            | ("google-vertex", "google-vertex")
+    )
 }
 
 fn project(source: &ResolvedSource, row: &Metadata, template: &Model) -> Model {
@@ -911,7 +939,7 @@ fn project(source: &ResolvedSource, row: &Metadata, template: &Model) -> Model {
         model.max_tokens = tokens;
     }
     if let Some(input) = &row.input {
-        model.input.clone_from(input);
+        model.input = carried_input(input, &source.provider, &model.api);
     }
     if let Some(reasoning) = row.reasoning {
         model.reasoning = reasoning;

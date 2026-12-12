@@ -11,6 +11,7 @@ use pa_agent::types::{
 };
 use pa_types::ai::{is_python_tool_name, PYTHON_TOOL_NAME};
 
+use crate::session::media::SESSION_MEDIA;
 use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecutionResult};
 
 /// A loop-visible tool backed by a pa-core definition.
@@ -38,11 +39,37 @@ fn convert_content_blocks(
             crate::tools::tool_definition::ToolContentBlock::Text { text } => {
                 ToolResultContent::text(text)
             }
-            crate::tools::tool_definition::ToolContentBlock::Image { data, mime_type } => {
-                ToolResultContent::Image(pa_agent::types::ImageContent { data, mime_type })
-            }
+            crate::tools::tool_definition::ToolContentBlock::Image {
+                data,
+                mime_type,
+                session_media,
+            } => ToolResultContent::Image(pa_agent::types::ImageContent {
+                data,
+                mime_type,
+                rest: media_marker(session_media),
+            }),
+            crate::tools::tool_definition::ToolContentBlock::Audio {
+                data,
+                mime_type,
+                session_media,
+            } => ToolResultContent::Audio(pa_agent::types::AudioContent {
+                data,
+                mime_type,
+                rest: media_marker(session_media),
+            }),
         })
         .collect()
+}
+
+/// The catch-all fields a media block carries across the loop: the session
+/// store externalizes an image only when this marker says its bytes are
+/// session media (a video frame), and never a plain attachment.
+fn media_marker(session_media: bool) -> pa_types::JsonMap {
+    let mut rest = pa_types::JsonMap::new();
+    if session_media {
+        rest.insert(SESSION_MEDIA.to_string(), serde_json::Value::Bool(true));
+    }
+    rest
 }
 
 impl AgentTool for ToolDefinitionBridge {

@@ -250,6 +250,16 @@ pub struct ImageContent {
     pub rest: JsonMap,
 }
 
+/// Audio content block (`type: "audio"`); data is base64.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContent {
+    pub data: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    #[serde(flatten)]
+    pub rest: JsonMap,
+}
+
 pub const PYTHON_TOOL_NAME: &str = "python_repl";
 
 #[must_use]
@@ -280,6 +290,7 @@ pub struct ToolCall {
 pub enum UserContentBlock {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
     /// Un-modeled block (missing/unknown `type` tag or other JSON shape); serialized verbatim.
     Raw(Value),
 }
@@ -289,6 +300,7 @@ impl Serialize for UserContentBlock {
         match self {
             Self::Text(text) => serialize_tagged_block("text", text, serializer),
             Self::Image(image) => serialize_tagged_block("image", image, serializer),
+            Self::Audio(audio) => serialize_tagged_block("audio", audio, serializer),
             Self::Raw(value) => value.serialize(serializer),
         }
     }
@@ -326,6 +338,9 @@ impl<'de> Deserialize<'de> for UserContentBlock {
             "image" => serde_json::from_value::<ImageContent>(payload)
                 .map(Self::Image)
                 .map_err(|e| <D::Error as serde::de::Error>::custom(e.to_string())),
+            "audio" => serde_json::from_value::<AudioContent>(payload)
+                .map(Self::Audio)
+                .map_err(|e| <D::Error as serde::de::Error>::custom(e.to_string())),
             _ => Ok(Self::Raw(value)),
         }
     }
@@ -349,7 +364,7 @@ impl UserContentBlock {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(content) => Some(content.text.as_str()),
-            Self::Image(_) => None,
+            Self::Image(_) | Self::Audio(_) => None,
             Self::Raw(raw) => raw.get("text").and_then(Value::as_str),
         }
     }
@@ -359,7 +374,21 @@ impl UserContentBlock {
     pub fn image(&self) -> Option<(&str, &str)> {
         match self {
             Self::Image(content) => Some((content.data.as_str(), content.mime_type.as_str())),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Audio(_) => None,
+            Self::Raw(raw) => {
+                let data = raw.get("data").and_then(Value::as_str)?;
+                let mime_type = raw.get("mimeType").and_then(Value::as_str)?;
+                Some((data, mime_type))
+            }
+        }
+    }
+
+    /// Base64 data and mime type for provider payload conversion: the modeled
+    /// audio block, or the `data`/`mimeType` fields of an un-modeled block.
+    pub fn audio(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Audio(content) => Some((content.data.as_str(), content.mime_type.as_str())),
+            Self::Text(_) | Self::Image(_) => None,
             Self::Raw(raw) => {
                 let data = raw.get("data").and_then(Value::as_str)?;
                 let mime_type = raw.get("mimeType").and_then(Value::as_str)?;
@@ -398,7 +427,9 @@ impl UserContent {
                 .iter()
                 .filter_map(|b| match b {
                     UserContentBlock::Text(t) => Some(t.text.clone()),
-                    UserContentBlock::Image(_) | UserContentBlock::Raw(_) => None,
+                    UserContentBlock::Image(_)
+                    | UserContentBlock::Audio(_)
+                    | UserContentBlock::Raw(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -680,6 +711,7 @@ pub struct ModelCost {
 pub enum ModelInput {
     Text,
     Image,
+    Audio,
 }
 mod compat;
 pub use compat::{

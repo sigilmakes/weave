@@ -789,9 +789,13 @@ fn loop_message_to_session(message: &AgentMessage) -> Option<SessionAgentMessage
     }
 }
 
-/// Text first, images after, so a queued message matches a directly
-/// admitted one token for token.
-fn user_prompt_message(text: &str, images: &[pa_agent::types::ImageContent]) -> AgentMessage {
+/// Text first, images after, then audio, so a queued message matches a
+/// directly admitted one token for token.
+fn user_prompt_message(
+    text: &str,
+    images: &[pa_agent::types::ImageContent],
+    audios: &[pa_agent::types::AudioContent],
+) -> AgentMessage {
     let mut parts = vec![pa_agent::types::UserPart::Text(
         pa_agent::types::TextContent {
             text: text.to_string(),
@@ -800,6 +804,9 @@ fn user_prompt_message(text: &str, images: &[pa_agent::types::ImageContent]) -> 
     )];
     for image in images {
         parts.push(pa_agent::types::UserPart::Image(image.clone()));
+    }
+    for audio in audios {
+        parts.push(pa_agent::types::UserPart::Audio(audio.clone()));
     }
     AgentMessage::Standard(pa_agent::types::Message::User(
         pa_agent::types::UserMessage {

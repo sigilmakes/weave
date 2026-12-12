@@ -105,6 +105,26 @@ pub struct ImageContent {
     /// e.g. "image/jpeg", "image/png".
     #[serde(rename = "mimeType")]
     pub mime_type: String,
+    /// Fields this struct does not model, kept through the `pa-types` round
+    /// trip. The session store marks a video frame here (`sessionMedia`) and
+    /// names its externalized file (`media`).
+    #[serde(default, flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Base64-encoded audio content block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContent {
+    /// Base64 encoded audio data.
+    pub data: String,
+    /// e.g. "audio/wav", "audio/mpeg".
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    /// Fields this struct does not model, kept through the `pa-types` round
+    /// trip. The session store names an audio block's externalized file here
+    /// (`media`).
+    #[serde(default, flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +254,7 @@ impl Default for UserContent {
 pub enum UserPart {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,6 +335,7 @@ pub struct ToolResultMessage {
 pub enum ToolResultContent {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
 }
 
 impl ToolResultContent {

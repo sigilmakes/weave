@@ -495,6 +495,7 @@ fn run_skill_prompt_body(
                 })
                 .collect(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: prompt.to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -512,6 +513,77 @@ fn run_skill_prompt_body(
 /// The single-prompt form of [`run_skill_prompt_body`].
 fn run_skill_prompt(prompt: &str) -> Vec<EngineEvent> {
     run_skill_prompt_body("Run the demo protocol.", prompt, &[]).1
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn media_paths_attach_audio_to_the_accepted_user_row() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::TempDir::new().unwrap();
+    let wav = dir.path().join("tone.wav");
+    std::fs::write(
+        &wav,
+        b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00",
+    )
+    .unwrap();
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir: dir.path().join("agent"),
+        provider: None,
+        model: None,
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: Some(
+            json!({
+                "api": "openai-responses",
+                "input": ["text", "audio"],
+                "responses": [{ "text": "ok" }],
+            })
+            .to_string(),
+        ),
+        supervisor_link: None,
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let engine = std::sync::Arc::new(engine);
+    engine.register_arc();
+    let mut events = Vec::new();
+    engine.run_prompt(
+        0,
+        PromptRequest {
+            batch: Vec::new(),
+            images: Vec::new(),
+            media_paths: vec![wav.to_string_lossy().to_string()],
+            message: "listen".to_string(),
+            source: "user".to_string(),
+            agent_message_id: None,
+            custom_message: None,
+        },
+        &|| false,
+        &mut |event| {
+            events.push(event);
+            true.into()
+        },
+    );
+    let row = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::UserMessage(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("accepted user row: {events:?}"));
+    let blocks = row["content"].as_array().expect("content blocks");
+    let audio = blocks
+        .iter()
+        .find(|block| block["type"] == "audio")
+        .expect("the audio block rides the accepted row");
+    assert_eq!(audio["mimeType"], "audio/wav");
+    assert!(audio["data"].as_str().is_some_and(|data| !data.is_empty()));
 }
 
 #[pa_test_scratch::pa_test]

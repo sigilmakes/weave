@@ -341,6 +341,31 @@ fn build_tui_options(
         crate::provider_login::ProviderAuth::new(config.cwd.clone(), config.agent_dir.clone()),
     ));
     let onboarding = onboarding_task(options, Some(provider_auth.clone()));
+    // The CLI parsed `@file` media before the TUI exists. Re-emit those paths
+    // as explicit `@path` tokens so the TUI sends `mediaPaths` with the first
+    // prompt; the daemon expands them with the live model facts.
+    let initial_message = {
+        let mut message = options.initial_message.clone();
+        if !options.initial_media_paths.is_empty() {
+            let tokens = options
+                .initial_media_paths
+                .iter()
+                .map(|path| {
+                    let escaped = path.to_string_lossy().replace('"', "\\\"");
+                    format!("@\"{escaped}\"")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            match &mut message {
+                Some(text) if !text.trim().is_empty() => {
+                    text.push('\n');
+                    text.push_str(&tokens);
+                }
+                _ => message = Some(tokens),
+            }
+        }
+        message
+    };
     let tui_options_value = InteractiveOptions {
         code_block_indent,
         tree_filter_mode,
@@ -367,7 +392,7 @@ fn build_tui_options(
         models: config.models.clone(),
         no_session: options.session.no_session,
         session,
-        initial_message: options.initial_message.clone(),
+        initial_message,
         show_images,
         fullscreen_mouse,
         theme: settings.get_theme().map(str::to_string).unwrap_or_default(),

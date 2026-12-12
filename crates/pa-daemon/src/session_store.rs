@@ -58,6 +58,10 @@ mod display;
 #[cfg(test)]
 mod display_tests;
 
+// Session-media hydration over the serving reads.
+#[cfg(test)]
+mod media_tests;
+
 #[cfg(test)]
 use view::message_text;
 use view::normalize_state_status;

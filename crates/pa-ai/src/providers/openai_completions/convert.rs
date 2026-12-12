@@ -70,6 +70,10 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                                 "type": "image_url",
                                 "image_url": { "url": format!("data:{mime_type};base64,{data}") },
                             }),
+                            crate::types::UserBlockPayload::Audio { .. } => json!({
+                                "type": "text",
+                                "text": "[audio omitted: openai-completions cannot carry audio input]",
+                            }),
                             crate::types::UserBlockPayload::Opaque(json) => json!({
                                 "type": "text",
                                 "text": sanitize_surrogates(&json),
@@ -276,15 +280,27 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                         break;
                     };
 
-                    let text_result = tool_msg
+                    let mut text_parts: Vec<String> = tool_msg
                         .content
                         .iter()
                         .filter_map(|block| match block {
                             UserOrToolContent::Text(text) => Some(text.text.clone()),
                             _ => None,
                         })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                        .collect();
+                    // Chat Completions tool messages carry text only: report dropped audio so a
+                    // resumed conversation does not silently lose it.
+                    if tool_msg
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, UserOrToolContent::Audio(_)))
+                    {
+                        text_parts.push(
+                            "[audio omitted: openai-completions cannot carry audio in a tool result]"
+                                .to_string(),
+                        );
+                    }
+                    let text_result = text_parts.join("\n");
                     let has_images = tool_msg
                         .content
                         .iter()
@@ -631,5 +647,269 @@ mod tests {
         let model = model("zai", 0.5, 0.5);
         let usage = parse_chunk_usage(&raw_usage(0.07, ByokBilling::NotByok), &model, None);
         assert!((usage.cost.total.as_f64() - 0.05).abs() < 1e-9);
+    }
+
+    fn chat_messages(messages: Vec<crate::types::Message>) -> Vec<Value> {
+        let model = model("openai", 0.0, 0.0);
+        let compat = crate::providers::openai_completions::detect_compat(&model);
+        convert_messages(
+            &model,
+            &crate::types::Context {
+                system_prompt: None,
+                messages,
+                tools: None,
+            },
+            &compat,
+        )
+    }
+
+    fn audio_tool_call() -> crate::types::Message {
+        crate::types::Message::Assistant(crate::types::AssistantMessage {
+            content: vec![AssistantContent::ToolCall(ToolCall {
+                id: "call_audio".into(),
+                name: "read_audio".into(),
+                arguments: Map::default(),
+                thought_signature: None,
+                rest: Map::default(),
+            })],
+            api: "openai-completions".into(),
+            provider: "openai".into(),
+            model: "m".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    fn audio_tool_result() -> crate::types::Message {
+        crate::types::Message::ToolResult(crate::types::ToolResultMessage {
+            tool_call_id: "call_audio".into(),
+            tool_name: "read_audio".into(),
+            content: vec![
+                UserOrToolContent::Text(TextContent {
+                    text: "transcript".into(),
+                    text_signature: None,
+                    rest: Map::default(),
+                }),
+                UserOrToolContent::Audio(crate::types::AudioContent {
+                    data: "UklGRg==".into(),
+                    mime_type: "audio/wav".into(),
+                    rest: Map::default(),
+                }),
+            ],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    /// Chat Completions tool messages carry text only: the audio block is reported as omitted
+    /// text, keeping the tool result's own text ahead of the note.
+    #[test]
+    fn tool_result_audio_is_reported_as_omitted() {
+        let params = chat_messages(vec![
+            crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("listen".into()),
+                timestamp: 0,
+                rest: Map::default(),
+            }),
+            audio_tool_call(),
+            audio_tool_result(),
+        ]);
+        assert_eq!(
+            params,
+            vec![
+                json!({ "role": "user", "content": "listen" }),
+                json!({
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": "call_audio",
+                        "type": "function",
+                        "function": { "name": "read_audio", "arguments": "{}" },
+                    }],
+                }),
+                json!({
+                    "role": "tool",
+                    "content": "transcript\n[audio omitted: openai-completions cannot carry audio \
+                                in a tool result]",
+                    "tool_call_id": "call_audio",
+                }),
+            ]
+        );
+    }
+
+    /// A user audio block has no Chat Completions part; the omission is explicit there too.
+    #[test]
+    fn user_audio_is_reported_as_omitted() {
+        let params = chat_messages(vec![crate::types::Message::User(
+            crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Blocks(vec![UserOrToolContent::Audio(
+                    crate::types::AudioContent {
+                        data: "UklGRg==".into(),
+                        mime_type: "audio/wav".into(),
+                        rest: Map::default(),
+                    },
+                )]),
+                timestamp: 0,
+                rest: Map::default(),
+            },
+        )]);
+        assert_eq!(
+            params,
+            vec![json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "[audio omitted: openai-completions cannot carry audio input]",
+                }],
+            })]
+        );
+    }
+
+    fn chat_messages_for(model: &Model, messages: Vec<crate::types::Message>) -> Vec<Value> {
+        let compat = crate::providers::openai_completions::detect_compat(model);
+        convert_messages(
+            model,
+            &crate::types::Context {
+                system_prompt: None,
+                messages,
+                tools: None,
+            },
+            &compat,
+        )
+    }
+
+    fn image_block(data: &str, mime_type: &str) -> UserOrToolContent {
+        UserOrToolContent::Image(crate::types::ImageContent {
+            data: data.into(),
+            mime_type: mime_type.into(),
+            rest: Map::default(),
+        })
+    }
+
+    fn text_block(text: &str) -> UserOrToolContent {
+        UserOrToolContent::Text(TextContent {
+            text: text.into(),
+            text_signature: None,
+            rest: Map::default(),
+        })
+    }
+
+    fn blocks_user(blocks: Vec<UserOrToolContent>) -> crate::types::Message {
+        crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Blocks(blocks),
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    fn image_model() -> Model {
+        let mut model = model("openai", 0.0, 0.0);
+        model.input = vec![ModelInput::Text, ModelInput::Image];
+        model
+    }
+
+    /// A user message keeps its order: text, image, then the explicit audio omission.
+    #[test]
+    fn user_text_image_and_audio_keep_block_order() {
+        let params = chat_messages_for(
+            &image_model(),
+            vec![blocks_user(vec![
+                text_block("look"),
+                image_block("iVBORw0KGgo=", "image/png"),
+                UserOrToolContent::Audio(crate::types::AudioContent {
+                    data: "UklGRg==".into(),
+                    mime_type: "audio/wav".into(),
+                    rest: Map::default(),
+                }),
+            ])],
+        );
+        assert_eq!(
+            params,
+            vec![json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "look" },
+                    {
+                        "type": "image_url",
+                        "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" },
+                    },
+                    {
+                        "type": "text",
+                        "text": "[audio omitted: openai-completions cannot carry audio input]",
+                    },
+                ],
+            })]
+        );
+    }
+
+    /// A tool image cannot live on a chat tool message; it is bridged into a following user
+    /// message with its data URL intact.
+    #[test]
+    fn tool_result_image_rides_a_following_user_message() {
+        let params = chat_messages_for(
+            &image_model(),
+            vec![
+                audio_tool_call(),
+                crate::types::Message::ToolResult(crate::types::ToolResultMessage {
+                    tool_call_id: "call_audio".into(),
+                    tool_name: "read_audio".into(),
+                    content: vec![text_block("shot"), image_block("iVBORw0KGgo=", "image/png")],
+                    details: None,
+                    is_error: false,
+                    timestamp: 0,
+                    rest: Map::default(),
+                }),
+            ],
+        );
+        assert_eq!(
+            params.last(),
+            Some(&json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Attached image(s) from tool result:" },
+                    {
+                        "type": "image_url",
+                        "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" },
+                    },
+                ],
+            })),
+            "the bridged image keeps its bytes: {params:?}"
+        );
+        assert_eq!(
+            params[1],
+            json!({
+                "role": "tool",
+                "content": "shot",
+                "tool_call_id": "call_audio",
+            })
+        );
+    }
+
+    /// A text-only model gets the shared image placeholder instead of an image part.
+    #[test]
+    fn user_image_without_image_input_becomes_placeholder() {
+        let params = chat_messages_for(
+            &model("openai", 0.0, 0.0),
+            vec![blocks_user(vec![image_block("iVBORw0KGgo=", "image/png")])],
+        );
+        assert_eq!(
+            params,
+            vec![json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "(image omitted: model does not support images)",
+                }],
+            })]
+        );
     }
 }

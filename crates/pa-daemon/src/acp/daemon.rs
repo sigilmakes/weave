@@ -1445,6 +1445,7 @@ async fn prompt_turn(
         message: admitted.text,
         input: pa_types::daemon::PromptInput {
             content: None,
+            media_paths: None,
             // The image blocks ride the wire form `parse_prompt_images`
             // reads (`{type, data, mimeType}`); TS forwards `images`
             // only when the prompt carries any.

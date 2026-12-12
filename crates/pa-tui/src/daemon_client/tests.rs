@@ -54,6 +54,7 @@ async fn spawn_mock_daemon(listener: UnixListener) {
 fn empty_prompt_input() -> pa_types::daemon::PromptInput {
     pa_types::daemon::PromptInput {
         content: None,
+        media_paths: None,
         images: None,
         streaming_behavior: None,
         queue_if_busy: None,

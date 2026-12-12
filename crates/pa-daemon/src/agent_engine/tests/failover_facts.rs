@@ -157,6 +157,7 @@ fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
                 pa_core::session_engine::turn_boundary::ModelInfo {
                     id: "mock-1".to_string(),
                     provider: "facts-backup".to_string(),
+                    api: "openai-completions".to_string(),
                     input: vec![
                         pa_types::ai::ModelInput::Text,
                         pa_types::ai::ModelInput::Image

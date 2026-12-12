@@ -2,6 +2,9 @@
 //! worker-facing engine contract - model and goal config surfaces, the
 //! turn state machine, and the export reads.
 
+use pa_ai::types::ModelExt;
+use pa_core::media_attach::{expand_media_path, MediaAttachRequest};
+
 use super::{
     artifact_reference, json, map_thinking_level, now_millis, AgentSessionEngine, Arc,
     BranchSummaryOutcome, BranchSummaryRequest, BranchSummaryRun, CompactionOutcome,
@@ -158,6 +161,7 @@ impl SessionEngine for AgentSessionEngine {
                     batch: Vec::new(),
                     message: message.content.text(),
                     images: Vec::new(),
+                    media_paths: Vec::new(),
                     source: "user".to_owned(),
                     agent_message_id: None,
                     custom_message: Some(crate::session_commands::custom_message_value(&message)),
@@ -1338,6 +1342,73 @@ impl SessionEngine for AgentSessionEngine {
                 row.text = self.expand_skill_submission(&row.text);
             }
         }
+        // User-named media expands here, where the live model's input facts are
+        // known. Video needs the kernel decoder; audio is read natively.
+        let mut expanded_audios = Vec::new();
+        if !request.media_paths.is_empty() {
+            let Ok(model) = self.session_model() else {
+                emit(EngineEvent::Done(Err(
+                    "media attachment failed: the session model is not resolved".to_string(),
+                )));
+                return;
+            };
+            let accepts_images = model.supports_image_input();
+            let accepts_audio = model.supports_audio_user_content();
+            let paths = std::mem::take(&mut request.media_paths);
+            let needs_kernel = paths
+                .iter()
+                .any(|path| pa_core::media_attach::requires_kernel(std::path::Path::new(path)));
+            let expanded = self.runtime.block_on(async {
+                if needs_kernel {
+                    let engine = self.session.lock().await.clone();
+                    if let Some(engine) = engine {
+                        engine.ensure_kernel().await.map_err(|error| {
+                            format!("media attachment needs the Python kernel runtime: {error}")
+                        })?;
+                    }
+                }
+                let mut text = String::new();
+                let mut images = Vec::new();
+                let mut audios = Vec::new();
+                for path in paths {
+                    let request = MediaAttachRequest {
+                        path: std::path::PathBuf::from(path),
+                        accepts_images,
+                        accepts_audio,
+                        ..MediaAttachRequest::default()
+                    };
+                    match expand_media_path(&request).await {
+                        Ok(media) => {
+                            if !media.text.is_empty() {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&media.text);
+                            }
+                            images.extend(media.images);
+                            audios.extend(media.audios);
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                Ok::<_, String>((text, images, audios))
+            });
+            let (text, images, audios) = match expanded {
+                Ok(expanded) => expanded,
+                Err(error) => {
+                    emit(EngineEvent::Done(Err(error)));
+                    return;
+                }
+            };
+            if !text.is_empty() {
+                if !request.message.is_empty() {
+                    request.message.push_str("\n\n");
+                }
+                request.message.push_str(&text);
+            }
+            request.images.extend(images);
+            expanded_audios = audios;
+        }
         // Session commands never admit a model turn or record a user row
         // (the durable echo row replaces it). Execute before admission so
         // the idle-wait loop stays reachable only for real turns.
@@ -1412,6 +1483,16 @@ impl SessionEngine for AgentSessionEngine {
                 }
                 content.push(block);
             }
+            for audio in &expanded_audios {
+                let mut block = match serde_json::to_value(audio) {
+                    Ok(Value::Object(block)) => Value::Object(block),
+                    _ => continue,
+                };
+                if let Some(object) = block.as_object_mut() {
+                    object.insert("type".to_string(), json!("audio"));
+                }
+                content.push(block);
+            }
             EngineEvent::UserMessage(json!({
                 "role": "user",
                 "content": content,
@@ -1477,6 +1558,7 @@ impl SessionEngine for AgentSessionEngine {
             None => TurnPrompt::User {
                 text: request.message.clone(),
                 images: request.images.clone(),
+                audios: expanded_audios,
                 batch: request.batch,
             },
         };

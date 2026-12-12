@@ -224,7 +224,8 @@ async fn replay_and_prompt(f: &StartupFixture, engine: &SessionEngine, admitted:
                         .iter()
                         .filter_map(|part| match part {
                             pa_agent::types::UserPart::Text(text) => Some(text.text.as_str()),
-                            pa_agent::types::UserPart::Image(_) => None,
+                            pa_agent::types::UserPart::Image(_)
+                            | pa_agent::types::UserPart::Audio(_) => None,
                         })
                         .collect::<String>(),
                 };

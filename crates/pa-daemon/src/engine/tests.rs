@@ -13,6 +13,7 @@ fn scripted_engine_replays_then_echoes() {
     let request_for = |message: &str| PromptRequest {
         batch: Vec::new(),
         images: Vec::new(),
+        media_paths: Vec::new(),
         message: message.to_string(),
         source: "test".to_string(),
         agent_message_id: None,
@@ -63,6 +64,7 @@ fn scripted_assistant_and_tool_events_use_complete_native_message_wires() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "run the tool".into(),
             source: "test".into(),
             agent_message_id: None,
@@ -104,6 +106,7 @@ fn cancellation_stops_the_prompt() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "x".into(),
             source: "test".into(),
             agent_message_id: None,

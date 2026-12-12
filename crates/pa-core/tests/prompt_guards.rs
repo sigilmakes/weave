@@ -337,10 +337,20 @@ fn python_skill_functions(package_path: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                // Tests are not importable skill surface.
+                if path.file_name().and_then(|name| name.to_str()) != Some("tests") {
+                    stack.push(path);
+                }
                 continue;
             }
             if path.extension().and_then(|ext| ext.to_str()) != Some("py") {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("test_"))
+            {
                 continue;
             }
             let Ok(source) = std::fs::read_to_string(&path) else {
@@ -417,6 +427,10 @@ fn allowed_surface_tokens() -> BTreeSet<String> {
     allowed
 }
 
+/// Public skill functions the host calls, never the model: they are importable surface, but the
+/// model prompt does not document them.
+const HOST_ONLY_SKILL_FUNCTIONS: &[(&str, &str)] = &[("read_video", "expand_for_prompt")];
+
 /// The surface tokens the prompt MUST document. Stricter than the allowed set: skill entry points
 /// (`run`/`status`) are callable through the module itself, so the module bullet suffices for them.
 fn required_surface_tokens() -> BTreeSet<String> {
@@ -429,7 +443,10 @@ fn required_surface_tokens() -> BTreeSet<String> {
     for (import, functions) in bundled_python_skills() {
         required.insert(import.clone());
         for function in functions {
-            if function == "run" || function == "status" {
+            if function == "run"
+                || function == "status"
+                || HOST_ONLY_SKILL_FUNCTIONS.contains(&(import.as_str(), function.as_str()))
+            {
                 continue;
             }
             required.insert(format!("{import}.{function}"));
@@ -516,13 +533,13 @@ fn core_layer_documents_the_real_tool_surface() {
     }
 }
 
-// Packaged-set parity (TS packages/coding-agent/skills)
+// Packaged-set inventory
 
-/// The packaged skill set at TS tip `f62dae4d0` (`packages/coding-agent/skills/`): the generic
-/// `mcp` doc skill in, the per-service linear/notion pair out (TS removed theirs when the generic
-/// MCP surface landed), and the Prime Intellect product skill out (Weave keeps that inference
-/// provider, not its training, sandbox, and compute product surface).
-const TS_PACKAGED_SKILL_SET: &[&str] = &[
+/// The loadable packaged skill set: the historical TS set at `f62dae4d0` plus fork-owned media
+/// readers. The generic `mcp` doc skill is in; the per-service linear/notion pair is out (TS
+/// removed theirs when the generic MCP surface landed); the Prime Intellect product skill is out
+/// (Weave keeps that inference provider, not its training, sandbox, and compute product surface).
+const PACKAGED_SKILL_SET: &[&str] = &[
     "agent-message",
     "agent-observe",
     "attach-image",
@@ -530,19 +547,23 @@ const TS_PACKAGED_SKILL_SET: &[&str] = &[
     "edit",
     "goal",
     "mcp",
+    "read-audio",
+    "read-image",
+    "read-video",
     "rlm-heartbeat",
     "skill-creator",
     "websearch",
 ];
 
-/// The loadable skill set is the historical TS set without the retired product skill.
-/// The generic `mcp` skill stays markdown-only, and the retired per-service pair stays gone.
+/// The loadable skill set is exactly the packaged inventory: the historical TS set plus the media
+/// readers this fork ships. The generic `mcp` skill stays markdown-only, and the retired
+/// per-service pair stays gone.
 #[pa_test_scratch::pa_test]
 #[test]
-fn bundled_skills_match_the_ts_packaged_set() {
+fn bundled_skills_match_the_packaged_set() {
     let skills = sorted_bundled_skills();
     let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
-    let mut expected = TS_PACKAGED_SKILL_SET.to_vec();
+    let mut expected = PACKAGED_SKILL_SET.to_vec();
     expected.sort_unstable();
     assert_eq!(
         names, expected,

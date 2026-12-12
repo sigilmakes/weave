@@ -187,3 +187,34 @@ fn user_content_text_helper() {
     .unwrap();
     assert_eq!(content.text(), "a b c");
 }
+
+#[test]
+fn audio_block_roundtrips_and_exposes_its_payload() {
+    let content: UserContent = serde_json::from_str(
+        r#"[{"type":"audio","data":"UklGRg==","mimeType":"audio/wav","future":1}]"#,
+    )
+    .unwrap();
+    let UserContent::Blocks(blocks) = content else {
+        panic!("expected blocks");
+    };
+    assert_eq!(blocks[0].audio(), Some(("UklGRg==", "audio/wav")));
+    assert_eq!(blocks[0].image(), None);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&blocks[0]).unwrap())
+            .unwrap(),
+        serde_json::json!({
+            "type": "audio",
+            "data": "UklGRg==",
+            "mimeType": "audio/wav",
+            "future": 1,
+        })
+    );
+}
+
+#[test]
+fn audio_is_a_model_input_modality() {
+    assert_eq!(
+        serde_json::from_str::<ModelInput>(r#""audio""#).unwrap(),
+        ModelInput::Audio
+    );
+}

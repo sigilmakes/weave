@@ -28,6 +28,19 @@ fn missing_or_empty_images_admit_text_only() {
     assert!(parse_prompt_images(&json!({ "images": null })).is_empty());
 }
 
+#[pa_test_scratch::pa_test]
+#[test]
+fn parses_media_paths_and_drops_duplicates() {
+    let payload = json!({
+        "mediaPaths": ["/a.mp4", "", 3, "/b.wav", "/a.mp4", "/c.png", "/d.mov"]
+    });
+    assert_eq!(
+        parse_media_paths(&payload),
+        vec!["/a.mp4", "/b.wav", "/c.png", "/d.mov"]
+    );
+    assert!(parse_media_paths(&json!({ "message": "plain" })).is_empty());
+}
+
 fn test_worker() -> Arc<Worker> {
     let dir = std::env::temp_dir().join(format!("pa-worker-img-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -83,6 +96,7 @@ async fn prompt_with_images_queues_the_images_with_the_message() {
         vec![pa_agent::types::ImageContent {
             data: "QUJD".to_string(),
             mime_type: "image/png".to_string(),
+            rest: serde_json::Map::new(),
         }],
         "the attachment rides the queue item"
     );

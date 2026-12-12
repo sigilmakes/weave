@@ -1165,6 +1165,7 @@ mod tests {
             list_models: None,
             initial_message: None,
             initial_images: Vec::new(),
+            initial_media_paths: Vec::new(),
             verbose: false,
             offline: true,
             agents_view_requested: false,

@@ -64,6 +64,7 @@ impl ToolResultView {
                     .replace('\r', ""),
                 ),
                 Some("image") if !show_images => parts.push(hidden_image_text(block)),
+                Some("audio") => parts.push(hidden_audio_text(block)),
                 _ => {}
             }
         }
@@ -74,6 +75,17 @@ impl ToolResultView {
 /// The `[Image: ...]` text standing in for one hidden image block (TS
 /// `imageFallback` with `includeImageDimensions: false`); the payload
 /// is never decoded: the text is the mime alone.
+/// The `[Audio: ...]` text standing in for one audio block. Audio never
+/// renders inline, so the placeholder always appears; the payload is not
+/// decoded.
+fn hidden_audio_text(block: &Value) -> String {
+    let mime = block
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("audio/unknown");
+    format!("[Audio: {mime}, {}]", format_size(image_block_bytes(block)))
+}
+
 fn hidden_image_text(block: &Value) -> String {
     let mime = block
         .get("mimeType")
@@ -446,6 +458,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(elided.text_output(false), "[Image: [image/jpeg]]");
+    }
+
+    #[test]
+    fn audio_tool_result_blocks_reach_the_placeholder_alongside_images() {
+        let view = ToolResultView {
+            content: vec![
+                serde_json::json!({ "type": "text", "text": "[audio 0.0-1.0s]" }),
+                serde_json::json!({
+                    "type": "audio",
+                    "data": "UklGRg==",
+                    "mimeType": "audio/wav"
+                }),
+                serde_json::json!({
+                    "type": "image",
+                    "data": tiny_png(64, 32),
+                    "mimeType": "image/png"
+                }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            view.text_output(false),
+            "[audio 0.0-1.0s]\n[Audio: audio/wav, 8B]\n[Image: [image/png]]"
+        );
+        // Audio never renders inline, so the placeholder is there with images shown too.
+        assert_eq!(
+            view.text_output(true),
+            "[audio 0.0-1.0s]\n[Audio: audio/wav, 8B]"
+        );
     }
 
     #[test]

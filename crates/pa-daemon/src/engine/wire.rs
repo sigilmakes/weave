@@ -10,6 +10,9 @@ pub struct PromptRequest {
     /// Images attached to the prompt (base64 payload plus mime type),
     /// admitted as multimodal content after the text block.
     pub images: Vec<pa_agent::types::ImageContent>,
+    /// User-named media paths (wire `mediaPaths`), expanded by the engine
+    /// against the live model's input facts before admission.
+    pub media_paths: Vec<String>,
     pub source: String,
     pub agent_message_id: Option<String>,
     /// An injected custom row (wire `role: "custom"`) that replaces the

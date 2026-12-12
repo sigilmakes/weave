@@ -61,13 +61,22 @@ pub fn read_entries(path: &Path) -> io::Result<Vec<FileEntry>> {
 
 /// [`read_entries`] keeping the undecodable rows' reasons.
 ///
+/// Media references are hydrated: this read knows the log's path, so its
+/// artifact tree resolves each externalized block back to its base64 bytes.
+///
 /// # Errors
 /// As [`read_entries`].
 pub fn read_entries_reporting(path: &Path) -> io::Result<SessionRows> {
-    read_entries_reporting_from(io::BufReader::new(std::fs::File::open(path)?))
+    let mut rows = read_entries_reporting_from(io::BufReader::new(std::fs::File::open(path)?))?;
+    crate::session::media::hydrate_entries(path, &mut rows.entries);
+    Ok(rows)
 }
 
 /// Validate an immutable session-log snapshot without opening or changing files.
+///
+/// This is a structural read: a reader has no path, so no artifact tree, and an
+/// externalized media block keeps its empty `data` and its reference. Use
+/// [`read_entries`] when the blocks must be usable as media.
 ///
 /// # Errors
 /// As [`read_entries`].

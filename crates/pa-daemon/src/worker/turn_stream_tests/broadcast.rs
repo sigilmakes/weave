@@ -79,6 +79,7 @@ async fn turn_session_events_with_custom_message(
                 queue_key: None,
                 admission_id: None,
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 done: None,
                 queue_visible: true,
                 policy: TurnPolicy::Injected,

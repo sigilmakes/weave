@@ -15,6 +15,7 @@ impl SessionFile {
             messages.push(message.into_owned());
             true
         })?;
+        self.hydrate_messages(&mut messages);
         Ok(messages)
     }
 
@@ -28,6 +29,7 @@ impl SessionFile {
             messages.push(message.into_owned());
             true
         })?;
+        self.hydrate_messages(&mut messages);
         Ok(messages)
     }
 
@@ -41,7 +43,9 @@ impl SessionFile {
             messages.push(message);
             true
         })?;
-        Ok(windowed_transcript(messages, tail_budget))
+        let mut transcript = windowed_transcript(messages, tail_budget);
+        self.hydrate_messages(&mut transcript.messages);
+        Ok(transcript)
     }
 
     fn walk_display_values<'a>(

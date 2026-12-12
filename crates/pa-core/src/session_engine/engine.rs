@@ -318,11 +318,13 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         Some(full) => super::turn_boundary::ModelInfo {
             id: full.id,
             provider: full.provider,
+            api: full.api,
             input: full.input,
         },
         None => super::turn_boundary::ModelInfo {
             id: model.id.clone(),
             provider: model.provider.clone(),
+            api: model.api.clone(),
             input: Vec::new(),
         },
     };
@@ -1019,6 +1021,7 @@ impl SessionEngine {
             super::turn_boundary::ModelInfo {
                 id: model.id.clone(),
                 provider: model.provider.clone(),
+                api: model.api.clone(),
                 input: model.input.clone(),
             },
             (model.context_window > 0).then_some(model.context_window),
@@ -1031,6 +1034,21 @@ impl SessionEngine {
         &self,
     ) -> std::sync::Weak<crate::kernel::provisioner::IpythonKernelProvisioner> {
         std::sync::Arc::downgrade(&self.provisioner)
+    }
+
+    /// Start the Python kernel when a caller needs its runtime before the
+    /// first Python tool call (host-side video attachment expansion). Returns
+    /// once the interpreter and installed skills are ready.
+    ///
+    /// # Errors
+    /// Returns the provisioner's startup error, or an error when the engine's
+    /// provisioner has already been dropped.
+    pub async fn ensure_kernel(&self) -> anyhow::Result<()> {
+        let provisioner = self
+            .kernel_provisioner_weak()
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("kernel provisioner is no longer available"))?;
+        provisioner.ensure(None, None).await.map(|_manager| ())
     }
 
     /// Expand a `/skill:<name>` submission into its `<skill>` block for

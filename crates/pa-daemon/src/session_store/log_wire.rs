@@ -183,10 +183,15 @@ impl SessionFile {
             .log_transport
             .as_ref()
             .context("session has no log reader")?;
-        wire.observe(&self.header.id, cursor)?
+        let mut entries: Vec<pa_types::session::FileEntry> = wire
+            .observe(&self.header.id, cursor)?
             .into_iter()
             .map(|row| serde_json::from_value(row.body).context("decode raw SDK session row"))
-            .collect()
+            .collect::<Result<_>>()?;
+        // The SDK mirror builds model context from these rows: a reference must
+        // arrive as its bytes, exactly like the file reader's own hydration.
+        pa_core::session::media::hydrate_entries(&self.path, &mut entries);
+        Ok(entries)
     }
 
     /// Extend this serving fold from validated durable rows, without sharing a

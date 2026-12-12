@@ -43,6 +43,11 @@ An edit appends one row, or refuses with nothing written; `history.read` and `hi
 - `edit.run(path: str, old_str: str, new_str: str) -> str`: the primary method for editing files. async, exact-unique-match; the `edit` module is callable with the same arguments (`await edit(path=..., old_str=..., new_str=...)`)
 - `websearch.run(query: str, *, max_output: int = 8192, timeout: int | None, num_results: int | None) -> str`: search the web; needs a Serper key, and without one it returns setup instructions instead of results; API errors come back as text, not exceptions
 - `attach_image(*paths: str) -> str`: loads images into context as attachments (PNG/JPEG/GIF/WebP, at most 20 MB and 36 MP; larger images are downscaled to JPEG); it errors when this model cannot see images
+- `read_image(*paths: str) -> str`: the reader name for the same image load; `attach_image` remains supported
+- `read_audio(path: str, start: float | None = None, end: float | None = None) -> str`: decodes a bounded local audio range (default first 120 s) to mono 24 kHz WAV and appends it to context; it errors unless the live model accepts audio input and its transport can carry audio in a tool result
+  - `read_audio.probe_audio(path) -> AudioInfo`: duration, sample rate, channels, codec, and whether an audio stream exists
+  - `read_audio.decode_audio_range(path, start, end, max_seconds=120.0) -> tuple[bytes, float, float]`: WAV bytes plus the actual bounded start and end
+- `read_video(path: str, start: float | None = None, end: float | None = None, fps: float = 1.0, max_frames: int = 12, max_dimension: int = 768, audio: bool = True) -> str`: decodes a bounded local video clip into timestamped JPEG frames (at most 24) plus a synchronized mono 24 kHz WAV range; video plays only as frames and audio, never as a native video block; it reports omitted audio when the model or transport cannot take it
 
 ## Plugins
 

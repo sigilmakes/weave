@@ -30,9 +30,23 @@ pub struct PendingCompaction {
 pub struct ModelInfo {
     pub id: String,
     pub provider: String,
+    /// The transport API id (`openai-codex-responses`, ...). Tool-result media
+    /// support depends on the transport, not only on the model's modalities.
+    pub api: String,
     /// Input modalities (empty when the resolved model did not declare
     /// any, e.g. harness-converted minimal models).
     pub input: Vec<pa_types::ai::ModelInput>,
+}
+
+impl ModelInfo {
+    /// Whether this transport can carry audio in a tool result (the Codex
+    /// Responses protocol does; the public Responses API documents audio for
+    /// user messages only).
+    #[must_use]
+    pub fn supports_audio_tool_output(&self) -> bool {
+        self.input.contains(&pa_types::ai::ModelInput::Audio)
+            && self.api == "openai-codex-responses"
+    }
 }
 
 /// The runtime the handlers read once the session is assembled;
@@ -280,13 +294,30 @@ impl TurnBoundaryRequests {
                             requests.bound().map(|runtime| runtime.model_info.clone())
                         })
                         .unwrap_or(model_info);
+                    let input: Vec<&str> = model_info
+                        .input
+                        .iter()
+                        .map(|input| match input {
+                            pa_types::ai::ModelInput::Text => "text",
+                            pa_types::ai::ModelInput::Image => "image",
+                            pa_types::ai::ModelInput::Audio => "audio",
+                        })
+                        .collect();
+                    // Media kinds this model's transport can carry in a tool
+                    // result. A kernel reader that attaches media through its
+                    // tool result must check this, not only `input`.
+                    let mut tool_output_media = vec!["text"];
+                    if input.contains(&"image") {
+                        tool_output_media.push("image");
+                    }
+                    if model_info.supports_audio_tool_output() {
+                        tool_output_media.push("audio");
+                    }
                     Ok(json!({
                         "id": model_info.id,
                         "provider": model_info.provider,
-                        "input": model_info.input.iter().map(|input| match input {
-                            pa_types::ai::ModelInput::Text => "text",
-                            pa_types::ai::ModelInput::Image => "image",
-                        }).collect::<Vec<&str>>(),
+                        "input": input,
+                        "toolOutputMedia": tool_output_media,
                     }))
                 })
             }),

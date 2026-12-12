@@ -1011,6 +1011,7 @@ async fn public_tiny_typed_image_fails_before_any_inference_and_requires_explici
     let image = pa_agent::types::ImageContent {
         data: png.into(),
         mime_type: "image/png".into(),
+        rest: serde_json::Map::new(),
     };
     let _failure = f
         .engine

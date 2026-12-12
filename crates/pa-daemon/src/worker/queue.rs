@@ -163,6 +163,9 @@ pub(crate) struct QueuedItem {
     /// Images attached to the prompt (wire `images`: base64 plus mime
     /// type).
     pub(crate) images: Vec<pa_agent::types::ImageContent>,
+    /// User-named media paths (wire `mediaPaths`) expanded by the engine
+    /// once the live model's input facts are known.
+    pub(crate) media_paths: Vec<String>,
     pub(crate) done: Option<oneshot::Sender<TurnSettle>>,
     /// The item shows in the queue projection and projects the active-action
     /// phases; injected continuations and a direct prompt admission stay invisible.
@@ -177,6 +180,19 @@ pub(crate) struct QueuedItem {
 
 /// Parse the wire `images` array: entries without payload data or a
 /// mime type are dropped, not failed — the text still admits.
+pub(crate) fn parse_media_paths(payload: &Value) -> Vec<String> {
+    let Some(paths) = payload.get("mediaPaths").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<String> = Vec::new();
+    for path in paths.iter().filter_map(Value::as_str) {
+        if !path.is_empty() && !parsed.iter().any(|seen| seen == path) {
+            parsed.push(path.to_string());
+        }
+    }
+    parsed
+}
+
 pub(crate) fn parse_prompt_images(payload: &Value) -> Vec<pa_agent::types::ImageContent> {
     let Some(images) = payload.get("images").and_then(Value::as_array) else {
         return Vec::new();
@@ -192,6 +208,7 @@ pub(crate) fn parse_prompt_images(payload: &Value) -> Vec<pa_agent::types::Image
             Some(pa_agent::types::ImageContent {
                 data: data.to_string(),
                 mime_type: mime_type.to_string(),
+                rest: serde_json::Map::new(),
             })
         })
         .collect()
@@ -410,6 +427,7 @@ pub(crate) fn restore_queue_snapshot(
                     queue_key: record.queue_key,
                     admission_id: None,
                     images: Vec::new(),
+                    media_paths: Vec::new(),
                     done: None,
                     queue_visible: record.queue_visible,
                     policy,
@@ -455,6 +473,7 @@ pub(crate) fn admit_goal_follow_up(
             queue_key: None,
             admission_id: None,
             images: follow_up.request.images,
+            media_paths: Vec::new(),
             done: None,
             queue_visible: false,
             policy: TurnPolicy::Injected,
@@ -529,6 +548,7 @@ pub(crate) fn admit_bash_completion_notice(
             queue_key: None,
             admission_id: None,
             images: Vec::new(),
+            media_paths: Vec::new(),
             done: None,
             queue_visible,
             policy,

@@ -158,6 +158,7 @@ pub(crate) fn admit(engine: &AgentSessionEngine, message: String, events: &mut V
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message,
             source: "user".to_string(),
             agent_message_id: None,
@@ -234,6 +235,7 @@ pub(crate) fn admit_parked(
             PromptRequest {
                 batch: Vec::new(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 message,
                 source: "user".to_string(),
                 agent_message_id: None,
@@ -354,6 +356,7 @@ fn run_prompts(
             PromptRequest {
                 batch: Vec::new(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 message: prompt.to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,
