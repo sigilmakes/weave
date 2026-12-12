@@ -668,15 +668,11 @@ fn packaging_dry_run_produces_artifact() {
         "skills missing"
     );
     assert!(stage.join("LICENSE").is_file(), "license missing");
-    // The bundled catalog assets ride beside the executable (spec §3.2:
+    // The bundled model catalog rides beside the executable (spec §3.2:
     // the runtime resolves <packageDir>/models.bundled.json).
     assert!(
         stage.join("models.bundled.json").is_file(),
         "bundled model catalog missing from the staged layout"
-    );
-    assert!(
-        stage.join("mcp-services.bundled.json").is_file(),
-        "bundled MCP service catalog missing from the staged layout"
     );
     // .venv handling (the TS installer exclusion set): dev caches never ship.
     assert!(

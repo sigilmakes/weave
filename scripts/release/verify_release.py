@@ -51,11 +51,10 @@ EXPECTED_TOP_LEVEL = {
     "LICENSE",
     "README.md",
     "package.json",
-    # The bundled catalog assets (spec §3.2): the installed artifact must
-    # contain both, and they must pass the same validation gates the packer
+    # The bundled model catalog (spec §3.2): the installed artifact must
+    # contain it, and it must pass the same validation gate the packer
     # enforced at assembly time.
     "models.bundled.json",
-    "mcp-services.bundled.json",
 }
 CONTINUOUS_EXTRA_TOP_LEVEL = {"package.json"}
 
