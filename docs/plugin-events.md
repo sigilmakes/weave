@@ -36,9 +36,10 @@ active branch at grant time.
 The source may be omitted when the plugin declares exactly one active source.
 Modes form a ceiling: `observe < react < prompt`. A producer may request a
 lower mode per event. An omitted `mode` follows the effective grant: the lower
-of the live subscription and the handoff ceiling. A mode-only `/events` change lowers every live handoff for that source in
-place; raising a mode beyond a handoff's minted ceiling needs a fresh handoff.
-An explicit producer mode can only lower the effective grant.
+of the live subscription and the handoff ceiling. A mode-only `/events` change updates every live handoff for that source in
+place, so an active watch follows it without a restart. This is a host-owned
+grant update; an external producer holding the token cannot change it, and an
+explicit event mode can only lower the effective grant.
 
 A plugin's own export or command may also call:
 
@@ -53,8 +54,8 @@ ctx.call("events.handoff", { source = "mpv" })
 commands. Hooks, providers, and context-strategy callbacks cannot issue grants.
 A mode-only subscription change preserves the current media consent; `/events
 off` then a fresh subscription, or a plugin `events.subscribe({media = false})`,
-drops it. An active handoff follows the lower of the live subscription and its
-minted ceiling for both mode and media.
+drops it. An active handoff follows the live subscription for both mode and
+media; `/events` updates it in place, while the producer cannot alter it.
 
 ## Local helper handoff
 

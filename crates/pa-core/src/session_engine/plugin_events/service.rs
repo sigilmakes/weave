@@ -695,10 +695,10 @@ impl PluginEvents {
                 (subscription.plugin.clone(), subscription.source.clone()),
                 subscription.clone(),
             );
-        // A subscription change can lower a live handoff's ceiling, never
-        // raise it; only a fresh explicit handoff can grant more. Keeping the
-        // same branch also stops a sibling-branch change from repurposing an
-        // old token.
+        // /events is a host-owned grant update: every live handoff for this
+        // source follows the new mode/media on the same branch, so an active
+        // watch changes without a restart. An external producer can never make
+        // this change; it only holds the token.
         {
             let mut handoffs = self
                 .inner
@@ -709,10 +709,9 @@ impl PluginEvents {
                 if handoff.plugin == subscription.plugin
                     && handoff.source == subscription.source
                     && handoff.session_id == self.inner.session_id
-                    && handoff.branch_id == subscription.branch_id
                 {
-                    handoff.mode = handoff.mode.min(subscription.mode);
-                    handoff.allow_media &= subscription.allow_media;
+                    handoff.mode = subscription.mode;
+                    handoff.allow_media = subscription.allow_media;
                     handoff.consent_id.clone_from(&subscription.consent_id);
                 }
             }
@@ -926,10 +925,10 @@ impl PluginEvents {
                 return PluginEventReceipt::rejected("not-subscribed", "consent was rotated");
             }
         }
-        // The effective grant is the lower of the live subscription and the
-        // handoff's minted ceiling (a subscription change can only lower it).
-        // An omitted or explicit mode uses that grant; raising it needs a
-        // fresh handoff. Media follows the same effective grant.
+        // The live subscription is the grant and /events keeps live handoffs
+        // in sync with it. An omitted or explicit mode uses the lower of the
+        // live mode and the handoff ceiling; an external producer cannot raise
+        // either. Media follows the same grant.
         let requested = match event.mode.as_deref() {
             None => subscription.mode,
             Some(value) => match PluginEventMode::parse(value) {
@@ -2038,14 +2037,13 @@ mod tests {
             matches!(
                 third_receipt,
                 PluginEventReceipt::Accepted {
-                    delivery: PluginEventMode::React,
+                    delivery: PluginEventMode::Prompt,
                     ..
                 }
             ),
             "{third_receipt:?}"
         );
-        // A subscription raise lowers nothing and cannot raise the minted
-        // token; a fresh explicit handoff is required for the higher mode.
+        // A fresh explicit handoff also carries the raised live grant.
         {
             let mut state = events.inner.state.lock().unwrap();
             state.rate.clear();
