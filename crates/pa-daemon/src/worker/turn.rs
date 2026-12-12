@@ -345,6 +345,7 @@ impl TurnRunner {
                 .collect(),
             message: first.message.clone(),
             images: first.images.clone(),
+            media_paths: first.media_paths.clone(),
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: first.custom_message.clone(),

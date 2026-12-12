@@ -37,6 +37,7 @@ pub(crate) enum TurnPrompt {
     User {
         text: String,
         images: Vec<pa_agent::types::ImageContent>,
+        audios: Vec<pa_agent::types::AudioContent>,
         batch: Vec<crate::engine::PromptBatchRow>,
     },
     /// An injected custom row (goal continuations, RLM child terminal

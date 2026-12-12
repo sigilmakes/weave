@@ -244,6 +244,7 @@ impl SessionEngine for ScriptedEngine {
                 batch: Vec::new(),
                 message: goal.message.clone(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: Some(json!({

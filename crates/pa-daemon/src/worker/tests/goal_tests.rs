@@ -109,6 +109,7 @@ async fn compact_with_active_goal_and_parked_work_skips_the_mint() {
             queue_key: None,
             admission_id: None,
             images: Vec::new(),
+            media_paths: Vec::new(),
             done: None,
             queue_visible: true,
             policy: TurnPolicy::Queued,

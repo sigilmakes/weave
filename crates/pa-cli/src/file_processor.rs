@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use pa_agent::types::{AudioContent, ImageContent};
+use serde_json::Map as JsonMap;
 
 /// 4.5MB of base64 payload, headroom below the provider's 5MB limit.
 const DEFAULT_MAX_BYTES: usize = 4_500_000;
@@ -180,7 +181,7 @@ pub fn process_file_arguments(
                     processed.images.push(ImageContent {
                         data: image.data,
                         mime_type: image.mime_type,
-                        rest: serde_json::Map::new(),
+                        rest: JsonMap::new(),
                     });
                     let _ = writeln!(processed.text, "<file name=\"{resolved}\"></file>");
                 }
@@ -316,6 +317,7 @@ mod tests {
                         audios: vec![AudioContent {
                             data: "UklGRg==".to_string(),
                             mime_type: "audio/wav".to_string(),
+                            rest: JsonMap::new(),
                         }],
                     });
                 }
@@ -327,10 +329,12 @@ mod tests {
                     images: vec![ImageContent {
                         data: "ZnJhbWU=".to_string(),
                         mime_type: "image/jpeg".to_string(),
+                        rest: JsonMap::new(),
                     }],
                     audios: vec![AudioContent {
                         data: "YXVkaW8=".to_string(),
                         mime_type: "audio/wav".to_string(),
+                        rest: JsonMap::new(),
                     }],
                 })
             })
@@ -461,6 +465,7 @@ mod tests {
             vec![AudioContent {
                 data: "UklGRg==".to_string(),
                 mime_type: "audio/wav".to_string(),
+                rest: JsonMap::new(),
             }]
         );
         assert!(expanded.images.is_empty());

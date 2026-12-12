@@ -303,6 +303,7 @@ mod tests {
                 queue_key: None,
                 admission_id: None,
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 done: None,
                 queue_visible: true,
                 policy: crate::worker::TurnPolicy::Queued,

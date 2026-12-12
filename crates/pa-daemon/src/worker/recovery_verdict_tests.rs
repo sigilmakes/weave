@@ -64,6 +64,7 @@ async fn idle_time_injected_admission_is_busy_evidence() {
             request: crate::engine::PromptRequest {
                 message: "continue the mission".to_string(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,

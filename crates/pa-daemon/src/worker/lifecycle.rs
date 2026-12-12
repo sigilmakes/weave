@@ -476,6 +476,7 @@ impl Worker {
                                 queue_key: None,
                                 admission_id: None,
                                 images: continuation.request.images,
+                                media_paths: Vec::new(),
                                 done: None,
                                 queue_visible: false,
                                 policy: TurnPolicy::Injected,

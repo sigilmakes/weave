@@ -1489,12 +1489,22 @@ async fn run_prompts_and_emit(
     // Management results are visible but do not enter the live model context or history.
     let mut management_result: Option<String> = None;
     let mut surfaced_plugin_jobs = std::collections::HashSet::new();
+    // Video expands through the kernel's Python reader, so make sure the
+    // interpreter and the media skills are installed before the first attempt.
+    // Audio reads natively; a failed warm-up still becomes a named refusal.
+    if options
+        .initial_media_paths
+        .iter()
+        .any(|path| pa_core::media_attach::requires_kernel(std::path::Path::new(path)))
+    {
+        let _ = engine.ensure_kernel().await;
+    }
     // `@file` media expands here, after model resolution, from the model's live
     // input modes. Refusals already travel as named text blocks.
     let expanded_media = crate::file_processor::expand_media_paths(
         &options.initial_media_paths,
         model.supports_image_input(),
-        model.supports_audio_input(),
+        model.supports_audio_user_content(),
         &crate::file_processor::CoreMediaExpander,
     )
     .await;

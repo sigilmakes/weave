@@ -39,6 +39,7 @@ pub(super) fn park_steering_row(worker: &Worker, body: &str) {
         queue_key: None,
         admission_id: None,
         images: Vec::new(),
+        media_paths: Vec::new(),
         done: None,
         queue_visible: true,
         policy: TurnPolicy::Queued,

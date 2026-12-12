@@ -493,6 +493,7 @@ mod tests {
             PromptRequest {
                 batch: Vec::new(),
                 images: one_image(),
+                media_paths: Vec::new(),
                 message: "describe this".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,
@@ -562,6 +563,7 @@ mod tests {
             PromptRequest {
                 batch: Vec::new(),
                 images: one_image(),
+                media_paths: Vec::new(),
                 message: "describe this".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,

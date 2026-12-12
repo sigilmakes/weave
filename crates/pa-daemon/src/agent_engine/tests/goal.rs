@@ -133,6 +133,7 @@ fn goal_start_keeps_the_prompt_images_on_the_context_row() {
                 mime_type: "image/png".to_string(),
                 rest: serde_json::Map::new(),
             }],
+            media_paths: Vec::new(),
             message: "/goal describe the attachment".to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -854,6 +855,7 @@ fn injected_custom_turn_holds_one_representation() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: notice_text.to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -1060,6 +1062,7 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
             PromptRequest {
                 batch: Vec::new(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 message: "held turn".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,

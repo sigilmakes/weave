@@ -1,10 +1,11 @@
 //! The input handlers behind dispatch: prompt delivery, queue
 //! operations, and agent-message delivery.
 use super::{
-    enqueue_priority, hold_is_protected, json, oneshot, parse_custom_message, parse_prompt_images,
-    response_success, sender_is_child_of, AgentFamilyRelationship, AgentMessagePromptPayload, Lane,
-    QueueCheckpoint, QueuePriority, QueuedItem, TurnPolicy, Worker, AGENT_MESSAGE_SOURCE,
-    DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION, QUEUED_INPUT_SUSPENDED,
+    enqueue_priority, hold_is_protected, json, oneshot, parse_custom_message, parse_media_paths,
+    parse_prompt_images, response_success, sender_is_child_of, AgentFamilyRelationship,
+    AgentMessagePromptPayload, Lane, QueueCheckpoint, QueuePriority, QueuedItem, TurnPolicy,
+    Worker, AGENT_MESSAGE_SOURCE, DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
+    QUEUED_INPUT_SUSPENDED,
 };
 
 use serde_json::Value;
@@ -34,7 +35,8 @@ impl Worker {
             .unwrap_or_default();
         // TS has no empty check; this port still rejects a prompt with neither text nor images.
         let images = parse_prompt_images(payload);
-        if message.is_empty() && images.is_empty() {
+        let media_paths = parse_media_paths(payload);
+        if message.is_empty() && images.is_empty() && media_paths.is_empty() {
             return response_failure(None, "prompt", "Prompt cannot be empty", None);
         }
         let streaming_behavior = payload.get("streamingBehavior").and_then(Value::as_str);
@@ -141,6 +143,7 @@ impl Worker {
                 queue_key: None,
                 admission_id: admission_id.clone(),
                 images: images.clone(),
+                media_paths: media_paths.clone(),
                 done,
                 queue_visible: queued_behind_work,
                 policy: if queued_behind_work {
@@ -215,6 +218,7 @@ impl Worker {
         }
         let mut core = self.core.lock().unwrap();
         let images = parse_prompt_images(payload);
+        let media_paths = parse_media_paths(payload);
         let item = QueuedItem {
             priority: if custom_message.is_some() {
                 QueuePriority::Background
@@ -228,6 +232,7 @@ impl Worker {
             queue_key: None,
             admission_id: None,
             images,
+            media_paths,
             done: None,
             queue_visible: true,
             policy: TurnPolicy::Queued,
@@ -392,6 +397,7 @@ impl Worker {
                 queue_key: None,
                 admission_id: None,
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 done: None,
                 queue_visible: true,
                 policy: TurnPolicy::Injected,

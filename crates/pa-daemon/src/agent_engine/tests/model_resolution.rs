@@ -1036,6 +1036,7 @@ fn agent_engine_reports_model_resolution_failures() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "hi".to_string(),
             source: "user".to_string(),
             agent_message_id: None,

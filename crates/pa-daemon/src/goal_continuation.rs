@@ -530,6 +530,7 @@ fn goal_prompt_request(message: &pa_types::session::CustomMessage) -> PromptRequ
     PromptRequest {
         message: message.content.text(),
         images: Vec::new(),
+        media_paths: Vec::new(),
         source: "user".to_string(),
         agent_message_id: None,
         custom_message: Some(crate::session_commands::custom_message_value(message)),

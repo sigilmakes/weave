@@ -1024,6 +1024,7 @@ mod refresh_tests {
             crate::engine::PromptRequest {
                 message: "hello".into(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 source: "user".into(),
                 agent_message_id: None,
                 custom_message: None,

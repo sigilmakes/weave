@@ -24,6 +24,13 @@ pub struct MediaPath {
 pub fn collect_media_paths(text: &str, cwd: &Path) -> Vec<MediaPath> {
     parse_tokens(text)
         .into_iter()
+        .filter(|raw| {
+            let resolved = resolve_path(raw, cwd);
+            resolved.exists()
+                || raw.contains('/')
+                || raw.starts_with("~/")
+                || has_media_extension(raw)
+        })
         .map(|raw| {
             let resolved = resolve_path(&raw, cwd);
             let missing = !resolved.exists();
@@ -34,6 +41,35 @@ pub fn collect_media_paths(text: &str, cwd: &Path) -> Vec<MediaPath> {
             }
         })
         .collect()
+}
+
+/// Extensions that name media even when the file is missing. A bare `@here`
+/// mention stays ordinary text; `@missing.wav` is a missing attachment.
+fn has_media_extension(raw: &str) -> bool {
+    let extension = Path::new(raw)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        extension.as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "wav"
+                | "mp3"
+                | "m4a"
+                | "ogg"
+                | "flac"
+                | "webm"
+                | "mp4"
+                | "mov"
+                | "mkv"
+                | "avi"
+        )
+    )
 }
 
 /// The raw token bodies (without `@`) in text order.
@@ -203,6 +239,7 @@ mod tests {
         );
         assert_eq!(collect_media_paths("just @ here", &dir), Vec::new());
         assert_eq!(collect_media_paths("@@clip.wav", &dir), Vec::new());
+        assert_eq!(collect_media_paths("ping @here", &dir), Vec::new());
     }
 
     #[test]

@@ -164,6 +164,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
                     agent_message: None,
                     admission_id: None,
                     images: Vec::new(),
+                    media_paths: Vec::new(),
                     queue_key,
                     done: Some(done_tx),
                     queue_visible: true,

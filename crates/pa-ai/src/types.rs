@@ -146,7 +146,7 @@ pub trait ModelExt {
     /// Whether the model accepts audio input blocks.
     fn supports_audio_input(&self) -> bool;
     /// Whether this model's transport encodes an audio block in a user
-    /// message. Google and the OpenAI Responses APIs carry it; a model that
+    /// message. Google and the `OpenAI` Responses APIs carry it; a model that
     /// merely accepts audio input on a text-only transport does not.
     fn supports_audio_user_content(&self) -> bool;
     /// Whether this model's transport can carry an audio block inside a tool

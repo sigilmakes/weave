@@ -72,6 +72,7 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
             PromptRequest {
                 batch: Vec::new(),
                 images: Vec::new(),
+                media_paths: Vec::new(),
                 message: "hello".to_string(),
                 source: "user".to_string(),
                 agent_message_id: None,
@@ -187,6 +188,7 @@ fn abort_at_registered_run_start_preserves_the_accepted_turn_without_a_provider_
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "held turn for the racing abort".to_string(),
             source: "user".to_string(),
             agent_message_id: None,
@@ -675,6 +677,7 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
                 PromptRequest {
                     batch: Vec::new(),
                     images: Vec::new(),
+                    media_paths: Vec::new(),
                     message: "run the wedge cell".to_string(),
                     source: "user".to_string(),
                     agent_message_id: None,

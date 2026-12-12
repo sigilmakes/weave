@@ -22,6 +22,7 @@
 // A test binary's own TMPDIR: fixtures the suite leaves behind die with the process.
 #[cfg(test)]
 use pa_test_scratch as _;
+pub mod media_attach;
 pub(crate) mod tools;
 
 // Tool-definition contract.

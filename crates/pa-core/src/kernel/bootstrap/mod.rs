@@ -38,7 +38,7 @@ pub struct KernelPythonSkill {
 
 /// The default extra packages pre-installed in the kernel venv and promised to
 /// the model in the system prompt.
-pub const DEFAULT_RLM_EXTRA_PACKAGES: [(&str, &str, &str); 12] = [
+pub const DEFAULT_RLM_EXTRA_PACKAGES: [(&str, &str, &str); 14] = [
     // (uvArg, importName, promptLabel)
     ("requests", "requests", "requests"),
     ("httpx", "httpx", "httpx"),
@@ -52,6 +52,9 @@ pub const DEFAULT_RLM_EXTRA_PACKAGES: [(&str, &str, &str); 12] = [
     ("lxml", "lxml", "lxml"),
     ("pydantic", "pydantic", "pydantic"),
     ("tyro", "tyro", "tyro"),
+    // Local media readers: PyAV decodes audio and video frames, Pillow prepares images.
+    ("av", "av", "av (PyAV)"),
+    ("pillow", "PIL", "PIL (Pillow)"),
 ];
 
 /// Whether `python` can serve as the kernel interpreter: it must carry a current

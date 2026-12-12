@@ -345,6 +345,7 @@ fn branch_summary_ack_failure_reaches_no_model() {
             message: "must not persist after failed build".to_owned(),
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             source: "user".to_owned(),
             agent_message_id: None,
             custom_message: None,

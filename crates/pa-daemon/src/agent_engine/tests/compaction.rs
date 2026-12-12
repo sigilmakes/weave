@@ -1062,6 +1062,7 @@ fn threshold_below_the_headroom_stays_silent() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
+            media_paths: Vec::new(),
             message: "a small turn".to_string(),
             source: "user".to_string(),
             agent_message_id: None,

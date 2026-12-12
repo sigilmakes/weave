@@ -204,6 +204,7 @@ impl Worker {
                         .map(str::to_string),
                     admission_id: None,
                     images: crate::worker::parse_prompt_images(payload),
+                    media_paths: Vec::new(),
                     done: None,
                     // TS restores the action's own visibility flag; the stored default is visible.
                     queue_visible: payload
