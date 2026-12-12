@@ -3,6 +3,10 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.5.1] - 2026-12-12
+
+- `read_audio` now probes the selected stream through PyAV's public `codec_context`, restoring audio reads on the PyAV 18.x kernels installed by fresh 0.5.0 deployments. PyAV 18.1.1 no longer exposes `stream.cctx`, so the previous probe raised `AttributeError` before decoding. A synthetic-WAV regression covers the public `probe_audio` path; the read-audio suite passes on PyAV 18.1.1 and 19.1.0.
+
 ## [0.5.0] - 2026-12-12
 
 - `read_image`, `read_audio`, and `read_video` are prepared Python kernel readers. Image input keeps the existing resize and format rules. Audio decodes a bounded local range to mono 24 kHz WAV with PyAV. Video decodes a bounded clip to timestamped JPEG frames plus synchronized audio; video never travels as a native video block and is never transcribed.
