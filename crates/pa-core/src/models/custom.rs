@@ -364,6 +364,7 @@ fn model_inputs(values: Option<&Vec<String>>) -> Vec<ModelInput> {
                 .iter()
                 .map(|item| match item.as_str() {
                     "image" => ModelInput::Image,
+                    "audio" => ModelInput::Audio,
                     _ => ModelInput::Text,
                 })
                 .collect()
@@ -665,6 +666,26 @@ mod tests {
         assert_eq!(result.models[0].id, "llama3");
         assert_eq!(result.models[0].base_url, "http://localhost:11434");
         assert_eq!(result.models[0].context_window, 128_000);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn custom_model_inputs_keep_audio() {
+        let result = load_custom_models(
+            r#"{ "providers": { "custom": {
+                "baseUrl": "http://x",
+                "apiKey": "none",
+                "api": "openai-responses",
+                "models": [ { "id": "audio-model", "input": ["text", "image", "audio"] } ]
+            } } }"#,
+            &|_| false,
+            &|_| None,
+        );
+        assert!(result.error.is_none());
+        assert_eq!(
+            result.models[0].input,
+            vec![ModelInput::Text, ModelInput::Image, ModelInput::Audio]
+        );
     }
 
     #[pa_test_scratch::pa_test]
