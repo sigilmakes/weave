@@ -279,8 +279,9 @@ mod tests {
     fn assembles_the_layered_prompt_for_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let agent = dir.path().join("agent");
-    std::fs::create_dir_all(&agent).unwrap();
-    let (breakdown, errors) = assemble_breakdown(dir.path(), Some("mock/mock-1"), &agent).unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        let (breakdown, errors) =
+            assemble_breakdown(dir.path(), Some("mock/mock-1"), &agent).unwrap();
         assert!(errors.is_empty());
         assert!(breakdown.assembled.starts_with("# weave harness"));
         assert!(breakdown
@@ -338,11 +339,9 @@ mod tests {
             vision.assembled.contains("this model can see images"),
             "the dump must read the resolved model's image input"
         );
-        assert!(
-            !vision
-                .assembled
-                .contains("Image input: this model cannot see images")
-        );
+        assert!(!vision
+            .assembled
+            .contains("Image input: this model cannot see images"));
 
         let (text, _) = assemble_breakdown(dir.path(), Some("fixture/text-model"), &agent).unwrap();
         assert!(text.assembled.contains("this model cannot see images"));
