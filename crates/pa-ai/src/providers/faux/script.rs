@@ -42,6 +42,21 @@ pub fn parse_faux_script(script: &Value) -> Result<FauxScript, String> {
     let Some(object) = script.as_object() else {
         return Err("the faux script must be a JSON object".to_string());
     };
+    let input = match object.get("input").and_then(Value::as_array) {
+        Some(modes) => modes
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|mode| match mode {
+                "image" => crate::types::ModelInput::Image,
+                "audio" => crate::types::ModelInput::Audio,
+                _ => crate::types::ModelInput::Text,
+            })
+            .collect(),
+        None => vec![
+            crate::types::ModelInput::Text,
+            crate::types::ModelInput::Image,
+        ],
+    };
     let model = FauxModelDefinition {
         id: object
             .get("modelId")
@@ -61,28 +76,7 @@ pub fn parse_faux_script(script: &Value) -> Result<FauxScript, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         ),
-        input: Some(
-            object
-                .get("input")
-                .and_then(Value::as_array)
-                .map(|modes| {
-                    modes
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|mode| match mode {
-                            "image" => crate::types::ModelInput::Image,
-                            "audio" => crate::types::ModelInput::Audio,
-                            _ => crate::types::ModelInput::Text,
-                        })
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    vec![
-                        crate::types::ModelInput::Text,
-                        crate::types::ModelInput::Image,
-                    ]
-                }),
-        ),
+        input: Some(input),
         cost: None,
         context_window: Some(
             object
