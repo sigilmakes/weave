@@ -49,6 +49,7 @@ fn heartbeat_job(
         last_skipped_at: None,
         last_error: None,
         run_count: 0,
+        missed_runs: 0,
     }
 }
 

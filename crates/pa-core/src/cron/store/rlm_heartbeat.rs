@@ -52,9 +52,6 @@ impl AgentCronJobStore {
     ) -> anyhow::Result<AgentCronJob> {
         let now = input.now.unwrap_or_else(now_millis);
         let parsed = parse_agent_cron_schedule(&input.schedule_text, now)?;
-        if parsed.0.kind == ScheduleKind::Once {
-            anyhow::bail!("RLM heartbeat schedule must be recurring");
-        }
         let prompt = input.prompt.trim();
         if prompt.is_empty() {
             anyhow::bail!("RLM heartbeat instruction cannot be empty");
@@ -84,6 +81,7 @@ impl AgentCronJobStore {
             last_skipped_at: None,
             last_error: None,
             run_count: 0,
+            missed_runs: 0,
         };
         let mut jobs = self.read_jobs();
         jobs.push(job.clone());
@@ -137,28 +135,42 @@ impl AgentCronJobStore {
                 }
                 if let Some(schedule_text) = &update.schedule_text {
                     match parse_agent_cron_schedule(schedule_text, now) {
-                        Ok(parsed) if parsed.0.kind != ScheduleKind::Once => {
+                        Ok(parsed) => {
                             next.schedule = parsed.0;
-                            next.next_run_at = if next.status == JobStatus::Paused {
+                            // A paused one-shot keeps its target: resuming it
+                            // must not recompute a relative delay.
+                            next.next_run_at = if next.status == JobStatus::Paused
+                                && next.schedule.kind != ScheduleKind::Once
+                            {
                                 None
                             } else {
                                 Some(iso_from_millis(parsed.1))
                             };
                         }
-                        _ => return job,
+                        Err(_) => return job,
                     }
                 }
                 match update.status {
                     Some(RlmHeartbeatStatusUpdate::Pause) => {
                         next.status = JobStatus::Paused;
-                        next.next_run_at = None;
+                        if next.schedule.kind != ScheduleKind::Once {
+                            next.next_run_at = None;
+                        }
                     }
                     Some(RlmHeartbeatStatusUpdate::Resume) => {
                         next.status = JobStatus::Active;
-                        next.next_run_at = next_run_at_for_schedule(&next.schedule, now)
-                            .ok()
-                            .flatten()
-                            .map(iso_from_millis);
+                        if next.schedule.kind == ScheduleKind::Once {
+                            // A consumed one-shot has no target left; the
+                            // update is rejected rather than firing at "now".
+                            if next.next_run_at.is_none() {
+                                return job;
+                            }
+                        } else {
+                            next.next_run_at = next_run_at_for_schedule(&next.schedule, now)
+                                .ok()
+                                .flatten()
+                                .map(iso_from_millis);
+                        }
                     }
                     None => {}
                 }
@@ -173,7 +185,7 @@ impl AgentCronJobStore {
                 return Ok(Some(updated_job.clone()));
             }
             anyhow::bail!(
-                "RLM heartbeat update rejected (empty instruction or non-recurring schedule)"
+                "RLM heartbeat update rejected (empty instruction, invalid schedule, or a consumed one-shot)"
             );
         }
         Ok(None)

@@ -5,33 +5,52 @@ description: Manage agent-owned RLM heartbeats from the Python REPL. Use when th
 
 # RLM Heartbeat
 
-RLM heartbeats are internal recurring prompts for the current agent session.
+RLM heartbeats are internal scheduled prompts for the current agent session.
 They are separate from the user's visible `/heartbeat`: this skill cannot read,
 replace, pause, resume, or clear that user-level heartbeat.
 
 Call directly from the Python REPL:
 
 ```python
-await rlm_heartbeat.create("check test progress", interval="5m", label="tests")
+await rlm_heartbeat.create("check test progress", schedule="every 5m", label="tests")
 await rlm_heartbeat.create("watch build", delivery_mode="follow_up")
+await rlm_heartbeat.create("re-check after the deploy", schedule="in 20m")
+await rlm_heartbeat.create("daily review", schedule="at 2026-12-13 09:00")
 await rlm_heartbeat.list()
 await rlm_heartbeat.update("job-id", status="pause")
 await rlm_heartbeat.delete("job-id")
 ```
+
+## Schedules
+
+`schedule` accepts:
+
+- a cron expression, unchanged (`"*/10 * * * *"`, `"@hourly"`);
+- an interval of at least 10 seconds (`"every 30s"`, `"each 2h"`);
+- a one-shot delay (`"in 20m"`);
+- a local wall-clock one-shot (`"at 2026-12-13 09:00"`), or an ISO
+  timestamp with `Z`/an explicit offset.
+
+A one-shot fires once, then reports `completed` and is not replayed after a
+daemon restart. A paused one-shot keeps its target. The listing's
+`next_run_at_local` is the local wall clock; `missed_runs` counts occurrences
+skipped while the daemon was down (the first due occurrence still fires once).
 
 ## API
 
 - `await rlm_heartbeat.list(include_inactive=False)` — list this session's
   internal RLM heartbeats. By default this includes active and paused entries.
 - `await rlm_heartbeat.create(instruction, interval=None, label=None,
-  delivery_mode=None)` — create a recurring heartbeat for this session. The
-  default interval is every 5 minutes. Multiple RLM heartbeats may run at once;
+  delivery_mode=None, schedule=None)` — create a heartbeat for this session.
+  The default is every 5 minutes. Pass `schedule` for a cron, interval,
+  one-shot delay, or local at-time; `interval` is the older name for the same
+  field and cannot be combined with it. Multiple heartbeats may run at once;
   use labels to distinguish them. `delivery_mode` is `"steer"` (default) or
   `"follow_up"`.
 - `await rlm_heartbeat.update(id, instruction=None, interval=None, label=None,
-  status=None, delivery_mode=None)` — update one RLM heartbeat by id. `status`
-  may be `"pause"` or `"resume"`; `delivery_mode` may be `"steer"` or
-  `"follow_up"`.
+  status=None, delivery_mode=None, schedule=None)` — update one RLM heartbeat
+  by id. `status` may be `"pause"` or `"resume"`; `delivery_mode` may be
+  `"steer"` or `"follow_up"`. A one-shot keeps its target while paused.
 - `await rlm_heartbeat.delete(id)` — cancel one RLM heartbeat by id.
 
 ## Delivery mode

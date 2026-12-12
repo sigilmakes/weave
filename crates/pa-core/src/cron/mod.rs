@@ -88,6 +88,17 @@ pub struct AgentCronJob {
     pub last_error: Option<String>,
     #[serde(rename = "runCount", default)]
     pub run_count: u64,
+    /// Time-schedule occurrences skipped because the daemon was down: the
+    /// first due occurrence fires once and this counts the rest.
+    #[serde(rename = "missedRuns", default, skip_serializing_if = "is_zero_count")]
+    pub missed_runs: u64,
+}
+
+// serde's `skip_serializing_if` calls `fn(&T) -> bool`; the borrow is the
+// contract, not a size decision.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,10 +173,14 @@ pub fn parse_agent_cron_schedule(
             }
         }
     }
-    // `at <ISO date>`: one-shot.
+    // `at <ISO date | local date time>`: one-shot. A value without an
+    // explicit offset is read on the local wall clock.
     if lower.starts_with("at ") {
-        let when = parse_iso_millis(text[3..].trim())
-            .ok_or_else(|| anyhow::anyhow!("Invalid one-shot schedule. Use: at <ISO date>"))?;
+        let when = parse_at_time(text[3..].trim()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid one-shot schedule. Use: at <YYYY-MM-DD HH:MM[:SS]> or an ISO date"
+            )
+        })?;
         if when <= now_millis {
             anyhow::bail!("One-shot schedule must be in the future");
         }
@@ -188,6 +203,86 @@ pub fn parse_agent_cron_schedule(
         },
         next_run_at,
     ))
+}
+
+/// Parse one `at` timestamp. A value with `Z` or an explicit `+HH:MM`
+/// offset is absolute; a value without one is read on the local wall
+/// clock. `T` and a single space are both accepted as the date/time
+/// separator.
+fn parse_at_time(raw: &str) -> Option<u64> {
+    let normalized = raw.replacen(' ', "T", 1);
+    let (_, time) = normalized.split_once('T')?;
+    if !time.contains(':') {
+        return None;
+    }
+    if normalized.ends_with('Z')
+        || time.contains('+')
+        || time.get(1..).is_some_and(|rest| rest.contains('-'))
+    {
+        return parse_iso_millis(&normalized);
+    }
+    let naive = parse_iso_millis(&format!("{normalized}Z"))?;
+    // Two passes settle the offset across a DST boundary: the first reads
+    // the offset at the naive instant, the second at the shifted instant.
+    let first = shift_local(naive, local_offset_ms(naive))?;
+    shift_local(naive, local_offset_ms(first))
+}
+
+fn shift_local(naive: u64, offset_ms: i64) -> Option<u64> {
+    let shifted = i128::from(naive) - i128::from(offset_ms);
+    u64::try_from(shifted).ok()
+}
+
+/// The local wall clock's offset from UTC at `millis`, in milliseconds.
+fn local_offset_ms(millis: u64) -> i64 {
+    local_time_parts(millis).map_or(0, |parts| parts.6)
+}
+
+/// The local wall-clock rendering of `millis` (ISO 8601 with a numeric
+/// offset). Falls back to UTC when the platform cannot read the local zone.
+#[must_use]
+pub fn format_local_time(millis: u64) -> String {
+    if let Some((year, month, day, hour, minute, second, offset_ms)) = local_time_parts(millis) {
+        let sign = if offset_ms < 0 { '-' } else { '+' };
+        let offset_seconds = offset_ms.unsigned_abs() / 1000;
+        let fraction_ms = millis % 1000;
+        let fraction = if fraction_ms == 0 {
+            String::new()
+        } else {
+            format!(".{fraction_ms:03}")
+        };
+        return format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}{sign}{:02}:{:02}",
+            offset_seconds / 3600,
+            offset_seconds % 3600 / 60
+        );
+    }
+    crate::session::manager::format_iso(i64::try_from(millis).unwrap_or(i64::MAX))
+}
+
+#[cfg(unix)]
+fn local_time_parts(millis: u64) -> Option<(i32, u32, u32, u32, u32, u32, i64)> {
+    let seconds = libc::time_t::try_from(millis / 1000).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `seconds` is a valid `time_t` and `tm` is an owned, zeroed
+    // `struct tm`; `localtime_r` writes only into it.
+    if unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) }.is_null() {
+        return None;
+    }
+    Some((
+        tm.tm_year + 1900,
+        u32::try_from(tm.tm_mon + 1).ok()?,
+        u32::try_from(tm.tm_mday).ok()?,
+        u32::try_from(tm.tm_hour).ok()?,
+        u32::try_from(tm.tm_min).ok()?,
+        u32::try_from(tm.tm_sec).ok()?,
+        tm.tm_gmtoff as i64 * 1000,
+    ))
+}
+
+#[cfg(not(unix))]
+fn local_time_parts(_millis: u64) -> Option<(i32, u32, u32, u32, u32, u32, i64)> {
+    None
 }
 
 fn unit_multiplier(unit: &str, allow_seconds: bool) -> Option<u64> {
@@ -584,6 +679,60 @@ pub fn next_run_at_for_schedule(
     }
 }
 
+/// The next run after a due claim. An interval advances from the fire
+/// instant, matching the pre-existing rollover, so a downtime backlog
+/// collapses into one fire instead of a burst. A backwards clock leaves a
+/// future slot unchanged. Cron picks its next slot after the claim.
+pub(crate) fn next_claimed_run_at(
+    schedule: &AgentCronSchedule,
+    scheduled_for: Option<u64>,
+    now: u64,
+) -> Option<u64> {
+    match schedule.kind {
+        ScheduleKind::Once => None,
+        ScheduleKind::Interval => {
+            let interval_ms = schedule.interval_ms.filter(|interval| *interval > 0)?;
+            if scheduled_for.is_some_and(|scheduled| now < scheduled) {
+                return scheduled_for;
+            }
+            Some(now.saturating_add(interval_ms))
+        }
+        ScheduleKind::Cron => next_cron_run_after(&schedule.expression, now).ok(),
+    }
+}
+
+/// How many occurrences after the one that fires now were also due while
+/// the daemon was down. The firing occurrence itself is not counted;
+/// cron counting is capped so a long downtime cannot spin the claim path.
+pub(crate) fn missed_schedule_occurrences(
+    schedule: &AgentCronSchedule,
+    scheduled_for: u64,
+    now: u64,
+) -> u64 {
+    if now <= scheduled_for {
+        return 0;
+    }
+    match schedule.kind {
+        ScheduleKind::Once => 0,
+        ScheduleKind::Interval => schedule
+            .interval_ms
+            .filter(|interval| *interval > 0)
+            .map_or(0, |interval_ms| (now - scheduled_for) / interval_ms),
+        ScheduleKind::Cron => {
+            let mut count = 0;
+            let mut cursor = scheduled_for;
+            while let Ok(next) = next_cron_run_after(&schedule.expression, cursor) {
+                if next > now || count >= 10_000 {
+                    break;
+                }
+                count += 1;
+                cursor = next;
+            }
+            count
+        }
+    }
+}
+
 /// One-line job summary (TS format; the local-rendered timestamps are
 /// approximated by UTC).
 #[must_use]
@@ -613,8 +762,13 @@ pub fn format_agent_cron_job(job: &AgentCronJob) -> String {
         JobStatus::Completed => "completed",
         JobStatus::Cancelled => "cancelled",
     };
+    let missed = if job.missed_runs > 0 {
+        format!(" missed={}", job.missed_runs)
+    } else {
+        String::new()
+    };
     format!(
-        "{} {status}{} next={next} last={last}{skipped} runs={} schedule=\"{}\" prompt=\"{preview}\"{error}",
+        "{} {status}{} next={next} last={last}{skipped}{missed} runs={} schedule=\"{}\" prompt=\"{preview}\"{error}",
         job.id, label, job.run_count, job.schedule.expression
     )
 }
@@ -1063,6 +1217,7 @@ mod tests {
             last_run_at: None,
             last_skipped_at: None,
             run_count: 0,
+            missed_runs: 0,
             prompt: "ping".to_string(),
             last_error: None,
         };
@@ -1131,6 +1286,7 @@ mod tests {
             last_run_at: None,
             last_skipped_at: None,
             run_count: 3,
+            missed_runs: 0,
             prompt: "keep   working".to_string(),
             last_error: Some("boom".to_string()),
         };
@@ -1144,5 +1300,75 @@ mod tests {
         assert!(
             formatted.contains("runs=3 schedule=\"every 5m\" prompt=\"keep working\" error=boom")
         );
+    }
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn local_at_time_round_trips_through_the_local_zone() {
+        let target = BASE + 3_600_000;
+        let local = format_local_time(target);
+        let (schedule, next) = parse_agent_cron_schedule(&format!("at {local}"), BASE).unwrap();
+        assert_eq!(schedule.kind, ScheduleKind::Once);
+        assert_eq!(next, target);
+        // The space separator is accepted for the same local timestamp.
+        let spaced = local.replacen('T', " ", 1);
+        let (_, next) = parse_agent_cron_schedule(&format!("at {spaced}"), BASE).unwrap();
+        assert_eq!(next, target);
+        // Without the explicit offset the same wall clock is read locally.
+        let wall_clock = &local[..local.len() - 6];
+        let (_, next) =
+            parse_agent_cron_schedule(&format!("at {}", wall_clock.replacen('T', " ", 1)), BASE)
+                .unwrap();
+        assert_eq!(next, target);
+        // An explicit offset keeps its absolute meaning.
+        let (_, next) = parse_agent_cron_schedule("at 2100-01-01T00:00:00Z", BASE).unwrap();
+        assert_eq!(next, 4_102_444_800_000);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn claims_collapse_interval_downtime() {
+        let schedule = AgentCronSchedule {
+            kind: ScheduleKind::Interval,
+            expression: "every 30s".to_string(),
+            interval_ms: Some(30_000),
+        };
+        let first_next = BASE + 30_000;
+        assert_eq!(
+            next_claimed_run_at(&schedule, Some(first_next), first_next),
+            Some(BASE + 60_000)
+        );
+        // A wake 100 s after the scheduled slot fires once and moves the
+        // next slot one interval past the fire instant instead of
+        // replaying the backlog.
+        let late = BASE + 130_000;
+        assert_eq!(
+            next_claimed_run_at(&schedule, Some(first_next), late),
+            Some(BASE + 160_000)
+        );
+        assert_eq!(missed_schedule_occurrences(&schedule, first_next, late), 3);
+        // A backwards clock leaves a future anchor alone.
+        assert_eq!(
+            next_claimed_run_at(&schedule, Some(first_next), BASE + 5_000),
+            Some(first_next)
+        );
+        let once = AgentCronSchedule {
+            kind: ScheduleKind::Once,
+            expression: "in 10m".to_string(),
+            interval_ms: None,
+        };
+        assert_eq!(next_claimed_run_at(&once, Some(first_next), late), None);
+        assert_eq!(missed_schedule_occurrences(&once, first_next, late), 0);
+    }
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn existing_cron_schedules_keep_their_next_run() {
+        let (schedule, next) = parse_agent_cron_schedule("0 * * * *", BASE).unwrap();
+        assert_eq!(schedule.kind, ScheduleKind::Cron);
+        assert_eq!(next, BASE + 2_800_000); // 22:13:20Z -> 23:00:00Z
+        assert_eq!(
+            next_claimed_run_at(&schedule, Some(next), next),
+            Some(next + 3_600_000)
+        );
+        assert_eq!(missed_schedule_occurrences(&schedule, next, next), 0);
     }
 }

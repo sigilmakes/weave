@@ -336,7 +336,7 @@ impl<H: AgentCronSchedulerHooks + 'static> AgentCronScheduler<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cron::store::CreateAgentCronJobInput;
+    use crate::cron::store::{iso_from_millis, CreateAgentCronJobInput};
     use crate::cron::{AgentCronJob, ScheduleKind};
     use std::sync::atomic::AtomicUsize;
 
@@ -366,6 +366,28 @@ mod tests {
             schedule_text: schedule_text.to_string(),
             now: Some(now),
             ..Default::default()
+        }
+    }
+
+    /// A hooks clock that advances with tokio's paused virtual time, so a
+    /// timer test can sample a long window without waiting on the wall.
+    struct VirtualHooks {
+        start: tokio::time::Instant,
+        base: u64,
+        runs: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl AgentCronSchedulerHooks for VirtualHooks {
+        fn run_job(
+            &self,
+            _job: &AgentCronJob,
+        ) -> impl std::future::Future<Output = anyhow::Result<Option<&'static str>>> + Send
+        {
+            self.runs.lock().unwrap().push(self.now());
+            std::future::ready(Ok(None))
+        }
+        fn now(&self) -> u64 {
+            self.base + self.start.elapsed().as_millis() as u64
         }
     }
 
@@ -763,5 +785,138 @@ mod tests {
         fn now(&self) -> u64 {
             *self.now.lock().unwrap()
         }
+    }
+    /// #197: a session's schedules share one timer; waking it re-evaluates
+    /// the same parked task instead of spawning a second one.
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn one_schedule_holds_one_timer_across_wakes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(AgentCronJobStore::new(dir.path().join("jobs.json")));
+        let now = 1_700_000_000_000;
+        let hooks = Arc::new(CountingHooks {
+            runs: Arc::new(AtomicUsize::new(0)),
+            outcomes: Mutex::new(vec!["ran"]),
+        });
+        let scheduler = AgentCronScheduler::new(store.clone(), hooks);
+        scheduler.start().await;
+        store
+            .create(&input("tick", "every 10m", now))
+            .expect("create job");
+        let first = scheduler
+            .timer
+            .lock()
+            .await
+            .as_ref()
+            .map(tokio::task::JoinHandle::id);
+        assert!(first.is_some(), "the scheduler owns a timer");
+        for _ in 0..5 {
+            scheduler.wake().await;
+        }
+        let again = scheduler
+            .timer
+            .lock()
+            .await
+            .as_ref()
+            .map(tokio::task::JoinHandle::id);
+        assert_eq!(first, again, "wakes reuse the parked timer");
+        scheduler.stop().await;
+    }
+    /// #197: a 30 s interval fires ten times in five minutes with no drift,
+    /// and a ten-minute sample contains no unscheduled wakeups.
+    #[tokio::test(start_paused = true)]
+    #[pa_test_scratch::pa_test]
+    async fn an_interval_keeps_its_cadence_over_a_ten_minute_sample() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(AgentCronJobStore::new(dir.path().join("jobs.json")));
+        let base = 1_700_000_000_000;
+        let hooks = Arc::new(VirtualHooks {
+            start: tokio::time::Instant::now(),
+            base,
+            runs: std::sync::Mutex::new(Vec::new()),
+        });
+        let scheduler = AgentCronScheduler::new(store.clone(), hooks.clone());
+        scheduler.start().await;
+        store
+            .create(&input("tick", "every 30s", base))
+            .expect("create job");
+        scheduler.wake().await;
+        // Let the parked loop observe the new next-run and register its
+        // sleep before the virtual clock moves.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        for step in 1..=20u64 {
+            tokio::time::advance(std::time::Duration::from_secs(30)).await;
+            for _ in 0..100 {
+                if hooks.runs.lock().unwrap().len() >= step as usize {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                hooks.runs.lock().unwrap().len(),
+                step as usize,
+                "fire {step}"
+            );
+            // Let the loop park on the next slot before the clock moves.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+        {
+            let runs = hooks.runs.lock().unwrap();
+            for pair in runs.windows(2) {
+                assert_eq!(pair[1] - pair[0], 30_000, "no cadence drift");
+            }
+        }
+        // A quiet second after the ten-minute sample adds no wakeup.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hooks.runs.lock().unwrap().len(), 20);
+        scheduler.stop().await;
+    }
+    /// #197: an at-time one-shot fires at its target on the shared timer.
+    #[tokio::test(start_paused = true)]
+    #[pa_test_scratch::pa_test]
+    async fn an_at_time_fires_within_two_seconds_of_its_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(AgentCronJobStore::new(dir.path().join("jobs.json")));
+        let base = 1_700_000_000_000;
+        let target = base + 45_000;
+        let hooks = Arc::new(VirtualHooks {
+            start: tokio::time::Instant::now(),
+            base,
+            runs: std::sync::Mutex::new(Vec::new()),
+        });
+        let scheduler = AgentCronScheduler::new(store.clone(), hooks.clone());
+        scheduler.start().await;
+        store
+            .create(&input(
+                "tick",
+                &format!("at {}", iso_from_millis(target)),
+                base,
+            ))
+            .expect("create job");
+        scheduler.wake().await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(44)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(hooks.runs.lock().unwrap().is_empty(), "not early");
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            if !hooks.runs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hooks.runs.lock().unwrap().as_slice(), [target]);
+        scheduler.stop().await;
     }
 }

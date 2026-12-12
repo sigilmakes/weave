@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::cron::store::{
     AgentCronJobStore, CreateAgentCronJobInput, RlmHeartbeatStatusUpdate, RlmHeartbeatUpdate,
 };
-use crate::cron::{AgentCronJob, DeliveryMode, JobStatus};
+use crate::cron::{format_local_time, parse_iso_millis, AgentCronJob, DeliveryMode, JobStatus};
 use crate::goals::{goal_host_response, GoalHostResponse, GoalState, GoalStatus};
 
 use super::goal_driver::{GoalDriver, GoalStateStore};
@@ -26,9 +26,15 @@ pub fn rlm_heartbeat_host_response(job: &AgentCronJob) -> Value {
         "created_at": job.created_at,
         "updated_at": job.updated_at,
         "next_run_at": nullable_string(job.next_run_at.clone()),
+        "next_run_at_local": job
+            .next_run_at
+            .as_deref()
+            .and_then(parse_iso_millis)
+            .map(format_local_time),
         "last_run_at": nullable_string(job.last_run_at.clone()),
         "last_error": nullable_string(job.last_error.clone()),
         "run_count": job.run_count,
+        "missed_runs": job.missed_runs,
     })
 }
 
@@ -228,10 +234,16 @@ pub fn handle_rlm_heartbeat_host_request(
                 anyhow::bail!("rlm_heartbeat.create instruction must be a string");
             };
             let interval = string_field("interval")?;
+            let schedule = string_field("schedule")?;
+            if interval.is_some() && schedule.is_some() {
+                anyhow::bail!("rlm_heartbeat.create accepts either interval or schedule, not both");
+            }
             let label = string_field("label")?;
             create_input.prompt = instruction.to_string();
             create_input.label = label;
-            create_input.schedule_text = interval.unwrap_or_else(|| "every 5m".to_string());
+            create_input.schedule_text = schedule
+                .or(interval)
+                .unwrap_or_else(|| "every 5m".to_string());
             create_input.delivery_mode = delivery_mode;
             let heartbeat = store.create_rlm_heartbeat(&create_input)?;
             let response = json!({ "heartbeat": rlm_heartbeat_host_response(&heartbeat) });
@@ -251,6 +263,11 @@ pub fn handle_rlm_heartbeat_host_request(
             };
             let instruction = string_field("instruction")?;
             let interval = string_field("interval")?;
+            let schedule = string_field("schedule")?;
+            if interval.is_some() && schedule.is_some() {
+                anyhow::bail!("rlm_heartbeat.update accepts either interval or schedule, not both");
+            }
+            let schedule_text = schedule.or(interval);
             let label = string_field("label")?;
             let status = match record.get("status") {
                 None | Some(Value::Null) => None,
@@ -266,7 +283,7 @@ pub fn handle_rlm_heartbeat_host_request(
                 ),
             };
             if instruction.is_none()
-                && interval.is_none()
+                && schedule_text.is_none()
                 && label.is_none()
                 && status.is_none()
                 && delivery_mode.is_none()
@@ -277,7 +294,7 @@ pub fn handle_rlm_heartbeat_host_request(
             // delivery updates withdraw the queued fire; label-only and
             // resume-only updates do not.
             let drop_queued = instruction.is_some()
-                || interval.is_some()
+                || schedule_text.is_some()
                 || status == Some(RlmHeartbeatStatusUpdate::Pause)
                 || delivery_mode.is_some();
             let heartbeat = store.update_rlm_heartbeat(
@@ -286,7 +303,7 @@ pub fn handle_rlm_heartbeat_host_request(
                 &RlmHeartbeatUpdate {
                     label,
                     prompt: instruction,
-                    schedule_text: interval,
+                    schedule_text,
                     status,
                     delivery_mode,
                     now: Some(now),
@@ -537,5 +554,63 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unknown RLM heartbeat request type"));
+    }
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn rlm_heartbeat_schedule_kinds_and_local_listing() {
+        let store = heartbeat_store();
+        let bind = binding();
+        let created = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({ "instruction": "wake once", "schedule": "in 20m" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        let heartbeat = created.response.get("heartbeat").cloned().unwrap();
+        assert_eq!(heartbeat["schedule"]["kind"], "once");
+        assert_eq!(heartbeat["missed_runs"], 0);
+        let next = heartbeat["next_run_at"].as_str().unwrap();
+        let local = heartbeat["next_run_at_local"].as_str().unwrap();
+        assert_eq!(
+            parse_iso_millis(local),
+            parse_iso_millis(next),
+            "the local rendering names the same instant"
+        );
+        let id = heartbeat["id"].as_str().unwrap().to_string();
+        // A paused one-shot keeps its target across pause and resume.
+        handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.update",
+            &json!({ "id": id, "status": "pause" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        let paused = store.list().into_iter().find(|job| job.id == id).unwrap();
+        assert_eq!(paused.next_run_at.as_deref(), Some(next));
+        let resumed = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.update",
+            &json!({ "id": id, "status": "resume" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.response["heartbeat"]["next_run_at"].as_str(),
+            Some(next)
+        );
+        // The two names for the schedule field are mutually exclusive.
+        let error = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.update",
+            &json!({ "id": id, "interval": "every 5m", "schedule": "every 10m" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("either interval or schedule"));
     }
 }

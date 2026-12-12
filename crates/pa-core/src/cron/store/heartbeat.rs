@@ -98,6 +98,7 @@ impl AgentCronJobStore {
             last_skipped_at: None,
             last_error: None,
             run_count: 0,
+            missed_runs: 0,
         };
         let mut jobs = existing;
         jobs.push(job.clone());
@@ -243,7 +244,13 @@ impl AgentCronJobStore {
                 let next_job = match action {
                     HeartbeatManagementAction::Pause => AgentCronJob {
                         status: JobStatus::Paused,
-                        next_run_at: None,
+                        // A paused one-shot keeps its target so a resume
+                        // does not move it relative to the resume instant.
+                        next_run_at: if job.schedule.kind == ScheduleKind::Once {
+                            job.next_run_at.clone()
+                        } else {
+                            None
+                        },
                         updated_at: now_iso.clone(),
                         ..job
                     },
@@ -267,10 +274,15 @@ impl AgentCronJobStore {
             return Ok(None);
         };
         if action == HeartbeatManagementAction::Resume {
-            let Some(next_run_at) = next_run_at_for_schedule(&updated_job.schedule, now)? else {
-                anyhow::bail!("Heartbeat schedule must be recurring");
+            let next_run_at = if updated_job.schedule.kind == ScheduleKind::Once {
+                updated_job.next_run_at.clone()
+            } else {
+                next_run_at_for_schedule(&updated_job.schedule, now)?.map(iso_from_millis)
             };
-            updated_job.next_run_at = Some(iso_from_millis(next_run_at));
+            let Some(next_run_at) = next_run_at else {
+                anyhow::bail!("One-shot heartbeat has no remaining target; create a new one");
+            };
+            updated_job.next_run_at = Some(next_run_at);
             let jobs: Vec<AgentCronJob> = jobs
                 .into_iter()
                 .map(|job| {
