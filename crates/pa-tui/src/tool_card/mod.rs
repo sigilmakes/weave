@@ -461,6 +461,35 @@ mod tests {
     }
 
     #[test]
+    fn audio_tool_result_blocks_reach_the_placeholder_alongside_images() {
+        let view = ToolResultView {
+            content: vec![
+                serde_json::json!({ "type": "text", "text": "[audio 0.0-1.0s]" }),
+                serde_json::json!({
+                    "type": "audio",
+                    "data": "UklGRg==",
+                    "mimeType": "audio/wav"
+                }),
+                serde_json::json!({
+                    "type": "image",
+                    "data": tiny_png(64, 32),
+                    "mimeType": "image/png"
+                }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            view.text_output(false),
+            "[audio 0.0-1.0s]\n[Audio: audio/wav, 8B]\n[Image: [image/png]]"
+        );
+        // Audio never renders inline, so the placeholder is there with images shown too.
+        assert_eq!(
+            view.text_output(true),
+            "[audio 0.0-1.0s]\n[Audio: audio/wav, 8B]"
+        );
+    }
+
+    #[test]
     fn non_string_data_blocks_render_no_rows_on_either_path() {
         let result = Some(ToolResultView {
             content: vec![serde_json::json!({

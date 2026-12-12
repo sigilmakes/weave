@@ -165,6 +165,7 @@ async fn settled_sequence(
 ) -> anyhow::Result<u64> {
     let input = pa_types::daemon::PromptInput {
         content: None,
+        media_paths: None,
         images: None,
         streaming_behavior: Some(pa_types::daemon::StreamingBehavior::Steer),
         queue_if_busy: Some(true),

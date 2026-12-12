@@ -79,6 +79,26 @@ impl AgentSession {
         images: Vec<pa_agent::types::ImageContent>,
         options: PromptOptions,
     ) -> anyhow::Result<PromptOutcome> {
+        self.prompt_with_media(text, images, Vec::new(), options)
+            .await
+    }
+
+    /// Prompt with images and audio attached (`@file` media and the ACP
+    /// prompt-capability path). Busy sessions queue the text and media
+    /// together as one follow-up batch, so an admitted prompt never loses its
+    /// media to a queue race. The user row is text, then images, then audio.
+    ///
+    /// # Errors
+    ///
+    /// Error when the prompt fails validation, the session is busy, or the
+    /// agent rejects the turn.
+    pub async fn prompt_with_media(
+        &self,
+        text: &str,
+        images: Vec<pa_agent::types::ImageContent>,
+        audios: Vec<pa_agent::types::AudioContent>,
+        options: PromptOptions,
+    ) -> anyhow::Result<PromptOutcome> {
         // The engine's own turn scope: a deferred plugin job waits for it, so a
         // core-only embedder needs no probe.
         let _turn = self.turn_activity.begin_turn();
@@ -108,7 +128,7 @@ impl AgentSession {
         // double-persist.
 
         if busy {
-            let message = user_prompt_message(&normalized, &images);
+            let message = user_prompt_message(&normalized, &images, &audios);
             match options.streaming_behavior {
                 Some(StreamingBehavior::Steer) => self.agent.steer(message)?,
                 Some(StreamingBehavior::FollowUp) => self.agent.follow_up(message)?,
@@ -123,7 +143,7 @@ impl AgentSession {
                 .await?;
             let mut prompt_messages = Vec::new();
             prompt_messages.extend(self.take_next_turn_rows().await);
-            prompt_messages.push(user_prompt_message(&normalized, &images));
+            prompt_messages.push(user_prompt_message(&normalized, &images, &audios));
             // Each batched action contributes its user row after the
             // primary, through the same admission normalization (TS
             // normalizes each submission at queue time; this engine
@@ -136,7 +156,7 @@ impl AgentSession {
                 } else {
                     row.text.clone()
                 };
-                prompt_messages.push(user_prompt_message(&row_text, &row.images));
+                prompt_messages.push(user_prompt_message(&row_text, &row.images, &[]));
             }
             if options.return_after_accepted {
                 // `returnAfterAccepted`: this prompt never started, so its

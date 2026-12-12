@@ -65,10 +65,11 @@ pub(crate) fn wants_image_elision(capabilities: &[String]) -> bool {
         .any(|cap| cap == "elide_snapshot_images")
 }
 
-/// The attach snapshot's image-payload elision: a `toolResult` image block
-/// travels with its payload replaced by an empty string plus `elidedBytes` and
-/// `widthPx`/`heightPx`. The transcript's image rows are fallback-only metadata
-/// (TS mounts `Image` components with `fallbackOnly`), so an image-heavy session
+/// The attach snapshot's media-payload elision: a `toolResult` image or audio
+/// block travels with its payload replaced by an empty string plus
+/// `elidedBytes` (images also carry `widthPx`/`heightPx`). The transcript's
+/// media rows are fallback-only metadata (TS mounts `Image` components with
+/// `fallbackOnly`; audio is always a placeholder), so a media-heavy session
 /// stops shipping megabytes of base64 per attach; the store keeps the payload.
 pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
     for message in messages.iter_mut() {
@@ -79,21 +80,28 @@ pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
             continue;
         };
         for block in content.iter_mut() {
-            let is_image = block.get("type").and_then(Value::as_str) == Some("image");
+            let is_image = match block.get("type").and_then(Value::as_str) {
+                Some("image") => true,
+                Some("audio") => false,
+                _ => continue,
+            };
             // The immutable reads (payload length, the bounded-prefix dimension parse) end
             // here; the marker writes below borrow the block mutably.
             let (payload_chars, dimensions) = match (
-                is_image,
                 block.get("data").and_then(Value::as_str),
                 block.get("mimeType").and_then(Value::as_str),
             ) {
-                (true, Some(data), Some(mime)) if !data.is_empty() => (
+                (Some(data), Some(mime)) if !data.is_empty() => (
                     data.len(),
-                    pa_core::get_image_dimensions_prefix(
-                        data,
-                        mime,
-                        pa_core::IMAGE_DIMENSIONS_PREFIX_BYTES,
-                    ),
+                    if is_image {
+                        pa_core::get_image_dimensions_prefix(
+                            data,
+                            mime,
+                            pa_core::IMAGE_DIMENSIONS_PREFIX_BYTES,
+                        )
+                    } else {
+                        None
+                    },
                 ),
                 _ => continue,
             };
@@ -392,6 +400,36 @@ mod tests {
             json!("Loaded 1 image(s) into context: /tmp/shot.png")
         );
         assert_eq!(messages[2]["content"][0]["text"], json!("done"));
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn elision_empties_audio_payloads_and_keeps_their_metadata() {
+        let payload = "U".repeat(200_000);
+        let mut messages = vec![json!({
+            "role": "toolResult",
+            "toolCallId": "call-2",
+            "toolName": "python_repl",
+            "content": [
+                { "type": "text", "text": "[audio 0.0-1.0s]" },
+                { "type": "audio", "data": payload, "mimeType": "audio/wav" },
+                { "type": "image", "data": tiny_png(16, 16), "mimeType": "image/png" }
+            ],
+            "isError": false,
+            "timestamp": 1
+        })];
+        elide_snapshot_image_payloads(&mut messages);
+        let content = &messages[0]["content"];
+        assert_eq!(content[1]["data"], json!(""));
+        assert_eq!(content[1]["elidedBytes"], json!(200_000));
+        assert_eq!(content[1]["mimeType"], json!("audio/wav"));
+        assert!(
+            content[1].get("widthPx").is_none(),
+            "audio has no pixel dimensions"
+        );
+        assert_eq!(content[2]["data"], json!(""), "images still elide");
+        assert_eq!(content[2]["widthPx"], json!(16));
+        assert_eq!(content[0]["text"], json!("[audio 0.0-1.0s]"));
     }
 
     #[pa_test_scratch::pa_test]

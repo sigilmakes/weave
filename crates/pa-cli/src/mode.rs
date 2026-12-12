@@ -118,6 +118,9 @@ pub struct RunOptions {
     /// The `@file` image attachments for the initial prompt; only the
     /// non-interactive prompt path sends them (the interactive arm is unwired).
     pub initial_images: Vec<pa_agent::types::ImageContent>,
+    /// The `@file` audio and video paths for the initial prompt, expanded
+    /// once the resolved model's accepted input kinds are known.
+    pub initial_media_paths: Vec<std::path::PathBuf>,
     pub verbose: bool,
     pub offline: bool,
     pub agents_view_requested: bool,
