@@ -236,6 +236,67 @@ async fn model_info_reports_audio_and_transport_tool_output_capability() {
 
 #[tokio::test]
 #[pa_test_scratch::pa_test]
+async fn rebind_after_a_model_switch_reports_the_audio_transport_live() {
+    let requests = Arc::new(TurnBoundaryRequests::new());
+    let mut handlers = HostRequestHandlers::default();
+    requests.register_model_info_handler(&mut handlers, model_info());
+    let session = Arc::new(Mutex::new(SessionManager::in_memory(std::path::Path::new(
+        "/tmp",
+    ))));
+    let agent = Arc::new(Agent::new(AgentOptions {
+        initial_state: AgentInitialState {
+            system_prompt: Some("s".to_string()),
+            model: Some(agent_model()),
+            thinking_level: Some(ThinkingLevel::Off),
+            tools: None,
+            messages: None,
+        },
+        stream_fn: None,
+        ..Default::default()
+    }));
+    requests.bind(TurnBoundaryRuntime {
+        agent,
+        session,
+        context_window: Some(100_000),
+        model_info: model_info(),
+    });
+    let response = handler(&handlers, "model.info")(payload(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response["input"], json!(["text"]));
+    assert_eq!(response["toolOutputMedia"], json!(["text"]));
+
+    // `/model` and failover call `update_model_facts`, which rebinds these
+    // facts without reassembling the session.
+    requests.rebind_model_facts(
+        ModelInfo {
+            id: "gpt-6-astra".to_string(),
+            provider: "openai-codex".to_string(),
+            api: "openai-codex-responses".to_string(),
+            input: vec![
+                pa_types::ai::ModelInput::Text,
+                pa_types::ai::ModelInput::Image,
+                pa_types::ai::ModelInput::Audio,
+            ],
+        },
+        Some(500_000),
+    );
+    let response = handler(&handlers, "model.info")(payload(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response["id"], "gpt-6-astra");
+    assert_eq!(response["provider"], "openai-codex");
+    assert_eq!(response["input"], json!(["text", "image", "audio"]));
+    assert_eq!(
+        response["toolOutputMedia"],
+        json!(["text", "image", "audio"]),
+        "the codex transport carries audio in a tool result"
+    );
+    assert_eq!(requests.bound().unwrap().context_window, Some(500_000));
+}
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
 async fn compact_run_validates_and_reports_no_active_turn() {
     let requests = Arc::new(TurnBoundaryRequests::new());
     let handlers = registered(&requests);
