@@ -98,6 +98,31 @@ provider or MCP credentials. It uses private test state and one reusable Cargo
 target. See [CONTRIBUTING.md](CONTRIBUTING.md) and [GLOSSARY.md](GLOSSARY.md) for
 contribution and domain guidance.
 
+### Manual daemon resource sampling
+
+Two developer tools measure a running daemon tree without reading process
+arguments:
+
+```bash
+# Sample a daemon or worker pid and its descendants once per second.
+uv run scripts/sample_agent_resources.py --pid <pid> --duration 60 --output run.csv
+
+# Attribute samples to phases from a caller-supplied receipt.
+uv run scripts/summarize_agent_resources.py --samples run.csv --receipt receipt.json
+```
+
+The receipt names each session's worker pid and the phases to report:
+
+```json
+{"sessions": [{"sessionName": "measure-root", "workerPid": 1234}],
+ "turns": [{"phase": "root_tool", "wall_seconds": 60, "tree_cpu_seconds": 0}]}
+```
+
+Phases beginning `child_one` or `child_two` map to session names `measure-one`
+and `measure-two`; every other phase maps to `measure-root`. The sampler needs
+only Python and `/proc` (or `ps`), and the output path must not exist. These are
+manual tools, not gates.
+
 ## Context compaction
 
 The builtin rolling context strategy tries server-side compaction, then standard
