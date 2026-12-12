@@ -50,15 +50,14 @@ fn run(binary: &Path, args: &[&str], sandbox: &Path) -> InvocationOutput {
     }
 }
 
-/// Replace `<any dir>/docs/providers.md|models.md` lines with a placeholder.
+/// Replace a `<any dir>/docs/configuration-as-data.md` line with a placeholder.
 fn normalize_docs_paths(text: &str) -> String {
+    const DOC: &str = "/docs/configuration-as-data.md";
     text.lines()
         .map(|line| {
             let trimmed = line.trim_start();
-            for doc in ["/docs/providers.md", "/docs/models.md"] {
-                if trimmed.contains(doc) {
-                    return line.replace(trimmed.trim_end(), &format!("<PACKAGE_DOCS>{doc}"));
-                }
+            if trimmed.contains(DOC) {
+                return line.replace(trimmed.trim_end(), &format!("<PACKAGE_DOCS>{DOC}"));
             }
             line.to_string()
         })
