@@ -1238,7 +1238,7 @@ mod tests {
                 },
                 {
                     "type": "input_audio",
-                    "input_audio": { "data": "UklGRg==", "format": "wav" },
+                    "audio_url": "data:audio/wav;base64,UklGRg==",
                 },
             ],
         })
@@ -1246,7 +1246,7 @@ mod tests {
 
     /// Request-body fixture: the codex body carries a mixed tool result (text + image + audio) as
     /// one `function_call_output` whose content array names every block, with the audio in the
-    /// nested `input_audio` shape the endpoint accepts.
+    /// `audio_url` shape the endpoint accepts.
     #[test]
     fn codex_request_body_carries_a_mixed_tool_result() {
         let model = codex_media_model();

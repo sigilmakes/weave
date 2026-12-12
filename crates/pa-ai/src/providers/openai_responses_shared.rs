@@ -92,11 +92,11 @@ impl ConvertResponsesMessagesOptions {
     }
 }
 
-/// The container format the nested Responses `input_audio` part names for a mime type. Only
-/// `mp3` and `wav` are valid where a tool result carries audio; `None` means the payload has no
-/// representable container and must be reported as omitted text instead of being mislabeled. A
-/// user message names its container in the `audio_url` data URL and carries no `format` field.
-fn tool_output_audio_format(mime_type: &str) -> Option<&'static str> {
+/// The canonical MIME type an `input_audio` part uses for a tool result. Only `mp3` and `wav`
+/// are accepted there; `None` means the payload has no supported container and must be reported
+/// as omitted text instead of being mislabeled. The MIME type lives in the `audio_url` data URL,
+/// matching user audio parts.
+fn tool_output_audio_mime(mime_type: &str) -> Option<&'static str> {
     let essence = mime_type
         .split(';')
         .next()
@@ -104,9 +104,9 @@ fn tool_output_audio_format(mime_type: &str) -> Option<&'static str> {
         .trim()
         .to_ascii_lowercase();
     match essence.as_str() {
-        "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => Some("wav"),
+        "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => Some("audio/wav"),
         "audio/mpeg" | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" | "audio/x-mp3" => {
-            Some("mp3")
+            Some("audio/mpeg")
         }
         _ => None,
     }
@@ -368,13 +368,10 @@ pub fn convert_responses_messages(
                 let mut audio_parts: Vec<Value> = Vec::new();
                 if model.supports_audio_tool_output() {
                     for audio in &audio_blocks {
-                        if let Some(format) = tool_output_audio_format(&audio.mime_type) {
+                        if let Some(mime_type) = tool_output_audio_mime(&audio.mime_type) {
                             audio_parts.push(json!({
                                 "type": "input_audio",
-                                "input_audio": {
-                                    "data": audio.data,
-                                    "format": format,
-                                },
+                                "audio_url": format!("data:{mime_type};base64,{}", audio.data),
                             }));
                         } else {
                             let note = format!(
@@ -806,21 +803,21 @@ mod tests {
             .unwrap_or_else(|| panic!("missing function_call_output in {items:?}"))
     }
 
-    /// WAV and MP3 families map to the only two containers the nested tool-output part accepts;
-    /// every other container has no representable format and must be reported as omitted text.
+    /// WAV and MP3 families normalize to the canonical MIME in the `audio_url` data URL; every
+    /// other container has no supported MIME and must be reported as omitted text.
     #[test]
-    fn tool_output_audio_format_maps_containers() {
+    fn tool_output_audio_mime_maps_containers() {
         for (mime_type, expected) in [
-            ("audio/wav", Some("wav")),
-            ("audio/x-wav", Some("wav")),
-            ("audio/wave", Some("wav")),
-            ("audio/vnd.wave", Some("wav")),
-            ("audio/wav; codecs=1", Some("wav")),
-            ("audio/mpeg", Some("mp3")),
-            ("audio/mp3", Some("mp3")),
-            ("audio/mpeg3", Some("mp3")),
-            ("audio/x-mp3", Some("mp3")),
-            ("Audio/MPEG", Some("mp3")),
+            ("audio/wav", Some("audio/wav")),
+            ("audio/x-wav", Some("audio/wav")),
+            ("audio/wave", Some("audio/wav")),
+            ("audio/vnd.wave", Some("audio/wav")),
+            ("audio/wav; codecs=1", Some("audio/wav")),
+            ("audio/mpeg", Some("audio/mpeg")),
+            ("audio/mp3", Some("audio/mpeg")),
+            ("audio/mpeg3", Some("audio/mpeg")),
+            ("audio/x-mp3", Some("audio/mpeg")),
+            ("Audio/MPEG", Some("audio/mpeg")),
             ("audio/ogg", None),
             ("audio/flac", None),
             ("audio/webm", None),
@@ -828,7 +825,7 @@ mod tests {
             ("audio/aac", None),
             ("", None),
         ] {
-            assert_eq!(tool_output_audio_format(mime_type), expected, "{mime_type}");
+            assert_eq!(tool_output_audio_mime(mime_type), expected, "{mime_type}");
         }
     }
 
@@ -872,8 +869,10 @@ mod tests {
         }
     }
 
+    /// A completed turn's WAV-only tool result is replayed as the flat `audio_url` shape, and the
+    /// following user turn is untouched.
     #[test]
-    fn codex_tool_output_carries_input_audio() {
+    fn codex_history_replays_wav_tool_audio_as_audio_url() {
         let model = audio_model("openai-codex-responses", "openai-codex");
         let items = convert(
             &model,
@@ -881,21 +880,29 @@ mod tests {
                 user("listen"),
                 assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
                 media_tool_result("call_audio", vec![audio_block("UklGRg==", "audio/wav")]),
+                user("and now?"),
             ],
         );
         assert_eq!(
             function_output(&items),
             json!([{
                 "type": "input_audio",
-                "input_audio": { "data": "UklGRg==", "format": "wav" },
+                "audio_url": "data:audio/wav;base64,UklGRg==",
             }])
+        );
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            items[3],
+            json!({
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "and now?" }],
+            })
         );
     }
 
-    /// The nested tool-output part names its container, so an MP3 payload must say `mp3` instead
-    /// of inheriting the WAV default.
+    /// A tool-result audio part names its MIME in the `audio_url` data URL, as user audio does.
     #[test]
-    fn codex_tool_output_names_the_mp3_container() {
+    fn codex_tool_output_names_the_mp3_mime() {
         let model = audio_model("openai-codex-responses", "openai-codex");
         let items = convert(
             &model,
@@ -909,13 +916,13 @@ mod tests {
             function_output(&items),
             json!([{
                 "type": "input_audio",
-                "input_audio": { "data": "SUQzBA==", "format": "mp3" },
+                "audio_url": "data:audio/mpeg;base64,SUQzBA==",
             }])
         );
     }
 
-    /// A container with no representable nested format is reported as omitted text; its bytes are
-    /// never relabeled as a WAV payload.
+    /// A container with no supported MIME is reported as omitted text; its bytes are never
+    /// relabeled as a WAV payload.
     #[test]
     fn codex_tool_output_reports_unsupported_audio_container() {
         let model = audio_model("openai-codex-responses", "openai-codex");
@@ -977,7 +984,7 @@ mod tests {
                 },
                 {
                     "type": "input_audio",
-                    "input_audio": { "data": "UklGRg==", "format": "wav" },
+                    "audio_url": "data:audio/wav;base64,UklGRg==",
                 },
             ])
         );
@@ -1163,7 +1170,7 @@ mod tests {
                 },
                 {
                     "type": "input_audio",
-                    "input_audio": { "data": "UklGRg==", "format": "wav" },
+                    "audio_url": "data:audio/wav;base64,UklGRg==",
                 },
             ])
         );
