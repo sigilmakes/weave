@@ -101,11 +101,11 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .iter()
         .map(|block| match block {
             crate::types::UserOrToolContent::Text(text) => text.text.chars().count() as u64,
-            crate::types::UserOrToolContent::Image(_) => 4_800,
             // Audio is billed by duration, not byte length; the decoded payload
             // is capped by the reader, so one conservative block estimate keeps
             // the input budget from exploding on base64 bytes.
-            crate::types::UserOrToolContent::Audio(_) => 4_800,
+            crate::types::UserOrToolContent::Image(_)
+            | crate::types::UserOrToolContent::Audio(_) => 4_800,
             crate::types::UserOrToolContent::Raw(value) => {
                 serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64)
             }

@@ -461,10 +461,11 @@ pub async fn execute_ipython(
         .filter(|mime| !IMAGE_MIME_TYPES.contains(mime) && !AUDIO_MIME_TYPES.contains(mime))
         .collect();
     if !unsupported_media.is_empty() {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "\n[Media omitted from context: this build can load images and audio, not {}]",
             unsupported_media.join(", ")
-        ));
+        );
     }
     let mut content = vec![ToolContentBlock::text(text)];
     content.extend(media_blocks_from_attachments(&r.attachments));
