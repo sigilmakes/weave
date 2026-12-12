@@ -107,26 +107,37 @@ pub fn normalize_tool_call_id(id: &str) -> String {
     }
 }
 
-/// Validates the mime type and passes the base64 bytes straight through (the AWS JSON protocol
-/// transmits blobs as base64).
-fn create_image_block(mime_type: &str, data: &str) -> Value {
+/// One Converse content block for an image: the `image` block for a mime type and payload this
+/// transport carries, and an explicit text disclosure for anything it cannot, so a stray image
+/// degrades to a note instead of taking the worker down.
+fn image_content_block(mime_type: &str, data: &str) -> Value {
     let format = match mime_type {
         "image/jpeg" | "image/jpg" => "jpeg",
         "image/png" => "png",
         "image/gif" => "gif",
         "image/webp" => "webp",
-        other => panic!("Unknown image type: {other}"),
+        other => {
+            return json!({
+                "text": format!("[image omitted: bedrock does not support {other}]"),
+            });
+        }
     };
-    // Fail fast on invalid base64 so the request never leaves with bad bytes.
+    // The AWS JSON protocol transmits blobs as base64; bad bytes never reach the request.
     if base64::engine::general_purpose::STANDARD
         .decode(data)
         .is_err()
     {
-        panic!("Invalid base64 image data for Bedrock image block");
+        return json!({
+            "text": format!(
+                "[image omitted: bedrock cannot decode the base64 {mime_type} image]"
+            ),
+        });
     }
     json!({
-        "format": format,
-        "source": { "bytes": data },
+        "image": {
+            "format": format,
+            "source": { "bytes": data },
+        },
     })
 }
 
@@ -177,7 +188,7 @@ pub fn convert_messages(
                                 json!({ "text": sanitize_surrogates(text) })
                             }
                             crate::types::UserBlockPayload::Image { data, mime_type } => {
-                                json!({ "image": create_image_block(mime_type, data) })
+                                image_content_block(mime_type, data)
                             }
                             crate::types::UserBlockPayload::Audio { .. } => json!({
                                 "text": "[audio omitted: bedrock cannot carry audio input]"
@@ -280,7 +291,7 @@ pub fn convert_messages(
                                     json!({ "text": sanitize_surrogates(text) })
                                 }
                                 crate::types::UserBlockPayload::Image { data, mime_type } => {
-                                    json!({ "image": create_image_block(mime_type, data) })
+                                    image_content_block(mime_type, data)
                                 }
                                 crate::types::UserBlockPayload::Audio { .. } => json!({
                                     "text": "[audio omitted: bedrock cannot carry audio input]"
@@ -667,6 +678,49 @@ mod media_tests {
         assert_eq!(
             params[1]["content"][0]["toolResult"]["content"],
             json!([{ "text": "(tool image omitted: model does not support images)" }])
+        );
+    }
+
+    /// An image type Converse has no format for becomes an explicit note: a stray image must not
+    /// panic the worker.
+    #[test]
+    fn unsupported_image_type_becomes_a_text_note() {
+        let params = params(
+            vec![user_blocks(vec![UserOrToolContent::Image(ImageContent {
+                data: "QUJD".into(),
+                mime_type: "image/svg+xml".into(),
+                rest: serde_json::Map::default(),
+            })])],
+            &vision_model(),
+        );
+        assert_eq!(
+            params[0]["content"],
+            json!([{ "text": "[image omitted: bedrock does not support image/svg+xml]" }])
+        );
+    }
+
+    /// Bad base64 never reaches the request, and it is reported rather than panicked on.
+    #[test]
+    fn invalid_base64_image_becomes_a_text_note() {
+        let params = params(
+            vec![
+                read_audio_call(),
+                tool_result(
+                    vec![UserOrToolContent::Image(ImageContent {
+                        data: "not base64!!".into(),
+                        mime_type: "image/png".into(),
+                        rest: serde_json::Map::default(),
+                    })],
+                    false,
+                ),
+            ],
+            &vision_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["toolResult"]["content"],
+            json!([{
+                "text": "[image omitted: bedrock cannot decode the base64 image/png image]",
+            }])
         );
     }
 }

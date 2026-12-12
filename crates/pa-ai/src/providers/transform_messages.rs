@@ -10,7 +10,9 @@ use crate::types::{
 };
 
 const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
-const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
+/// The text a tool image becomes for a model without image input. Providers that build their own
+/// tool-result parts reuse it so the disclosure reads the same everywhere.
+pub(crate) const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
     "(tool image omitted: model does not support images)";
 
 fn replace_images_with_placeholder(
