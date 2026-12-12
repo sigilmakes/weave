@@ -1,5 +1,6 @@
 //! Durable manager writes through the session-log core only.
 use super::{FileEntry, SessionManager, SessionPersistListener};
+use crate::session::media::MediaStore;
 use crate::session_log::{Outcome, ReadCursor, SessionLog};
 use std::io;
 use std::time::Instant;
@@ -18,6 +19,29 @@ impl SessionManager {
     /// Route every new row through the host's durable log.
     pub fn set_entry_writer(&mut self, writer: std::sync::Arc<dyn super::SessionEntryWriter>) {
         self.entry_writer = Some(writer);
+    }
+
+    /// The media tree this manager's rows resolve under, when the manager
+    /// carries a session directory. A purely in-memory manager has none.
+    pub(super) fn media_store(&self) -> Option<MediaStore> {
+        if !self.has_session_dir() {
+            return None;
+        }
+        MediaStore::for_session_dir(&self.session_dir)
+    }
+
+    /// The on-disk form of one row about to be appended: media bytes move to
+    /// their files and the row keeps a reference. The in-memory row is never
+    /// changed, so every reader keeps the base64 it already consumes.
+    fn disk_form(
+        store: Option<&MediaStore>,
+        session_id: &str,
+        entry: &FileEntry,
+    ) -> io::Result<Option<FileEntry>> {
+        match store {
+            Some(store) => store.externalize_entry(session_id, entry),
+            None => Ok(None),
+        }
     }
 
     pub(super) fn build_index(&mut self) {
@@ -97,15 +121,19 @@ impl SessionManager {
     /// # Panics
     /// Panics if a successful initial flush did not initialize the standalone log.
     pub fn refresh_committed_entries(&mut self) -> io::Result<()> {
+        let store = self.media_store();
+        let session_id = self.session_id.clone();
         let entries = if let Some(writer) = &self.entry_writer {
             writer.read_tail(&mut self.read_cursor)?
         } else if self.persist {
             self.flush_now()?;
             let state = self.standalone_log.as_mut().expect("flush initialized log");
             if let Some((seq, pending)) = &state.pending {
+                let disk = Self::disk_form(store.as_ref(), &session_id, pending)?;
+                let writable = disk.as_ref().unwrap_or(pending);
                 let outcome = state
                     .log
-                    .append_at_checked(*seq, pending, &state.cursor, Instant::now())
+                    .append_at_checked(*seq, writable, &state.cursor, Instant::now())
                     .map_err(io::Error::other)?;
                 committed(outcome)?;
             }
@@ -122,6 +150,12 @@ impl SessionManager {
         } else {
             return Ok(());
         };
+        let mut entries = entries;
+        if let Some(store) = &store {
+            for entry in &mut entries {
+                store.hydrate_entry(entry);
+            }
+        }
         let mut changed = false;
         for entry in entries {
             if matches!(entry, FileEntry::Header { .. })
@@ -157,6 +191,8 @@ impl SessionManager {
         {
             return Ok(());
         }
+        let store = self.media_store();
+        let session_id = self.session_id.clone();
         let mut state = if let Some(state) = self.standalone_log.take() {
             state
         } else {
@@ -198,6 +234,11 @@ impl SessionManager {
                 .iter()
                 .map(|row| serde_json::from_value(row.body.clone()).map_err(io::Error::from))
                 .collect::<io::Result<Vec<FileEntry>>>()?;
+            if let Some(store) = &store {
+                for entry in &mut existing {
+                    store.hydrate_entry(entry);
+                }
+            }
             super::super::apply_child_usage_attributions(&mut existing);
             if self.window.is_some() {
                 if existing.first().map(serde_json::to_value).transpose()?
@@ -256,14 +297,16 @@ impl SessionManager {
                         (state.seq + 1, self.file_entries[state.initialized].clone())
                     })
                     .clone();
+                let disk = Self::disk_form(store.as_ref(), &session_id, &entry)?;
+                let writable = disk.as_ref().unwrap_or(&entry);
                 let outcome = if let Some(recover) = &state.initial_recover {
                     recover.recover(Instant::now()).map_err(io::Error::other)?
                 } else if state.initialized == 0 && !self.flushed {
-                    state.log.append_first(&entry, Instant::now())
+                    state.log.append_first(writable, Instant::now())
                 } else {
                     state
                         .log
-                        .append_at_checked(seq, &entry, &state.cursor, Instant::now())
+                        .append_at_checked(seq, writable, &state.cursor, Instant::now())
                         .map_err(io::Error::other)?
                 };
                 let outcome = match outcome {
@@ -294,7 +337,10 @@ impl SessionManager {
                     .map_err(io::Error::other)?;
                 for row in rows {
                     state.seq = row.seq;
-                    let foreign: FileEntry = serde_json::from_value(row.body)?;
+                    let mut foreign: FileEntry = serde_json::from_value(row.body)?;
+                    if let Some(store) = &store {
+                        store.hydrate_entry(&mut foreign);
+                    }
                     if matches!(foreign, FileEntry::Header { .. })
                         || foreign.id().is_some_and(|id| {
                             self.file_entries[..state.initialized]
@@ -337,8 +383,15 @@ impl SessionManager {
 
     pub(super) fn persist_entry(&mut self, entry: &mut FileEntry) -> io::Result<()> {
         self.require_format(entry)?;
+        let store = self.media_store();
+        let session_id = self.session_id.clone();
         if let Some(writer) = &self.entry_writer {
-            return writer.append(entry);
+            let Some(mut disk) = Self::disk_form(store.as_ref(), &session_id, entry)? else {
+                return writer.append(entry);
+            };
+            writer.append(&mut disk)?;
+            adopt_envelope(entry, &disk)?;
+            return Ok(());
         }
         if !self.persist {
             return Ok(());
@@ -356,24 +409,27 @@ impl SessionManager {
             let mut changed = false;
             for row in rows {
                 state.seq = row.seq;
+                let mut read: FileEntry = serde_json::from_value(row.body)?;
+                if let Some(store) = &store {
+                    store.hydrate_entry(&mut read);
+                }
                 if state
                     .pending
                     .as_ref()
                     .is_some_and(|(seq, _)| *seq == row.seq)
                 {
                     let pending = &state.pending.as_ref().expect("pending exists").1;
-                    if serde_json::to_value(pending)? != row.body {
+                    if serde_json::to_value(pending)? != serde_json::to_value(&read)? {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "pending session row was replaced",
                         ));
                     }
                 } else {
-                    let foreign: FileEntry = serde_json::from_value(row.body)?;
                     if let Some(window) = &mut self.window {
-                        window.append_entry(foreign.clone());
+                        window.append_entry(read.clone());
                     }
-                    self.file_entries.push(foreign);
+                    self.file_entries.push(read);
                     self.mark_rows_changed();
                     changed = true;
                 }
@@ -403,9 +459,11 @@ impl SessionManager {
             }
             {
                 let seq = state.pending.as_ref().expect("pending exists").0;
+                let disk = Self::disk_form(store.as_ref(), &session_id, entry)?;
+                let writable = disk.as_ref().unwrap_or(&*entry);
                 let outcome = state
                     .log
-                    .append_at_checked(seq, entry, &state.cursor, Instant::now())
+                    .append_at_checked(seq, writable, &state.cursor, Instant::now())
                     .map_err(io::Error::other)?;
                 if matches!(&outcome, Outcome::Busy { .. } | Outcome::NotWritten { .. }) {
                     state.pending = None;
@@ -428,6 +486,29 @@ impl SessionManager {
         }
         result
     }
+}
+
+/// Take the envelope a host writer committed back into the hydrated row: a
+/// writer assigns the stored identity, and the externalized reference it wrote
+/// must not cost the in-memory row its bytes.
+fn adopt_envelope(hydrated: &mut FileEntry, committed: &FileEntry) -> io::Result<()> {
+    let mut value = serde_json::to_value(&*hydrated)?;
+    let committed = serde_json::to_value(committed)?;
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    for key in ["id", "parentId", "timestamp"] {
+        match committed.get(key) {
+            Some(field) => {
+                object.insert(key.to_string(), field.clone());
+            }
+            None => {
+                object.remove(key);
+            }
+        }
+    }
+    *hydrated = serde_json::from_value(value)?;
+    Ok(())
 }
 
 fn committed(outcome: Outcome) -> io::Result<()> {

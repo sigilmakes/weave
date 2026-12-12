@@ -69,6 +69,7 @@ async fn assert_persisted_status(is_error: bool) {
                             ToolContentBlock::Image {
                                 data: "iVBORw0KGgo=".to_string(),
                                 mime_type: "image/png".to_string(),
+                                session_media: false,
                             },
                         ],
                         details: Some(details),

@@ -42,6 +42,9 @@ pub struct KernelAttachment {
     pub mime_type: String,
     pub data: String,
     pub label: Option<String>,
+    /// The kernel marked these bytes as session media (a video frame), so the
+    /// session store moves them out of the JSONL.
+    pub session_media: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -247,11 +250,13 @@ pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<To
             ToolContentBlock::Image {
                 data: attachment.data.clone(),
                 mime_type: attachment.mime_type.clone(),
+                session_media: attachment.session_media,
             }
         } else if AUDIO_MIME_TYPES.contains(&attachment.mime_type.as_str()) {
             ToolContentBlock::Audio {
                 data: attachment.data.clone(),
                 mime_type: attachment.mime_type.clone(),
+                session_media: attachment.session_media,
             }
         } else {
             continue;
@@ -461,10 +466,11 @@ pub async fn execute_ipython(
         .filter(|mime| !IMAGE_MIME_TYPES.contains(mime) && !AUDIO_MIME_TYPES.contains(mime))
         .collect();
     if !unsupported_media.is_empty() {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "\n[Media omitted from context: this build can load images and audio, not {}]",
             unsupported_media.join(", ")
-        ));
+        );
     }
     let mut content = vec![ToolContentBlock::text(text)];
     content.extend(media_blocks_from_attachments(&r.attachments));
@@ -632,23 +638,38 @@ mod tests {
                 mime_type: "image/jpeg".to_string(),
                 data: "aGk=".to_string(),
                 label: Some("[frame at 1.0s]".to_string()),
+                session_media: true,
             },
             KernelAttachment {
                 mime_type: "audio/wav".to_string(),
                 data: "UklGRg==".to_string(),
                 label: Some("[audio 1.0-2.0s]".to_string()),
+                session_media: true,
             },
             KernelAttachment {
                 mime_type: "video/mp4".to_string(),
                 data: "dmlk".to_string(),
                 label: None,
+                session_media: true,
             },
         ];
         let blocks = media_blocks_from_attachments(&attachments);
         assert_eq!(blocks.len(), 4, "unsupported media is not a content block");
         assert_eq!(blocks[0].as_text(), Some("[frame at 1.0s]"));
-        assert!(matches!(blocks[1], ToolContentBlock::Image { .. }));
+        assert!(matches!(
+            blocks[1],
+            ToolContentBlock::Image {
+                session_media: true,
+                ..
+            }
+        ));
         assert_eq!(blocks[2].as_text(), Some("[audio 1.0-2.0s]"));
-        assert!(matches!(blocks[3], ToolContentBlock::Audio { .. }));
+        assert!(matches!(
+            blocks[3],
+            ToolContentBlock::Audio {
+                session_media: true,
+                ..
+            }
+        ));
     }
 }

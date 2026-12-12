@@ -371,6 +371,7 @@ mod tests {
         vec![pa_agent::types::ImageContent {
             data: "aGk=".to_string(),
             mime_type: "image/png".to_string(),
+            rest: serde_json::Map::new(),
         }]
     }
 

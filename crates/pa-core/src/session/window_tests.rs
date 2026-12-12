@@ -1089,6 +1089,59 @@ fn write_fixture(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
     Ok(())
 }
 
+/// The windowed walk hydrates the same referenced media the full read does:
+/// a store never hands a caller an empty media payload.
+#[pa_test_scratch::pa_test]
+#[test]
+fn a_windowed_store_hydrates_media_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join("media-window.jsonl");
+    let media = dir
+        .path()
+        .join("session-artifacts")
+        .join("media-window")
+        .join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("frame.wav"), b"RIFF").unwrap();
+    let rows = [
+        json!({"type":"session","id":"media-window","version":4,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":[
+            {"type":"text","text":"heard"},
+            {"type":"audio","data":"","mimeType":"audio/wav","media":"media-window/media/frame.wav"}
+        ],"timestamp":0}}),
+    ];
+    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    write_fixture(&path, &body).unwrap();
+
+    let store = WindowedSessionStore::open(&path)
+        .unwrap()
+        .expect("windowed store");
+    let row = store
+        .entries()
+        .iter()
+        .find(|entry| entry.id() == Some("u1"))
+        .expect("the media row");
+    let FileEntry::Message {
+        message: pa_types::session::AgentMessage::User(message),
+        ..
+    } = row
+    else {
+        panic!("expected a user row");
+    };
+    let pa_types::ai::UserContent::Blocks(blocks) = &message.content else {
+        panic!("expected blocks");
+    };
+    match &blocks[1] {
+        pa_types::ai::UserContentBlock::Audio(audio) => {
+            assert_eq!(audio.data, "UklGRg==");
+            assert_eq!(audio.mime_type, "audio/wav");
+        }
+        other => panic!("expected the hydrated audio block, got {other:?}"),
+    }
+}
+
 fn append_fixture(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> io::Result<()> {
     let id = path.file_stem().unwrap().to_str().unwrap();
     let mut log =

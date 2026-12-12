@@ -405,6 +405,7 @@ fn convert_execute_result(
                 mime_type: attachment.mime_type,
                 data: attachment.data,
                 label: attachment.label,
+                session_media: attachment.session_media,
             })
             .collect(),
         sent_agent_messages: result.sent_agent_messages.unwrap_or_default(),

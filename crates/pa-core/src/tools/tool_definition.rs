@@ -26,11 +26,19 @@ pub enum ToolContentBlock {
         data: String,
         #[serde(rename = "mimeType")]
         mime_type: String,
+        /// The kernel marked these bytes as session media (a video frame): the
+        /// session store moves them to a media file instead of the log.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_media: bool,
     },
     Audio {
         data: String,
         #[serde(rename = "mimeType")]
         mime_type: String,
+        /// Every audio block is session media; the marker is carried for the
+        /// kernel's own attachments so one shape describes both kinds.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_media: bool,
     },
 }
 

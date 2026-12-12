@@ -119,8 +119,10 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                     .iter()
                     .map(|block| match block {
                         pa_types::ai::UserContentBlock::Text(text) => chars(&text.text),
-                        pa_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
-                        pa_types::ai::UserContentBlock::Audio(_) => 4_800, // duration-billed; one bounded block
+                        // An image is ~1200 tokens; audio is billed by
+                        // duration, and the reader bounds one block.
+                        pa_types::ai::UserContentBlock::Image(_)
+                        | pa_types::ai::UserContentBlock::Audio(_) => 4_800,
                         // Un-modeled blocks have no modeled size; TS sizes
                         // only typed blocks, so estimate zero.
                         pa_types::ai::UserContentBlock::Raw(_) => 0,
@@ -134,8 +136,8 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                 .iter()
                 .map(|block| match block {
                     pa_types::ai::UserContentBlock::Text(text) => chars(&text.text),
-                    pa_types::ai::UserContentBlock::Image(_) => 4_800,
-                    pa_types::ai::UserContentBlock::Audio(_) => 4_800,
+                    pa_types::ai::UserContentBlock::Image(_)
+                    | pa_types::ai::UserContentBlock::Audio(_) => 4_800,
                     pa_types::ai::UserContentBlock::Raw(_) => 0,
                 })
                 .sum(),

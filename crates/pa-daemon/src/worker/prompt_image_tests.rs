@@ -83,6 +83,7 @@ async fn prompt_with_images_queues_the_images_with_the_message() {
         vec![pa_agent::types::ImageContent {
             data: "QUJD".to_string(),
             mime_type: "image/png".to_string(),
+            rest: serde_json::Map::new(),
         }],
         "the attachment rides the queue item"
     );
