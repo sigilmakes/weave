@@ -1300,3 +1300,20 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
         .iter()
         .any(|entry| matches!(entry, FileEntry::ContextEdit { .. })));
 }
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn branch_contains_accepts_descendants_and_rejects_siblings() {
+    let mut manager = SessionManager::in_memory(Path::new("/tmp"));
+    let root = manager.append_custom_entry("anchor", None).unwrap();
+    let first = manager.append_custom_entry("first", None).unwrap();
+    assert!(manager.branch_contains(&root));
+    let sibling = manager.append_custom_entry("sibling", None).unwrap();
+    manager.branch(&first);
+    let descendant = manager.append_custom_entry("descendant", None).unwrap();
+    assert!(manager.branch_contains(&root));
+    assert!(manager.branch_contains(&first));
+    assert!(manager.branch_contains(&descendant));
+    assert!(!manager.branch_contains(&sibling));
+    assert_eq!(manager.get_leaf_id(), Some(descendant.as_str()));
+}

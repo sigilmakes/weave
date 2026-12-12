@@ -23,6 +23,37 @@ impl SessionEntry {
 }
 
 impl SessionFile {
+    /// Whether the live leaf's parent chain contains `ancestor`. A windowed
+    /// file may not hold the ancestor; that fails closed.
+    pub(crate) fn branch_contains(&self, ancestor: &str) -> bool {
+        let mut current = self.leaf_id.as_deref();
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            let Some(index) = self.by_id.get(id) else {
+                return false;
+            };
+            current = self.entries[*index].parent_id.as_deref();
+        }
+        false
+    }
+
+    /// The live leaf's root-to-leaf ids, for one branch check without keeping
+    /// a store borrow across a queue-lane mutation.
+    pub(crate) fn branch_ids(&self) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        let mut current = self.leaf_id.as_deref();
+        while let Some(id) = current {
+            ids.insert(id.to_string());
+            let Some(index) = self.by_id.get(id) else {
+                break;
+            };
+            current = self.entries[*index].parent_id.as_deref();
+        }
+        ids
+    }
+
     /// Persist only the newly appended creation records on a resumed file.
     pub(crate) fn persist_appended(&mut self, start: usize) -> Result<()> {
         self.flush_unmaterialized_log_tail(start)

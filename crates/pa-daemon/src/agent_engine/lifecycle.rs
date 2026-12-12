@@ -130,6 +130,9 @@ impl AgentSessionEngine {
             model_metadata_refresh_pending: std::sync::atomic::AtomicBool::new(false),
             service_tier: std::sync::RwLock::new(None),
             session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            plugin_event_sink: std::sync::Mutex::new(None),
+            plugin_event_origin: std::sync::Mutex::new(None),
+            plugin_event_core: std::sync::Mutex::new(None),
             threshold_yielded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             threshold_checks_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -933,6 +936,24 @@ impl AgentSessionEngine {
     }
 
     pub fn mark_session_closed(&self) {
+        if let Some(events) = self
+            .plugin_event_core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            // Set the core gate first: close() below may have to wait for the
+            // session lock an active turn holds.
+            events.mark_closed();
+        }
+        if let Ok(session) = self.session.try_lock() {
+            if let Some(events) = session
+                .as_ref()
+                .and_then(|engine| engine.session.plugin_events())
+            {
+                events.close();
+            }
+        }
         self.session_closed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut goal) = self.goal_runtime.lock() {
@@ -950,6 +971,14 @@ impl AgentSessionEngine {
     pub fn clear_session_closed(&self) {
         self.session_closed
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(events) = self
+            .plugin_event_core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            events.reopen();
+        }
     }
 
     pub fn session_is_closed(&self) -> bool {
@@ -1327,6 +1356,29 @@ impl AgentSessionEngine {
             }
             if let Some(mode) = follow_up_mode {
                 engine.session.agent().set_follow_up_mode(mode);
+            }
+            if let Some(events) = engine.session.plugin_events() {
+                *self
+                    .plugin_event_core
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(std::sync::Arc::clone(&events));
+                if let Some(sink) = self
+                    .plugin_event_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    events.set_wake_sink(sink);
+                }
+                if let Some(probe) = self
+                    .plugin_event_origin
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    events.set_origin_probe(probe);
+                }
             }
         })
     }

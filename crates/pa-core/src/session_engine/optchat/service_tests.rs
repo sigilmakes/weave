@@ -34,6 +34,7 @@ impl Fixture {
             service,
             request: CapabilityRequest {
                 invocation: uuid::Uuid::new_v4(),
+                origin: crate::plugins::ContributionKind::ContextStrategy,
                 operation: String::new(),
                 input: Value::Null,
             },

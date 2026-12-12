@@ -189,6 +189,15 @@ impl SessionManager {
         path
     }
 
+    /// Whether the live leaf's root path contains `ancestor` (same branch,
+    /// descendant, or the anchor itself). A sibling branch does not.
+    #[must_use]
+    pub fn branch_contains(&self, ancestor: &str) -> bool {
+        self.get_branch(None)
+            .iter()
+            .any(|entry| entry.id() == Some(ancestor))
+    }
+
     /// Move the leaf to `branch_from_id` (the session keeps its file).
     ///
     /// # Panics

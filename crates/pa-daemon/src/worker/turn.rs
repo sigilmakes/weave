@@ -30,6 +30,8 @@ pub(super) struct TurnRunner {
     /// runner reads it at every boundary so a create-time rebind is always
     /// current.
     pub(super) herdr: std::sync::Arc<std::sync::Mutex<crate::herdr::HerdrReporter>>,
+    pub(super) plugin_events: Option<Arc<pa_core::session_engine::plugin_events::PluginEvents>>,
+    pub(super) agent_engine: Option<Arc<crate::agent_engine::AgentSessionEngine>>,
 }
 
 /// The idle-passivation context on the turn runner: the worker token
@@ -64,9 +66,22 @@ impl TurnRunner {
                 // compaction is a busy state the resume sites do NOT clear.
                 if self.input_pauses.paused() || core.queued_input_suspended || core.compacting {
                     core.busy = false;
+                    core.active_event_source = None;
                     None
                 } else if core.steering.front().is_some() {
                     let items = gather_delivery_batch(&mut core, Lane::Steering);
+                    core.active_event_source = items
+                        .iter()
+                        .find_map(super::queue::plugin_event_wake_source);
+                    if core.active_event_source.is_none() {
+                        if let Some(events) = self.plugin_events.clone().or_else(|| {
+                            self.agent_engine
+                                .as_ref()
+                                .and_then(|engine| engine.plugin_event_core_now())
+                        }) {
+                            events.note_human_turn();
+                        }
+                    }
                     core.running_admission_ids = items
                         .iter()
                         .filter_map(|item| item.admission_id.clone())
@@ -78,6 +93,18 @@ impl TurnRunner {
                     Some(items)
                 } else if core.follow_up.front().is_some() {
                     let items = gather_delivery_batch(&mut core, Lane::FollowUp);
+                    core.active_event_source = items
+                        .iter()
+                        .find_map(super::queue::plugin_event_wake_source);
+                    if core.active_event_source.is_none() {
+                        if let Some(events) = self.plugin_events.clone().or_else(|| {
+                            self.agent_engine
+                                .as_ref()
+                                .and_then(|engine| engine.plugin_event_core_now())
+                        }) {
+                            events.note_human_turn();
+                        }
+                    }
                     core.running_admission_ids = items
                         .iter()
                         .filter_map(|item| item.admission_id.clone())
@@ -89,6 +116,7 @@ impl TurnRunner {
                     Some(items)
                 } else {
                     core.busy = false;
+                    core.active_event_source = None;
                     None
                 }
             };
@@ -1131,6 +1159,7 @@ impl TurnRunner {
                 settle_engine.clear_progress_note();
             }
             core.busy = false;
+            core.active_event_source = None;
             core.active_action = None;
             core.running_admission_ids.clear();
             more_queued

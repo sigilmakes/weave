@@ -52,6 +52,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         queued_input_suspended: false,
         pending_next_turn: Vec::new(),
         active_action: None,
+        active_event_source: None,
         running_tool_calls: std::collections::HashSet::new(),
         running_admission_ids: std::collections::HashSet::new(),
     }));
@@ -62,6 +63,8 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         work_notify: Arc::new(Notify::new()),
         idle_notify: Arc::new(Notify::new()),
         events: Arc::new(EventPump::new()),
+        plugin_events: None,
+        agent_engine: None,
         engine,
         recovery: Arc::new(Mutex::new(None)),
         active_session_id: "burst-session".to_string(),

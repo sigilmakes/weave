@@ -90,6 +90,9 @@ pub(crate) struct SessionCore {
     /// (`preparing` at pickup, `committing` at the first row, `running` at the
     /// first assistant frame) and clears it once the turn settles.
     pub(crate) active_action: Option<crate::types::SessionActionActive>,
+    /// The plugin/source that caused the running event turn. A publish from
+    /// that same source is self-delivery and never wakes another turn.
+    pub(crate) active_event_source: Option<(String, String)>,
 }
 
 impl SessionCore {
@@ -142,6 +145,7 @@ impl SessionCore {
             queued_input_suspended: false,
             pending_next_turn: Vec::new(),
             active_action: None,
+            active_event_source: None,
         }
     }
 }

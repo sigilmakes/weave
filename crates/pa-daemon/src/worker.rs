@@ -21,6 +21,7 @@ mod connection;
 pub(crate) use connection::{AuthOutcome, ConnectionSink, EventPump, OutboundFrame};
 
 mod queue;
+pub(crate) use queue::EventWakeSink;
 
 pub use queue::Lane;
 pub use queue::QueuePriority;
@@ -320,6 +321,7 @@ impl Worker {
             active_action: None,
             running_tool_calls: std::collections::HashSet::new(),
             running_admission_ids: std::collections::HashSet::new(),
+            active_event_source: None,
         };
         let active_session_id = config.active_session_id.clone();
         let script = config.script.clone();
@@ -445,6 +447,21 @@ impl Worker {
             // the worker owns the queue and gates, the engine owns the mint.
             if let Some(concrete) = agent_engine.as_ref() {
                 concrete.register_arc();
+                let probe_core = Arc::clone(&core);
+                concrete.install_plugin_event_wiring(
+                    std::sync::Arc::new(crate::worker::EventWakeSink {
+                        core: Arc::clone(&core),
+                        work_notify: Arc::clone(&work_notify),
+                        engine: std::sync::Arc::downgrade(concrete),
+                    }),
+                    std::sync::Arc::new(move || {
+                        probe_core
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .active_event_source
+                            .clone()
+                    }),
+                );
                 concrete
                     .set_rlm_usage_store(std::sync::Arc::new(CoreUsageStore(Arc::clone(&core))));
                 concrete.set_initial_context_selection_store(std::sync::Arc::new(
@@ -680,6 +697,10 @@ impl Worker {
                     worker_token,
                 },
                 herdr: std::sync::Arc::clone(&herdr_slot),
+                plugin_events: agent_engine
+                    .as_ref()
+                    .and_then(|engine| engine.plugin_events_now()),
+                agent_engine: agent_engine.clone(),
             };
             tokio::spawn(async move {
                 runner.run().await;

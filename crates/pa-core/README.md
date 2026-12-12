@@ -53,6 +53,18 @@ No provider HTTP (pa-ai), no loop policy (pa-agent), no daemon supervision (pa-d
 
 ## Public API
 
+`session_engine::plugin_events` (the session-local event slice: declared
+`events` sources on a plugin, per-(plugin,source) subscriptions with consent
+epochs, revocable handoff tokens for an external helper, dedup, cumulative
+text/media budgets, event-row construction, observe/react/prompt delivery, and
+the context projection that hides rows from disabled or older-epoch
+subscriptions; `PluginEventWakeSink` is the host queue seam). `AgentSession::plugin_events`
+returns the handle; `SessionManager::branch_contains` supplies the ancestry
+check that keeps grants branch-bound while descendants remain valid.
+`CapabilityRequest.origin` and `Contribution.event_media` are the two added
+inputs to the plugin capability seam: the callback kind and the declared media
+allowance.
+
 `session_engine::PluginJobSink` and `AgentSession::set_plugin_job_sink` let hosts
 observe future terminal deferred-job outcomes. Callbacks run outside the job
 registry lock; retired generations cannot publish. Observation never consumes

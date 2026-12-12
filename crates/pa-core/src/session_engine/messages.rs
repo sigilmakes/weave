@@ -7,7 +7,14 @@ use pa_types::ai::{
     AssistantMessage, TextContent, ToolResultMessage, UserContent, UserContentBlock, UserMessage,
 };
 use pa_types::session::AgentMessage;
+use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
+
+use super::plugin_events::{
+    PluginEvents, PLUGIN_EVENT_CUSTOM_TYPE, PLUGIN_EVENT_SUBSCRIPTION_CUSTOM_TYPE,
+    PLUGIN_EVENT_WAKE_CUSTOM_TYPE,
+};
 
 pub const COMPACTION_SUMMARY_PREFIX: &str = "[compaction-summary]\n\nThe conversation history before this point was compacted into the following summary.\nThe retained messages below are authoritative; this summary may lag behind them.\n\n<summary>\n";
 pub const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
@@ -321,6 +328,9 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                         | COMPACTION_OUTCOME_CUSTOM_TYPE
                         | PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
                         | crate::prompts::model_prompts::MODEL_PROMPT_ERROR_CUSTOM_TYPE
+                        | PLUGIN_EVENT_CUSTOM_TYPE
+                        | PLUGIN_EVENT_SUBSCRIPTION_CUSTOM_TYPE
+                        | PLUGIN_EVENT_WAKE_CUSTOM_TYPE
                 ) {
                     continue;
                 }
@@ -405,12 +415,205 @@ fn session_llm_row_to_loop(message: &AgentMessage) -> Option<pa_agent::types::Me
     serde_json::from_value(serde_json::to_value(message).ok()?).ok()
 }
 
+/// The context view for plugin events: rows from a disabled, replaced, or
+/// older-consent subscription never reach the model; the newest rows also
+/// obey the rolling text/media budget. Canonical history is untouched.
+#[must_use]
+pub fn loop_convert_to_llm_projecting(
+    messages: Vec<pa_agent::types::AgentMessage>,
+    events: Option<&PluginEvents>,
+    branch_ids: &HashSet<String, impl std::hash::BuildHasher>,
+) -> Vec<pa_agent::types::Message> {
+    let Some(events) = events else {
+        return loop_convert_to_llm(messages);
+    };
+    let (max_rows, max_text, max_media, max_media_bytes) = PluginEvents::context_policy();
+    let mut allowed = HashSet::new();
+    let mut rows = 0usize;
+    let mut text = 0usize;
+    let mut media = 0usize;
+    let mut media_bytes = 0usize;
+    let mut budget_omitted = false;
+    for (index, message) in messages.iter().enumerate().rev() {
+        let pa_agent::types::AgentMessage::Custom(custom) = message else {
+            continue;
+        };
+        let Some(details) = plugin_event_details(custom) else {
+            continue;
+        };
+        if !events.projects(details, branch_ids) {
+            continue;
+        }
+        let bytes = details
+            .get("textBytes")
+            .and_then(serde_json::Value::as_u64)
+            .map_or_else(
+                || plugin_event_text_bytes(custom),
+                |text| {
+                    text as usize
+                        + details
+                            .get("dataBytes")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize
+                },
+            );
+        let has_media = details
+            .get("media")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|media| !media.is_empty());
+        let event_media_bytes = details
+            .get("mediaBytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        if rows < max_rows
+            && text + bytes <= max_text
+            && (!has_media || media < max_media)
+            && media_bytes + event_media_bytes <= max_media_bytes
+        {
+            allowed.insert(index);
+            rows += 1;
+            text += bytes;
+            if has_media {
+                media += 1;
+                media_bytes += event_media_bytes;
+            }
+        } else {
+            budget_omitted = true;
+        }
+    }
+    let mut out = Vec::new();
+    let mut marker_emitted = false;
+    for (index, message) in messages.into_iter().enumerate() {
+        if let pa_agent::types::AgentMessage::Custom(custom) = &message {
+            if custom
+                .payload
+                .get("customType")
+                .and_then(serde_json::Value::as_str)
+                == Some(PLUGIN_EVENT_SUBSCRIPTION_CUSTOM_TYPE)
+                || custom
+                    .payload
+                    .get("customType")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(PLUGIN_EVENT_WAKE_CUSTOM_TYPE)
+            {
+                continue;
+            }
+            if plugin_event_details(custom).is_some() {
+                if !allowed.contains(&index) {
+                    if !marker_emitted && budget_omitted {
+                        marker_emitted = true;
+                        out.push(pa_agent::types::Message::User(pa_agent::types::UserMessage {
+                            content: pa_agent::types::UserContent::Text(
+                                "[plugin-event budget] Earlier plugin events were omitted from this context view to bound its size. They remain in the session transcript."
+                                    .into(),
+                            ),
+                            timestamp: 0,
+                            rest: serde_json::Map::default(),
+                        }));
+                    }
+                    continue;
+                }
+                if let Some(message) = plugin_event_to_loop_user(custom) {
+                    out.push(message);
+                }
+                continue;
+            }
+        }
+        match message {
+            pa_agent::types::AgentMessage::Standard(message) => out.push(message),
+            pa_agent::types::AgentMessage::Custom(custom) => {
+                let Some(session_message) = custom_message_to_session(&custom) else {
+                    continue;
+                };
+                for converted in convert_to_llm(std::slice::from_ref(&session_message)) {
+                    if let Some(message) = session_llm_row_to_loop(&converted) {
+                        out.push(message);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The event's text blocks only. Media base64 never counts against the text
+/// budget; media rows have their own cap.
+fn plugin_event_text_bytes(custom: &pa_agent::types::CustomAgentMessage) -> usize {
+    let Some(content) = custom.payload.get("content") else {
+        return 0;
+    };
+    match serde_json::from_value::<UserContent>(content.clone()) {
+        Ok(UserContent::Text(text)) => text.len(),
+        Ok(UserContent::Blocks(blocks)) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                UserContentBlock::Text(text) => Some(text.text.len()),
+                UserContentBlock::Image(_)
+                | UserContentBlock::Audio(_)
+                | UserContentBlock::Raw(_) => None,
+            })
+            .sum(),
+        Err(_) => 0,
+    }
+}
+
+fn plugin_event_to_loop_user(
+    custom: &pa_agent::types::CustomAgentMessage,
+) -> Option<pa_agent::types::Message> {
+    let wire = serde_json::to_value(custom).ok()?;
+    let session: AgentMessage = serde_json::from_value(wire).ok()?;
+    let AgentMessage::Custom(row) = session else {
+        return None;
+    };
+    let content = match row.content {
+        UserContent::Text(text) => UserContent::Blocks(vec![text_block(text)]),
+        blocks @ UserContent::Blocks(_) => blocks,
+    };
+    session_llm_row_to_loop(&AgentMessage::User(UserMessage {
+        content,
+        timestamp: row.timestamp,
+        rest: serde_json::Map::default(),
+    }))
+}
+
+fn plugin_event_details(
+    custom: &pa_agent::types::CustomAgentMessage,
+) -> Option<&serde_json::Value> {
+    if custom
+        .payload
+        .get("customType")
+        .and_then(serde_json::Value::as_str)
+        != Some(PLUGIN_EVENT_CUSTOM_TYPE)
+    {
+        return None;
+    }
+    custom.payload.get("details")
+}
+
 /// The `ConvertToLlmFn` handed to the pa-agent loop: infallible by contract
 /// (a failed wire round-trip drops the row, mirroring the TS default arm).
 #[must_use]
 pub fn engine_convert_to_llm() -> pa_agent::agent_loop::ConvertToLlmFn {
     std::sync::Arc::new(|messages: Vec<pa_agent::types::AgentMessage>| {
         Box::pin(async move { Ok(loop_convert_to_llm(messages)) })
+    })
+}
+
+/// The plugin-aware conversion wired when a session has an event service.
+#[must_use]
+pub fn engine_convert_to_llm_with(
+    events: Arc<PluginEvents>,
+) -> pa_agent::agent_loop::ConvertToLlmFn {
+    std::sync::Arc::new(move |messages: Vec<pa_agent::types::AgentMessage>| {
+        let events = Arc::clone(&events);
+        Box::pin(async move {
+            let branch_ids = events.branch_ids().await;
+            Ok(loop_convert_to_llm_projecting(
+                messages,
+                Some(&events),
+                &branch_ids,
+            ))
+        })
     })
 }
 

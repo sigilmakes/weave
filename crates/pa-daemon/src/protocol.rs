@@ -95,6 +95,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_context_tree",
     "get_commands",
     "plugin_command",
+    "plugin_events",
     "get_resource_snapshot",
     "replace_acp_mcp_servers",
     "get_model_catalog",
@@ -711,6 +712,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::GetCommands {
             active_session_id, ..
         }
+        | DaemonCommand::PluginEvents {
+            active_session_id, ..
+        }
         | DaemonCommand::PluginCommand {
             active_session_id, ..
         }
@@ -984,6 +988,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",
         DaemonCommand::PluginCommand { .. } => "plugin_command",
+        DaemonCommand::PluginEvents { .. } => "plugin_events",
         DaemonCommand::GetResourceSnapshot { .. } => "get_resource_snapshot",
         DaemonCommand::GetMcpConnections { .. } => "get_mcp_connections",
         DaemonCommand::ReplaceAcpMcpServers { .. } => "replace_acp_mcp_servers",

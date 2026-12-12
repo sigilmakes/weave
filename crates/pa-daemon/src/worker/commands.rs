@@ -211,6 +211,7 @@ impl Worker {
             "restore_actions" => self.handle_restore_actions(payload),
             "reload" => self.handle_reload().await,
             "plugin_command" => self.handle_plugin_command(payload).await,
+            "plugin_events" => self.handle_plugin_events(payload).await,
             "cancel_rlm_child" => self.handle_cancel_rlm_child(payload).await,
             "delete_rlm_subagent" => self.handle_delete_rlm_subagent(payload).await,
             // The engine call blocks on the engine runtime, so it

@@ -254,6 +254,7 @@ mod tests {
             description: String::new(),
             mode: InvocationMode::Unary,
             context_data: mode,
+            event_media: false,
         }
     }
 

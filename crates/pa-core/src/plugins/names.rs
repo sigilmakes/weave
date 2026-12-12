@@ -65,7 +65,8 @@ pub(super) fn validate_contribution_name(
         | ContributionKind::Command
         | ContributionKind::Hook
         | ContributionKind::ContextStrategy
-        | ContributionKind::Compactor => validate_name(name)?,
+        | ContributionKind::Compactor
+        | ContributionKind::EventSource => validate_name(name)?,
     }
     if kind == ContributionKind::Export {
         validate_python_name(name)?;

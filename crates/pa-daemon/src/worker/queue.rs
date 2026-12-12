@@ -321,9 +321,40 @@ pub(crate) fn checkpoint_queue_recovery(
     );
 }
 
+pub(crate) const PLUGIN_EVENT_WAKE_PREFIX: &str = "plugin-event-wake@";
+
+/// Event wakes are best-effort: they never enter the recovery journal and a
+/// restart cannot replay one.
+pub(crate) fn is_plugin_event_wake(item: &QueuedItem) -> bool {
+    item.queue_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with(PLUGIN_EVENT_WAKE_PREFIX))
+}
+
+pub(crate) fn plugin_event_wake_source(item: &QueuedItem) -> Option<(String, String)> {
+    let rest = item
+        .queue_key
+        .as_deref()?
+        .strip_prefix(PLUGIN_EVENT_WAKE_PREFIX)?;
+    let mut parts = rest.split('@');
+    Some((parts.next()?.to_string(), parts.next()?.to_string()))
+}
+
+fn plugin_event_wake_branch(item: &QueuedItem) -> Option<&str> {
+    let rest = item
+        .queue_key
+        .as_deref()?
+        .strip_prefix(PLUGIN_EVENT_WAKE_PREFIX)?;
+    let mut parts = rest.split('@');
+    let _plugin = parts.next()?;
+    let _source = parts.next()?;
+    parts.next()
+}
+
 pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {
     fn items(lane: &VecDeque<QueuedItem>) -> Vec<crate::journal::WorkerQueueItemRecord> {
         lane.iter()
+            .filter(|item| !is_plugin_event_wake(item))
             .map(|item| crate::journal::WorkerQueueItemRecord {
                 message: item.message.clone(),
                 priority: Some(item.priority),
@@ -345,10 +376,31 @@ pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {
 /// the forced steering batch — the same-class prefix behind it joins as
 /// co-delivered rows of ONE turn. A non-batchable front delivers solo.
 pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<QueuedItem> {
+    let branch_ids = core
+        .store
+        .as_ref()
+        .map(crate::session_store::SessionFile::branch_ids);
     let (items, mode) = match lane {
         Lane::Steering => (&mut core.steering, core.steering_mode.as_str()),
         Lane::FollowUp => (&mut core.follow_up, core.follow_up_mode.as_str()),
     };
+    // An event wake captured the branch it was admitted on. A true branch
+    // move makes it stale; descendants of the captured anchor are the same
+    // branch (every turn appends a leaf).
+    let mut stale = 0usize;
+    while let Some(front) = items.get(stale) {
+        let Some(branch) = plugin_event_wake_branch(front) else {
+            break;
+        };
+        let same_branch = branch_ids.as_ref().is_some_and(|ids| ids.contains(branch));
+        if same_branch {
+            break;
+        }
+        stale += 1;
+    }
+    for _ in 0..stale {
+        items.pop_front();
+    }
     let Some(first) = items.front() else {
         return Vec::new();
     };
@@ -629,4 +681,173 @@ fn is_bash_completion_notice_for(
     let details = row.get("details").unwrap_or(&Value::Null);
     details.get("pid").and_then(Value::as_u64) == Some(u64::from(notice.pid))
         && details.get("command").and_then(Value::as_str) == Some(notice.command.as_str())
+}
+
+/// The queue adapter for a plugin event wake. The durable row is already on
+/// the session; this only schedules (or coalesces) the best-effort turn.
+pub(crate) struct EventWakeSink {
+    pub(crate) core: Arc<Mutex<SessionCore>>,
+    pub(crate) work_notify: Arc<Notify>,
+    pub(crate) engine: std::sync::Weak<crate::agent_engine::AgentSessionEngine>,
+}
+
+fn admit_plugin_event_wake(
+    core: &Arc<Mutex<SessionCore>>,
+    work_notify: &Notify,
+    wake: &pa_core::session_engine::plugin_events::PluginEventWake,
+    session_is_closed: impl Fn() -> bool,
+) {
+    let mut core = core
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if session_is_closed() {
+        return;
+    }
+    let same_branch = wake.branch_id.as_deref().is_none_or(|branch| {
+        core.store
+            .as_ref()
+            .is_some_and(|store| store.branch_contains(branch))
+    });
+    if !same_branch {
+        return;
+    }
+    let prefix = format!("{}@{}@", wake.plugin, wake.source);
+    core.steering.retain(|item| {
+        !item.queue_key.as_deref().is_some_and(|key| {
+            key.starts_with(PLUGIN_EVENT_WAKE_PREFIX)
+                && key[PLUGIN_EVENT_WAKE_PREFIX.len()..].starts_with(&prefix)
+        })
+    });
+    core.follow_up.retain(|item| {
+        !item.queue_key.as_deref().is_some_and(|key| {
+            key.starts_with(PLUGIN_EVENT_WAKE_PREFIX)
+                && key[PLUGIN_EVENT_WAKE_PREFIX.len()..].starts_with(&prefix)
+        })
+    });
+    let busy = core.busy;
+    let queue_key = format!(
+        "{PLUGIN_EVENT_WAKE_PREFIX}{}@{}@{}",
+        wake.plugin,
+        wake.source,
+        wake.branch_id.as_deref().unwrap_or_default()
+    );
+    core.steering.push_back(QueuedItem {
+        priority: QueuePriority::Background,
+        preview: Some(format!("Plugin event: {}", wake.source)),
+        message: wake.prompt.clone(),
+        // The canonical row is a host-owned custom turn, never a user-role
+        // message the human did not write. Projection skips it; the durable
+        // plugin_event row carries the untrusted content.
+        custom_message: Some(serde_json::json!({
+            "role": "custom",
+            "customType": pa_core::session_engine::plugin_events::PLUGIN_EVENT_WAKE_CUSTOM_TYPE,
+            "content": [{"type": "text", "text": wake.prompt.clone()}],
+            "display": false,
+            "timestamp": crate::util::now_ms(),
+            "details": {
+                "plugin": wake.plugin,
+                "source": wake.source,
+                "eventId": wake.event_id,
+                "mode": wake.mode.as_str(),
+            },
+        })),
+        agent_message: None,
+        queue_key: Some(queue_key),
+        admission_id: None,
+        images: Vec::new(),
+        media_paths: Vec::new(),
+        done: None,
+        queue_visible: busy
+            && wake.mode == pa_core::session_engine::plugin_events::PluginEventMode::Prompt,
+        policy: if busy {
+            TurnPolicy::Queued
+        } else {
+            TurnPolicy::Injected
+        },
+        forced_batch: false,
+    });
+    // The queue row alone does not start anything: an idle worker needs the
+    // same notify the user-prompt and bash-completion paths use.
+    work_notify.notify_one();
+}
+
+impl pa_core::session_engine::plugin_events::PluginEventWakeSink for EventWakeSink {
+    fn deliver(&self, wake: pa_core::session_engine::plugin_events::PluginEventWake) {
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        admit_plugin_event_wake(&self.core, &self.work_notify, &wake, || {
+            engine.session_is_closed()
+        });
+    }
+
+    fn cancel(&self, plugin: &str, source: &str) {
+        let prefix = format!("{plugin}@{source}@");
+        let mut core = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = |item: &QueuedItem| {
+            item.queue_key.as_deref().is_some_and(|key| {
+                key.starts_with(PLUGIN_EVENT_WAKE_PREFIX)
+                    && key[PLUGIN_EVENT_WAKE_PREFIX.len()..].starts_with(&prefix)
+            })
+        };
+        core.steering.retain(|item| !matches(item));
+        core.follow_up.retain(|item| !matches(item));
+    }
+}
+
+#[cfg(test)]
+mod plugin_event_wake_tests {
+    use super::*;
+
+    fn wake(
+        source: &str,
+        mode: pa_core::session_engine::plugin_events::PluginEventMode,
+    ) -> pa_core::session_engine::plugin_events::PluginEventWake {
+        pa_core::session_engine::plugin_events::PluginEventWake {
+            plugin: "evt".into(),
+            source: source.into(),
+            event_id: "id".into(),
+            consent_id: "consent".into(),
+            branch_id: None,
+            mode,
+            prompt: "review".into(),
+        }
+    }
+
+    #[test]
+    fn a_burst_replaces_one_pending_wake_per_source() {
+        let core = Arc::new(Mutex::new(SessionCore::test_core(None, String::new())));
+        let react = wake(
+            "mpv",
+            pa_core::session_engine::plugin_events::PluginEventMode::React,
+        );
+        let notify = Notify::new();
+        admit_plugin_event_wake(&core, &notify, &react, || false);
+        admit_plugin_event_wake(&core, &notify, &react, || false);
+        admit_plugin_event_wake(&core, &notify, &react, || false);
+        let core = core.lock().unwrap();
+        assert_eq!(core.steering.len(), 1);
+        assert_eq!(core.follow_up.len(), 0);
+        let item = core.steering.front().unwrap();
+        assert!(is_plugin_event_wake(item));
+        let custom = item.custom_message.as_ref().unwrap();
+        assert_eq!(
+            custom.get("role").and_then(serde_json::Value::as_str),
+            Some("custom")
+        );
+        assert_eq!(
+            custom.get("customType").and_then(serde_json::Value::as_str),
+            Some(pa_core::session_engine::plugin_events::PLUGIN_EVENT_WAKE_CUSTOM_TYPE)
+        );
+    }
+
+    #[test]
+    fn event_wakes_are_not_journaled() {
+        let core = SessionCore::test_core(None, String::new());
+        let lanes = queue_lanes(&core);
+        assert!(lanes.steering.is_empty() && lanes.follow_up.is_empty());
+    }
 }
