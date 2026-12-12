@@ -34,6 +34,10 @@ mod ids;
 use ids::{create_session_id, generate_id};
 pub use ids::{format_iso, format_iso_now, get_session_file_path};
 
+#[cfg(test)]
+#[path = "manager/media_tests.rs"]
+mod media_tests;
+
 mod header;
 pub use header::read_session_header;
 use header::{resolve_session_rlm_depth, root_rlm_depth_from_env};

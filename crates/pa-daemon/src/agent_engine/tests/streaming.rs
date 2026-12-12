@@ -16,6 +16,7 @@ fn prompt_images_ride_the_user_message_content() {
             images: vec![pa_agent::types::ImageContent {
                 data: "QUJD".to_string(),
                 mime_type: "image/png".to_string(),
+                rest: serde_json::Map::new(),
             }],
             message: "look at this".to_string(),
             source: "user".to_string(),
@@ -253,6 +254,7 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
                 images: vec![pa_agent::types::ImageContent {
                     data: "QUJD".to_string(),
                     mime_type: "image/png".to_string(),
+                    rest: serde_json::Map::new(),
                 }],
                 message: "repeat this exact prompt".to_string(),
                 source: "user".to_string(),

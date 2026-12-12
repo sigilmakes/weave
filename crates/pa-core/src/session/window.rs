@@ -655,6 +655,11 @@ impl WindowedSessionStore {
         }
         // A disposable sidecar failure must never prevent opening the source.
         let _ = window_cache::save(path, &snapshot);
+        if let Some(store) = super::media::MediaStore::for_log(path) {
+            for entry in &mut retained {
+                store.hydrate_entry(entry);
+            }
+        }
         apply_attributions(&mut retained, &metadata_entries);
         super::apply_child_usage_attributions(&mut retained);
         Ok(Some(Self {
@@ -750,6 +755,11 @@ impl WindowedSessionStore {
             || !snapshot.generation.valid(file, path)?
         {
             return Ok(None);
+        }
+        if let Some(store) = super::media::MediaStore::for_log(path) {
+            for entry in &mut entries {
+                store.hydrate_entry(entry);
+            }
         }
         apply_attributions(&mut entries, &snapshot.metadata);
         super::apply_child_usage_attributions(&mut entries);

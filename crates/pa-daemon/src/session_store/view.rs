@@ -289,6 +289,7 @@ impl SessionFile {
             messages.push(message.into_owned());
             true
         });
+        self.hydrate_messages(&mut messages);
         messages
     }
 
@@ -302,7 +303,17 @@ impl SessionFile {
             messages.push(message.into_owned());
             true
         });
+        self.hydrate_messages(&mut messages);
         messages
+    }
+
+    /// Resolve the session-media references of served transcript messages: a
+    /// client receives the bytes, never a dangling reference and never an
+    /// empty media payload. The bytes stay out of the log, not out of the UI.
+    pub(super) fn hydrate_messages(&self, messages: &mut [Value]) {
+        for message in messages {
+            pa_core::session::media::hydrate_value(&self.path, message);
+        }
     }
 
     /// The summary scalars — the newest message timestamp and the window's message
@@ -422,7 +433,9 @@ impl SessionFile {
             visited.push(message);
             true
         });
-        windowed_transcript(visited, tail_budget)
+        let mut transcript = windowed_transcript(visited, tail_budget);
+        self.hydrate_messages(&mut transcript.messages);
+        transcript
     }
 
     /// The durable entry id the compaction cut keeps: the engine's

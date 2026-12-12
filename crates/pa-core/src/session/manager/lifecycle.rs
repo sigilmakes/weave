@@ -500,7 +500,16 @@ impl SessionManager {
     pub fn adopt_entries(&mut self, entries: Vec<FileEntry>) {
         self.admitted_user_rows.clear();
         self.admitted_custom_rows.clear();
-        // The caller supplies the complete selected branch after explicit navigation.
+        // The caller supplies the complete selected branch after explicit
+        // navigation, read by a store outside this crate: resolve its media
+        // references here, so the adopted rows are the hydrated ones every
+        // later consumer expects.
+        let mut entries = entries;
+        if let Some(store) = self.media_store() {
+            for entry in &mut entries {
+                store.hydrate_entry(entry);
+            }
+        }
         self.window = None;
         let header = self
             .file_entries

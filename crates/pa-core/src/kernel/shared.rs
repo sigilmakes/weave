@@ -112,6 +112,10 @@ pub struct KernelAttachment {
     /// Optional content label (a video frame timestamp or audio range), emitted
     /// as a text block immediately before the media block.
     pub label: Option<String>,
+    /// The emitter says these bytes are session media (a video frame), not an
+    /// inline attachment: the session store keeps them out of the JSONL. Audio
+    /// is always session media; an inline image is never.
+    pub session_media: bool,
 }
 
 /// A delivery receipt for one agent message sent from the kernel.
@@ -376,6 +380,10 @@ pub fn parse_attachment_display(
         data: data.to_string(),
         path: obj.get("path").and_then(Value::as_str).map(str::to_string),
         label: obj.get("label").and_then(Value::as_str).map(str::to_string),
+        session_media: obj
+            .get("session_media")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }))
 }
 

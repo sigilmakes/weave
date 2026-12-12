@@ -11,6 +11,7 @@ pub(crate) use history::{walk_history, HistoryWalk};
 pub use pa_types::session_view::UsageDrift;
 pub mod manager;
 pub mod manager_ext;
+pub mod media;
 pub mod metadata;
 pub mod read;
 pub mod storage;

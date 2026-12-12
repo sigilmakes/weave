@@ -131,6 +131,7 @@ fn goal_start_keeps_the_prompt_images_on_the_context_row() {
             images: vec![pa_agent::types::ImageContent {
                 data: "aGVsbG8gZ29hbA==".to_string(),
                 mime_type: "image/png".to_string(),
+                rest: serde_json::Map::new(),
             }],
             message: "/goal describe the attachment".to_string(),
             source: "user".to_string(),

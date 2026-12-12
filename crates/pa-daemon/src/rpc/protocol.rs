@@ -121,6 +121,7 @@ pub fn command_images(payload: &Value) -> Vec<pa_agent::types::ImageContent> {
             Some(pa_agent::types::ImageContent {
                 data: data.to_string(),
                 mime_type: mime_type.to_string(),
+                rest: serde_json::Map::new(),
             })
         })
         .collect()

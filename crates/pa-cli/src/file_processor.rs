@@ -59,6 +59,7 @@ pub fn process_file_arguments(
                 processed.images.push(ImageContent {
                     data: image.data,
                     mime_type: image.mime_type,
+                    rest: serde_json::Map::new(),
                 });
                 let _ = writeln!(processed.text, "<file name=\"{resolved}\"></file>");
             }

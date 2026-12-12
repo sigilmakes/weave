@@ -119,6 +119,8 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                     .iter()
                     .map(|block| match block {
                         pa_types::ai::UserContentBlock::Text(text) => chars(&text.text),
+                        // An image is ~1200 tokens; audio is billed by
+                        // duration, and the reader bounds one block.
                         pa_types::ai::UserContentBlock::Image(_)
                         | pa_types::ai::UserContentBlock::Audio(_) => 4_800,
                         // Un-modeled blocks have no modeled size; TS sizes
