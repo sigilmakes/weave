@@ -105,13 +105,18 @@ arguments:
 
 ```bash
 # Sample a daemon or worker pid and its descendants once per second.
-uv run scripts/sample_agent_resources.py --pid <pid> --duration 60 --output run.csv
+# The phase file holds the current phase label and is reread on every sample.
+echo root_tool > phase.txt
+uv run scripts/sample_agent_resources.py --pid <pid> --duration 60 \
+    --phase-file phase.txt --output run.csv
 
 # Attribute samples to phases from a caller-supplied receipt.
 uv run scripts/summarize_agent_resources.py --samples run.csv --receipt receipt.json
 ```
 
-The receipt names each session's worker pid and the phases to report:
+The phase file supplies the label recorded on every sample. Use the same labels
+in the receipt, which names each session's worker pid and the turn phase that
+selects that worker's subtree:
 
 ```json
 {"sessions": [{"sessionName": "measure-root", "workerPid": 1234}],
