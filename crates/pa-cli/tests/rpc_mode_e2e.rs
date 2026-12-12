@@ -334,10 +334,15 @@ fn rpc_steer_and_follow_up_queue_then_abort() {
     // The settings default is "all"; this test needs "one-at-a-time" (TS `setSteeringMode`).
     let mode = client.request(&json!({ "type": "set_steering_mode", "mode": "one-at-a-time" }));
     assert_eq!(mode["success"], true, "the mode is set: {mode}");
-    let response = client.request(&json!({ "type": "prompt", "message": "go" }));
+    let prompt_id = client.command(&json!({ "type": "prompt", "message": "go" }));
+    let (response, events) = client.wait_response(&prompt_id, TIMEOUT);
     assert_eq!(response["success"], true);
-    // The response fires at admission (TS `preflightResult`): the turn is mid-LLM-call here.
-    std::thread::sleep(Duration::from_millis(1000));
+    // The response fires at admission (TS `preflightResult`); the turn's own
+    // `message_start` is the readiness event steering needs, whichever side of the
+    // response frame it lands on.
+    if !events.iter().any(|event| event["type"] == "message_start") {
+        client.wait_event("message_start", TIMEOUT);
+    }
     let steer = client.request(&json!({ "type": "steer", "message": "steer this" }));
     assert_eq!(steer["success"], true, "steer queues: {steer}");
     let follow_up = client.request(&json!({ "type": "follow_up", "message": "fu this" }));
