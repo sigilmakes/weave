@@ -296,6 +296,27 @@ where
     reader.poll(timeout, filter)
 }
 
+/// Poll with a `hold` read budget, but wait up to `lock_wait` for the shared
+/// reader lock instead of giving up when another reader holds it.
+///
+/// The keyboard-probe slices hold the lock for 10ms at a time; a caller that
+/// only waits 10ms for the lock livelocks behind the app reader's own 10ms
+/// polls under load (measured: the probe never examined a reply that was
+/// already queued, and the 250ms answer window expired).
+pub(crate) fn poll_internal_with_lock_wait<F>(
+    lock_wait: Duration,
+    hold: Duration,
+    filter: &F,
+) -> std::io::Result<bool>
+where
+    F: Filter,
+{
+    let Some(mut reader) = try_lock_internal_event_reader_for(lock_wait) else {
+        return Ok(false);
+    };
+    reader.poll(Some(hold), filter)
+}
+
 /// Reads a single `InternalEvent`.
 pub(crate) fn read_internal<F>(filter: &F) -> std::io::Result<InternalEvent>
 where
