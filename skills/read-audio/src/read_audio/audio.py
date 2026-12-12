@@ -133,11 +133,12 @@ def probe_audio(path: str) -> AudioInfo:
                 codec_name="",
                 has_audio=False,
             )
+        codec = stream.codec_context
         return AudioInfo(
             duration_seconds=duration,
-            sample_rate=stream.cctx.rate or 0,
-            channels=len(stream.cctx.layout.channels) if stream.cctx.layout else 0,
-            codec_name=stream.cctx.name,
+            sample_rate=codec.rate or 0,
+            channels=len(codec.layout.channels) if codec.layout else 0,
+            codec_name=codec.name,
             has_audio=True,
         )
 
