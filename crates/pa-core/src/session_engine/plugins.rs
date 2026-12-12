@@ -768,9 +768,15 @@ impl AgentSession {
 
 impl SessionEngine {
     /// Current assembled prompt, including the active inventory tail used by model
-    /// calls. `system_prompt` remains the cache-stable base captured at assembly.
+    /// calls. `system_prompt` remains the cache-stable base captured at assembly;
+    /// a model switch re-renders that base for the new model's facts and additions.
     pub fn assembled_system_prompt(&self) -> String {
-        let mut prompt = self.system_prompt.clone();
+        let mut prompt = self
+            .prompt_revision
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.system_prompt.clone());
         if let Some(plugins) = &self.session.plugins {
             prompt.push_str(&plugins.prompt_tail());
         }

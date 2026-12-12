@@ -461,7 +461,7 @@ impl SessionEngine for AgentSessionEngine {
             .write()
             .expect("effective thinking lock") = Some(effective);
         if let Some(core) = core {
-            core.update_model_facts(&model);
+            self.runtime.block_on(core.update_model_facts(&model));
         }
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
