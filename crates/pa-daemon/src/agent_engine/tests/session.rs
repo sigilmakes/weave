@@ -517,26 +517,17 @@ fn run_skill_prompt(prompt: &str) -> Vec<EngineEvent> {
 
 #[pa_test_scratch::pa_test]
 #[test]
-fn media_paths_attach_video_frames_as_session_media() {
+fn media_paths_attach_audio_to_the_accepted_user_row() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
-    let clip = dir.path().join("clip.mp4");
-    std::fs::write(&clip, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
-    let expander = dir.path().join("fake-python");
+    let wav = dir.path().join("tone.wav");
     std::fs::write(
-        &expander,
-        "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"text\":\"[video attached: clip.mp4]\",\"images\":[{\"mimeType\":\"image/jpeg\",\"data\":\"QUJD\"}]}'\n",
+        &wav,
+        b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00",
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&expander, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let previous = std::env::var_os("PRIME_AGENT_KERNEL_PYTHON");
-    std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &expander);
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
         agent_dir: dir.path().join("agent"),
@@ -546,7 +537,14 @@ fn media_paths_attach_video_frames_as_session_media() {
         thinking: None,
         session_dir: None,
         session_file: None,
-        faux_script: Some(json!({ "responses": [{ "text": "ok" }] }).to_string()),
+        faux_script: Some(
+            json!({
+                "api": "openai-responses",
+                "input": ["text", "audio"],
+                "responses": [{ "text": "ok" }],
+            })
+            .to_string(),
+        ),
         supervisor_link: None,
         cron_store: None,
         queued_steering_probe: None,
@@ -560,8 +558,8 @@ fn media_paths_attach_video_frames_as_session_media() {
         PromptRequest {
             batch: Vec::new(),
             images: Vec::new(),
-            media_paths: vec![clip.to_string_lossy().to_string()],
-            message: "watch".to_string(),
+            media_paths: vec![wav.to_string_lossy().to_string()],
+            message: "listen".to_string(),
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
@@ -580,16 +578,12 @@ fn media_paths_attach_video_frames_as_session_media() {
         })
         .unwrap_or_else(|| panic!("accepted user row: {events:?}"));
     let blocks = row["content"].as_array().expect("content blocks");
-    let frame = blocks
+    let audio = blocks
         .iter()
-        .find(|block| block["type"] == "image")
-        .expect("the video frame rides the accepted row");
-    assert_eq!(frame["mimeType"], "image/jpeg");
-    assert_eq!(frame["sessionMedia"], true);
-    match previous {
-        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
-        None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
-    }
+        .find(|block| block["type"] == "audio")
+        .expect("the audio block rides the accepted row");
+    assert_eq!(audio["mimeType"], "audio/wav");
+    assert!(audio["data"].as_str().is_some_and(|data| !data.is_empty()));
 }
 
 #[pa_test_scratch::pa_test]

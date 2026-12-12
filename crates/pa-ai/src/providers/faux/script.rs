@@ -16,6 +16,8 @@ use crate::types::StopReason;
 #[derive(Clone)]
 pub struct FauxScript {
     pub model: FauxModelDefinition,
+    /// The provider API name the model advertises. Defaults to `faux`.
+    pub api: Option<String>,
     pub tokens_per_second: Option<f64>,
     pub responses: Vec<FauxResponseStep>,
     /// The `repeatLastResponse` script key: once the queued responses run out, the provider
@@ -59,10 +61,28 @@ pub fn parse_faux_script(script: &Value) -> Result<FauxScript, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         ),
-        input: Some(vec![
-            crate::types::ModelInput::Text,
-            crate::types::ModelInput::Image,
-        ]),
+        input: Some(
+            object
+                .get("input")
+                .and_then(Value::as_array)
+                .map(|modes| {
+                    modes
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|mode| match mode {
+                            "image" => crate::types::ModelInput::Image,
+                            "audio" => crate::types::ModelInput::Audio,
+                            _ => crate::types::ModelInput::Text,
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        crate::types::ModelInput::Text,
+                        crate::types::ModelInput::Image,
+                    ]
+                }),
+        ),
         cost: None,
         context_window: Some(
             object
@@ -97,6 +117,10 @@ pub fn parse_faux_script(script: &Value) -> Result<FauxScript, String> {
         .unwrap_or(false);
     Ok(FauxScript {
         model,
+        api: object
+            .get("api")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         tokens_per_second,
         responses,
         repeat_last_response,
@@ -203,7 +227,7 @@ fn parse_content_block(block: &Value) -> Result<super::AssistantContent, String>
 #[must_use]
 pub fn register_faux_provider_from_script(script: &FauxScript) -> FauxProviderRegistration {
     let registration = register_faux_provider(RegisterFauxProviderOptions {
-        api: Some("faux".to_string()),
+        api: Some(script.api.clone().unwrap_or_else(|| "faux".to_string())),
         provider: Some("faux".to_string()),
         models: Some(vec![script.model.clone()]),
         tokens_per_second: script.tokens_per_second,
