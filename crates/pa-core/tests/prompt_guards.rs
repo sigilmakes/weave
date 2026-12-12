@@ -427,6 +427,10 @@ fn allowed_surface_tokens() -> BTreeSet<String> {
     allowed
 }
 
+/// Public skill functions the host calls, never the model: they are importable surface, but the
+/// model prompt does not document them.
+const HOST_ONLY_SKILL_FUNCTIONS: &[(&str, &str)] = &[("read_video", "expand_for_prompt")];
+
 /// The surface tokens the prompt MUST document. Stricter than the allowed set: skill entry points
 /// (`run`/`status`) are callable through the module itself, so the module bullet suffices for them.
 fn required_surface_tokens() -> BTreeSet<String> {
@@ -439,7 +443,10 @@ fn required_surface_tokens() -> BTreeSet<String> {
     for (import, functions) in bundled_python_skills() {
         required.insert(import.clone());
         for function in functions {
-            if function == "run" || function == "status" {
+            if function == "run"
+                || function == "status"
+                || HOST_ONLY_SKILL_FUNCTIONS.contains(&(import.as_str(), function.as_str()))
+            {
                 continue;
             }
             required.insert(format!("{import}.{function}"));
@@ -542,6 +549,7 @@ const PACKAGED_SKILL_SET: &[&str] = &[
     "mcp",
     "read-audio",
     "read-image",
+    "read-video",
     "rlm-heartbeat",
     "skill-creator",
     "websearch",

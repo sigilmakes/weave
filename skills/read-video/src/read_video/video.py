@@ -252,7 +252,7 @@ def _probe(path: str) -> VideoSource:
                 rotation=rotation,
                 source_fps=source_fps,
                 has_audio=audio is not None,
-                video_position=videos.index(video),
+                video_position=list(container.streams.video).index(video),
                 audio_position=audios.index(audio) if audio is not None else None,
                 origin=origin,
             )
