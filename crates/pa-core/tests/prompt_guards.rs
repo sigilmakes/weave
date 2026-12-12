@@ -982,6 +982,54 @@ fn core_layer_documents_every_runtime_field() {
     }
 }
 
+/// The field names the core layer lists on one `- \`Class\`: ...` line, in
+/// order. Segments are `;`-separated and each starts with a backticked
+/// `name: type`; a prose gloss after the type is not a field.
+fn documented_dataclass_fields(class: &str) -> Vec<String> {
+    let prefix = format!("- `{class}`:");
+    let Some(line) = CORE_LAYER.lines().find(|line| line.starts_with(&prefix)) else {
+        return Vec::new();
+    };
+    line[prefix.len()..]
+        .split(';')
+        .filter_map(|segment| {
+            let start = segment.find('`')? + 1;
+            let end = segment[start..].find('`')? + start;
+            Some(
+                segment[start..end]
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            )
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The reverse of the missing-field guard: a documented field that the
+/// runtime dataclass no longer has is stale prompt text, and fails here.
+#[pa_test_scratch::pa_test]
+#[test]
+fn core_layer_documents_no_stale_runtime_fields() {
+    for (class, relative) in DOCUMENTED_DATACLASSES {
+        let documented = documented_dataclass_fields(class);
+        if documented.is_empty() {
+            continue;
+        }
+        let source = read_workspace_file(relative);
+        let fields = python_dataclass_fields(&source, class);
+        for field in documented {
+            assert!(
+                fields.contains(&field),
+                "the core layer documents {class}.{field}, but {relative} has no such \
+                 field; a stale field list must shrink with the runtime class"
+            );
+        }
+    }
+}
+
 /// The `fn` body that starts at `signature`, through its closing brace.
 fn rust_function_body<'a>(source: &'a str, signature: &str) -> &'a str {
     let at = source
