@@ -17,11 +17,9 @@
 #![cfg(unix)]
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
-use pa_test_scratch::{Command, OwnedChild as Child};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,58 +29,9 @@ use pa_daemon::supervisor_link::SupervisorLink;
 use pa_tui::subagents::{count_descendants, SessionIdentity};
 use serde_json::{json, Value};
 
-struct Supervisor {
-    child: Child,
-    #[allow(dead_code)]
-    socket: PathBuf,
-}
-
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[allow(clippy::zombie_processes)]
-fn spawn_supervisor(dir: &Path) -> Supervisor {
-    let socket = dir.join("daemon.sock");
-    let agent_dir = dir.join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wv"));
-    command
-        .args(["--mode", "daemon", "--daemon-socket"])
-        .arg(&socket)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for var in [
-        pa_daemon::worker::WORKER_ROLE_ENV,
-        pa_daemon::worker::WORKER_TOKEN_ENV,
-        pa_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
-        pa_daemon::worker::WORKER_RECOVERY_JOURNAL_ENV,
-        pa_daemon::worker::WORKER_SUPERVISOR_SOCKET_ENV,
-        pa_daemon::worker::WORKER_SOCKET_ENV,
-        pa_daemon::worker::WORKER_INSTANCE_ID_ENV,
-        pa_daemon::worker::WORKER_SCRIPT_ENV,
-    ] {
-        command.env_remove(var);
-    }
-    command.env(
-        pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-        "15000",
-    );
-    let child = command.spawn().expect("spawn wv --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
-}
+#[path = "support/agents_view_fixture.rs"]
+mod agents_view_fixture;
+use agents_view_fixture::spawn_supervisor;
 
 /// Minimal JSONL supervisor client (`roster_subscribe` / list).
 struct Client {
@@ -271,14 +220,14 @@ async fn a_two_level_spawn_counts_the_whole_tree() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     let supervisor = spawn_supervisor(dir.path());
-    let mut client = Client::connect(&supervisor.socket);
+    let mut client = Client::connect(supervisor.socket());
     let script = write_script(dir.path(), "child answer");
     let root = Parent {
         active_session_id: "root-active-id".to_string(),
         session_id: "root-session-uuid".to_string(),
         session_file: agent_dir.join("root.jsonl").to_string_lossy().to_string(),
     };
-    let root_host = children_host(&supervisor.socket, &agent_dir, &script, &root, 0);
+    let root_host = children_host(supervisor.socket(), &agent_dir, &script, &root, 0);
 
     let child_handle = root_host
         .spawn(spawn_request("worker-b", "ship the lane"))
@@ -308,7 +257,7 @@ async fn a_two_level_spawn_counts_the_whole_tree() {
     };
 
     // The child spawns the root's grandchild (depth 2) through the same host bound to its ids.
-    let child_host = children_host(&supervisor.socket, &agent_dir, &script, &child, 1);
+    let child_host = children_host(supervisor.socket(), &agent_dir, &script, &child, 1);
     let grandchild_handle = child_host
         .spawn(spawn_request("worker-c", "audit the lane"))
         .await

@@ -15,100 +15,17 @@
 #![cfg(unix)]
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
-use pa_test_scratch::{Command, OwnedChild as Child};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pa_tui::agents_view::{AgentsHeadlessPlan, AgentsStep, AgentsViewOptions, AgentsViewUiMode};
 
-struct Supervisor {
-    child: Child,
-    #[allow(dead_code)]
-    socket: PathBuf,
-}
-
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        graceful_shutdown(&self.socket);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
-fn graceful_shutdown(socket: &Path) {
-    let Ok(stream) = UnixStream::connect(socket) else {
-        return;
-    };
-    let Ok(write_half) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut writer = write_half;
-    let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
-    let command = serde_json::json!({
-        "type": "command",
-        "id": "test-shutdown",
-        "protocol": { "name": "prime-agent.daemon", "version": 7 },
-        "command": { "type": "shutdown" },
-    });
-    let Ok(mut line) = serde_json::to_string(&command) else {
-        return;
-    };
-    line.push('\n');
-    let _ = writer.write_all(line.as_bytes());
-    let _ = writer.flush();
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)));
-    let mut response = String::new();
-    let _ = reader.read_line(&mut response);
-}
-
-#[allow(clippy::zombie_processes)]
-fn spawn_supervisor(dir: &Path) -> Supervisor {
-    let socket = dir.join("daemon.sock");
-    let agent_dir = dir.join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wv"));
-    command
-        .args(["--mode", "daemon", "--daemon-socket"])
-        .arg(&socket)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for var in [
-        pa_daemon::worker::WORKER_ROLE_ENV,
-        pa_daemon::worker::WORKER_TOKEN_ENV,
-        pa_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
-        pa_daemon::worker::WORKER_RECOVERY_JOURNAL_ENV,
-        pa_daemon::worker::WORKER_SUPERVISOR_SOCKET_ENV,
-        pa_daemon::worker::WORKER_SOCKET_ENV,
-        pa_daemon::worker::WORKER_INSTANCE_ID_ENV,
-        pa_daemon::worker::WORKER_SCRIPT_ENV,
-    ] {
-        command.env_remove(var);
-    }
-    command.env(
-        pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-        "15000",
-    );
-    let child = command.spawn().expect("spawn wv --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
-}
+#[path = "support/agents_view_fixture.rs"]
+mod agents_view_fixture;
+use agents_view_fixture::spawn_supervisor;
 
 fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> PathBuf {
     let path = dir.join(format!("{id}.jsonl"));
@@ -242,7 +159,7 @@ async fn reply_to_live_session_delivers_the_prompt() {
 
     // Create through the daemon: the roster row the view lists must exist.
     let created = ask(
-        &supervisor.socket,
+        supervisor.socket(),
         &serde_json::json!({ "type": "create", "config": config }),
     )
     .expect("the create answered")
@@ -261,7 +178,7 @@ async fn reply_to_live_session_delivers_the_prompt() {
                 std::thread::sleep(Duration::from_millis(200));
             }
             ask(
-                &supervisor.socket,
+                supervisor.socket(),
                 &serde_json::json!({ "type": "roster_subscribe" }),
             )
             .is_some_and(|response| {
@@ -289,7 +206,7 @@ async fn reply_to_live_session_delivers_the_prompt() {
     // `shouldShowAgentsViewSession`), so the reply target needs a live session with
     // a first exchange; the warm-up must complete before the view runs.
     let warmed = ask(
-        &supervisor.socket,
+        supervisor.socket(),
         &serde_json::json!({
             "type": "prompt",
             "activeSessionId": active,
@@ -306,7 +223,7 @@ async fn reply_to_live_session_delivers_the_prompt() {
                 std::thread::sleep(Duration::from_millis(200));
             }
             ask(
-                &supervisor.socket,
+                supervisor.socket(),
                 &serde_json::json!({ "type": "roster_subscribe" }),
             )
             .is_some_and(|response| {
@@ -334,7 +251,7 @@ async fn reply_to_live_session_delivers_the_prompt() {
         "the warm-up never made the session live"
     );
 
-    let options = view_options(&supervisor.socket, &session_dir, config);
+    let options = view_options(supervisor.socket(), &session_dir, config);
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 1000 },
@@ -368,7 +285,7 @@ async fn reply_to_live_session_delivers_the_prompt() {
             std::thread::sleep(Duration::from_millis(200));
         }
         last = ask(
-            &supervisor.socket,
+            supervisor.socket(),
             &serde_json::json!({ "type": "get_last_assistant_text", "activeSessionId": active }),
         )
         .and_then(|response| {
@@ -404,7 +321,7 @@ async fn reply_to_saved_session_resumes_and_sends() {
         &[("first turn", "first reply")],
     );
 
-    let options = view_options(&supervisor.socket, &session_dir, config);
+    let options = view_options(supervisor.socket(), &session_dir, config);
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 1000 },
@@ -448,7 +365,7 @@ async fn reply_to_saved_session_resumes_and_sends() {
         reply_persisted,
         "the resumed session's file holds the reply:\n{content}"
     );
-    let list = ask(&supervisor.socket, &serde_json::json!({ "type": "list" }))
+    let list = ask(supervisor.socket(), &serde_json::json!({ "type": "list" }))
         .expect("the list answered")
         .get("data")
         .and_then(|data| data.get("sessions"))
