@@ -1,4 +1,4 @@
-//! Mistral Conversations conversion: tools, chat messages, tool-result text,
+//! Mistral Conversations conversion: tools, chat messages, tool-result content,
 //! chat payload assembly, and tool-call-id derivation/normalization.
 
 use std::cell::RefCell;
@@ -260,47 +260,11 @@ fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Value> {
                 }
             }
             Message::ToolResult(tool_result) => {
-                let text_result = tool_result
-                    .content
-                    .iter()
-                    .filter_map(|part| match part {
-                        crate::types::UserOrToolContent::Text(text) => {
-                            Some(sanitize_surrogates(&text.text))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let has_images = tool_result
-                    .content
-                    .iter()
-                    .any(|part| matches!(part, crate::types::UserOrToolContent::Image(_)));
-                let tool_text = build_tool_result_text(
-                    &text_result,
-                    has_images,
-                    supports_images,
-                    tool_result.is_error,
-                );
-
-                let mut tool_content: Vec<Value> =
-                    vec![json!({ "type": "text", "text": tool_text })];
-                for part in &tool_result.content {
-                    if !supports_images {
-                        continue;
-                    }
-                    if let crate::types::UserOrToolContent::Image(image) = part {
-                        tool_content.push(json!({
-                            "type": "image_url",
-                            "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-                        }));
-                    }
-                }
-
                 result.push(json!({
                     "role": "tool",
                     "tool_call_id": tool_result.tool_call_id,
                     "name": tool_result.tool_name,
-                    "content": tool_content,
+                    "content": tool_result_content(tool_result, supports_images),
                 }));
             }
         }
@@ -309,44 +273,88 @@ fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Value> {
     result
 }
 
-fn build_tool_result_text(
-    text: &str,
-    has_images: bool,
+fn is_text_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("text")
+}
+
+fn flush_text_run(parts: &mut Vec<Value>, run: &mut Vec<String>) {
+    if run.is_empty() {
+        return;
+    }
+    let text = std::mem::take(run).join("\n");
+    if !text.trim().is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+}
+
+/// One tool result's content parts in the order the result produced them, so a frame's caption
+/// stays next to its frame. Adjacent text blocks, audio omission notes, and pass-through blocks
+/// share one text part.
+fn tool_result_content(
+    tool_result: &crate::types::ToolResultMessage,
     supports_images: bool,
-    is_error: bool,
-) -> String {
-    let trimmed = text.trim();
-    let error_prefix = if is_error { "[tool error] " } else { "" };
+) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    let mut text_run: Vec<String> = Vec::new();
 
-    if !trimmed.is_empty() {
-        let image_suffix = if has_images && !supports_images {
-            "\n[tool image omitted: model does not support images]"
-        } else {
-            ""
-        };
-        return format!("{error_prefix}{trimmed}{image_suffix}");
-    }
-
-    if has_images {
-        if supports_images {
-            return if is_error {
-                "[tool error] (see attached image)".to_string()
-            } else {
-                "(see attached image)".to_string()
-            };
+    for part in &tool_result.content {
+        match crate::types::user_block_payload(part) {
+            crate::types::UserBlockPayload::Text(text) => {
+                text_run.push(sanitize_surrogates(text));
+            }
+            // A tool result has no audio part on this transport: the omission note rides the
+            // result's own text so the model is told the bytes existed.
+            crate::types::UserBlockPayload::Audio { .. } => text_run
+                .push("[audio omitted: mistral cannot carry audio in a tool result]".to_string()),
+            crate::types::UserBlockPayload::Opaque(json) => {
+                text_run.push(sanitize_surrogates(&json));
+            }
+            crate::types::UserBlockPayload::Image { data, mime_type } if supports_images => {
+                flush_text_run(&mut parts, &mut text_run);
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": format!("data:{mime_type};base64,{data}"),
+                }));
+            }
+            crate::types::UserBlockPayload::Image { .. } => {
+                text_run.push(
+                    crate::providers::transform_messages::NON_VISION_TOOL_IMAGE_PLACEHOLDER
+                        .to_string(),
+                );
+            }
         }
-        return if is_error {
-            "[tool error] (image omitted: model does not support images)".to_string()
-        } else {
-            "(image omitted: model does not support images)".to_string()
-        };
     }
+    flush_text_run(&mut parts, &mut text_run);
 
-    if is_error {
-        "[tool error] (no tool output)".to_string()
-    } else {
-        "(no tool output)".to_string()
+    if parts.is_empty() {
+        let text = if tool_result.is_error {
+            "[tool error] (no tool output)"
+        } else {
+            "(no tool output)"
+        };
+        return vec![json!({ "type": "text", "text": text })];
     }
+    if !parts.iter().any(is_text_part) {
+        // A result that is only media still needs something for the model to read.
+        parts.insert(0, json!({ "type": "text", "text": "(see attached image)" }));
+    }
+    if tool_result.is_error {
+        let first_text = parts.iter_mut().find(|part| is_text_part(part));
+        if let Some(Value::Object(first)) = first_text {
+            let text = first
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            first.insert("text".into(), json!(format!("[tool error] {text}")));
+        } else {
+            parts.insert(
+                0,
+                json!({ "type": "text", "text": "[tool error] (see attached image)" }),
+            );
+        }
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -381,23 +389,344 @@ mod tests {
     }
 
     #[test]
-    fn builds_tool_result_text() {
-        assert_eq!(build_tool_result_text("done", false, false, false), "done");
+    fn tool_result_content_keeps_the_empty_result_placeholders() {
+        let empty = tool_result_message(vec![], false);
         assert_eq!(
-            build_tool_result_text("boom", false, false, true),
-            "[tool error] boom"
+            tool_result_content(&empty, false),
+            vec![json!({ "type": "text", "text": "(no tool output)" })]
+        );
+        let empty_error = tool_result_message(vec![], true);
+        assert_eq!(
+            tool_result_content(&empty_error, false),
+            vec![json!({ "type": "text", "text": "[tool error] (no tool output)" })]
+        );
+    }
+
+    /// A result that is only media still gets a text part for the model to read, and a failed
+    /// call says so.
+    #[test]
+    fn tool_result_content_captions_a_media_only_result() {
+        let image_only = tool_result_message(vec![image_block()], false);
+        assert_eq!(
+            tool_result_content(&image_only, true),
+            vec![
+                json!({ "type": "text", "text": "(see attached image)" }),
+                image_part(),
+            ]
+        );
+        let failed = tool_result_message(vec![text_block("boom")], true);
+        assert_eq!(
+            tool_result_content(&failed, true),
+            vec![json!({ "type": "text", "text": "[tool error] boom" })]
+        );
+    }
+
+    fn mistral_model(input: Vec<crate::types::ModelInput>) -> Model {
+        Model {
+            id: "mistral-large-latest".into(),
+            name: "mistral-large".into(),
+            api: crate::providers::mistral::API_MISTRAL_CONVERSATIONS.into(),
+            provider: "mistral".into(),
+            base_url: "https://api.mistral.ai".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input,
+            cost: crate::types::zero_model_cost(),
+            context_window: 128_000,
+            max_tokens: 8192,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    fn vision_model() -> Model {
+        mistral_model(vec![
+            crate::types::ModelInput::Text,
+            crate::types::ModelInput::Image,
+            crate::types::ModelInput::Audio,
+        ])
+    }
+
+    /// Convert through the same transform the stream uses, so the tests also pin what the
+    /// shared message normalization does to media before this converter runs.
+    fn chat_messages(messages: Vec<Message>, model: &Model) -> Vec<Value> {
+        let transformed = crate::providers::transform_messages::transform_messages_with_normalizer(
+            &messages,
+            model,
+            &|id, _, _| Some(derive_mistral_tool_call_id(id, 0)),
+        );
+        let payload = build_chat_payload(
+            model,
+            &Context {
+                system_prompt: None,
+                messages,
+                tools: None,
+            },
+            &transformed,
+            &MistralOptions::default(),
+        );
+        payload["messages"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn user_blocks(blocks: Vec<crate::types::UserOrToolContent>) -> Message {
+        Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Blocks(blocks),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn text_block(text: &str) -> crate::types::UserOrToolContent {
+        crate::types::UserOrToolContent::Text(crate::types::TextContent {
+            text: text.into(),
+            text_signature: None,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn image_block() -> crate::types::UserOrToolContent {
+        crate::types::UserOrToolContent::Image(crate::types::ImageContent {
+            data: "QUJD".into(),
+            mime_type: "image/png".into(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn audio_block() -> crate::types::UserOrToolContent {
+        crate::types::UserOrToolContent::Audio(crate::types::AudioContent {
+            data: "UklGRg==".into(),
+            mime_type: "audio/wav".into(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn read_audio_call() -> Message {
+        Message::Assistant(crate::types::AssistantMessage {
+            content: vec![crate::types::AssistantContent::ToolCall(
+                crate::types::ToolCall {
+                    id: "call_audio".into(),
+                    name: "read_audio".into(),
+                    arguments: serde_json::Map::default(),
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            api: crate::providers::mistral::API_MISTRAL_CONVERSATIONS.into(),
+            provider: "mistral".into(),
+            model: "mistral-large-latest".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage::default(),
+            stop_reason: crate::types::StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn tool_result_message(
+        content: Vec<crate::types::UserOrToolContent>,
+        is_error: bool,
+    ) -> crate::types::ToolResultMessage {
+        crate::types::ToolResultMessage {
+            tool_call_id: "call_audio".into(),
+            tool_name: "read_audio".into(),
+            content,
+            details: None,
+            is_error,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        }
+    }
+
+    fn tool_result(content: Vec<crate::types::UserOrToolContent>, is_error: bool) -> Message {
+        Message::ToolResult(tool_result_message(content, is_error))
+    }
+
+    /// A tool result has no audio part on this transport: the omission is text the model can
+    /// read, never a silent drop.
+    #[test]
+    fn tool_result_audio_is_reported_as_omitted() {
+        let messages = chat_messages(
+            vec![
+                Message::User(crate::types::UserMessage {
+                    content: crate::types::UserMessageContent::Text("listen".into()),
+                    timestamp: 0,
+                    rest: serde_json::Map::default(),
+                }),
+                read_audio_call(),
+                tool_result(vec![text_block("transcript"), audio_block()], false),
+            ],
+            &vision_model(),
         );
         assert_eq!(
-            build_tool_result_text("", true, true, false),
-            "(see attached image)"
+            messages.last(),
+            Some(&json!({
+                "role": "tool",
+                "tool_call_id": "call_audio",
+                "name": "read_audio",
+                "content": [{
+                    "type": "text",
+                    "text": "transcript\n[audio omitted: mistral cannot carry audio in a tool result]",
+                }],
+            }))
+        );
+    }
+
+    /// Audio-only tool output still reaches the model as its omission note instead of collapsing
+    /// into the empty-result placeholder.
+    #[test]
+    fn tool_result_with_only_audio_reports_the_omission() {
+        let messages = chat_messages(
+            vec![read_audio_call(), tool_result(vec![audio_block()], false)],
+            &vision_model(),
         );
         assert_eq!(
-            build_tool_result_text("", true, false, false),
-            "(image omitted: model does not support images)"
+            messages.last(),
+            Some(&json!({
+                "role": "tool",
+                "tool_call_id": "call_audio",
+                "name": "read_audio",
+                "content": [{
+                    "type": "text",
+                    "text": "[audio omitted: mistral cannot carry audio in a tool result]",
+                }],
+            }))
+        );
+    }
+
+    /// User blocks keep their own order so a caption stays attached to the frame it describes;
+    /// the audio note takes the audio block's own position.
+    #[test]
+    fn user_blocks_keep_text_image_audio_order() {
+        let messages = chat_messages(
+            vec![user_blocks(vec![
+                text_block("frame one"),
+                image_block(),
+                audio_block(),
+                text_block("frame two"),
+            ])],
+            &vision_model(),
         );
         assert_eq!(
-            build_tool_result_text("", false, false, true),
-            "[tool error] (no tool output)"
+            messages,
+            vec![json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "frame one" },
+                    {
+                        "type": "image_url",
+                        "image_url": "data:image/png;base64,QUJD",
+                    },
+                    {
+                        "type": "text",
+                        "text": "[audio omitted: mistral cannot carry audio input]",
+                    },
+                    { "type": "text", "text": "frame two" },
+                ],
+            })]
+        );
+    }
+
+    /// A text-only model never receives the bytes, and the shared transform says so in the tool
+    /// result instead of letting the image vanish.
+    #[test]
+    fn tool_result_image_is_annotated_for_a_text_only_model() {
+        let messages = chat_messages(
+            vec![read_audio_call(), tool_result(vec![image_block()], false)],
+            &mistral_model(vec![crate::types::ModelInput::Text]),
+        );
+        assert_eq!(
+            messages.last(),
+            Some(&json!({
+                "role": "tool",
+                "tool_call_id": "call_audio",
+                "name": "read_audio",
+                "content": [{
+                    "type": "text",
+                    "text": "(tool image omitted: model does not support images)",
+                }],
+            }))
+        );
+    }
+
+    fn image_part() -> Value {
+        json!({
+            "type": "image_url",
+            "image_url": "data:image/png;base64,QUJD",
+        })
+    }
+
+    /// Tool-result parts keep the order the result produced them, so a frame keeps the caption
+    /// that belongs to it.
+    #[test]
+    fn tool_result_keeps_media_and_text_order() {
+        let image_first = chat_messages(
+            vec![
+                read_audio_call(),
+                tool_result(vec![image_block(), text_block("second")], false),
+            ],
+            &vision_model(),
+        );
+        assert_eq!(
+            image_first.last(),
+            Some(&json!({
+                "role": "tool",
+                "tool_call_id": "call_audio",
+                "name": "read_audio",
+                "content": [
+                    image_part(),
+                    { "type": "text", "text": "second" },
+                ],
+            }))
+        );
+
+        let text_first = chat_messages(
+            vec![
+                read_audio_call(),
+                tool_result(vec![text_block("first"), image_block()], false),
+            ],
+            &vision_model(),
+        );
+        assert_eq!(
+            text_first.last(),
+            Some(&json!({
+                "role": "tool",
+                "tool_call_id": "call_audio",
+                "name": "read_audio",
+                "content": [
+                    { "type": "text", "text": "first" },
+                    image_part(),
+                ],
+            }))
+        );
+    }
+
+    /// The same tool image rides `image_url` for a vision model.
+    #[test]
+    fn tool_result_image_is_carried_for_a_vision_model() {
+        let messages = chat_messages(
+            vec![read_audio_call(), tool_result(vec![image_block()], false)],
+            &vision_model(),
+        );
+        assert_eq!(
+            messages.last(),
+            Some(&json!({
+                "role": "tool",
+                "tool_call_id": "call_audio",
+                "name": "read_audio",
+                "content": [
+                    { "type": "text", "text": "(see attached image)" },
+                    {
+                        "type": "image_url",
+                        "image_url": "data:image/png;base64,QUJD",
+                    },
+                ],
+            }))
         );
     }
 }
