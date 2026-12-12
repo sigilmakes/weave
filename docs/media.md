@@ -26,7 +26,7 @@ A model without image input refuses a video attachment. A model that accepts aud
 | API | User audio | Tool-result audio | Images |
 | --- | --- | --- | --- |
 | `openai-responses` | `input_audio` with an `audio_url` data URL | explicit omission text | carried |
-| `openai-codex-responses` | `input_audio` with an `audio_url` data URL | nested `input_audio` for WAV/MP3; explicit omission otherwise | carried |
+| `openai-codex-responses` | `input_audio` with an `audio_url` data URL | `input_audio` with an `audio_url` data URL for WAV/MP3; explicit omission otherwise | carried |
 | `azure-openai-responses` | same as `openai-responses` | explicit omission text | carried |
 | `openai-completions` | explicit omission text | explicit omission text | carried when the model accepts images |
 | `google-generative-ai`, `google-vertex` | `inlineData` with the audio MIME type | explicit omission text | carried |
