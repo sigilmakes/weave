@@ -381,19 +381,14 @@ impl AgentCronJobStore {
                         return job;
                     }
                     if result.outcome == "skipped" && result.error.is_none() {
-                        job.status = if job.schedule.kind == ScheduleKind::Once {
-                            JobStatus::Completed
-                        } else {
-                            job.status
-                        };
-                        job.next_run_at = next_run_at_for_schedule(&job.schedule, now)
-                            .ok()
-                            .flatten()
-                            .map(iso_from_millis);
+                        // A deferral is not a fire. The claim already kept a
+                        // one-shot's target and rolled a recurring slot, so
+                        // only the skip marker changes here.
                         job.last_skipped_at = Some(now_iso.clone());
                         job.updated_at.clone_from(&now_iso);
                     } else {
                         job.status = if job.schedule.kind == ScheduleKind::Once {
+                            job.next_run_at = None;
                             JobStatus::Completed
                         } else {
                             job.status
@@ -499,6 +494,56 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         drop(held);
         assert_eq!(store.list(), vec![job]);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_deferred_one_shot_keeps_its_target_and_still_fires() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000;
+        let target = now + 600_000;
+        let mut once_input = input("one and done", "in 10m", now);
+        once_input.session_id = "session-once".to_string();
+        let job = store.create(&once_input).unwrap();
+
+        let dispatches = store.claim_due(target, target).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        let deferred = store
+            .record_dispatch_result(
+                &dispatches[0].id,
+                &DispatchResultOptions {
+                    now: Some(target),
+                    outcome: "skipped",
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(deferred.status, JobStatus::Active);
+        assert_eq!(deferred.run_count, 0);
+        assert_eq!(
+            deferred.next_run_at.as_deref(),
+            Some(iso_from_millis(target).as_str())
+        );
+        assert!(store.due(target + 1).iter().any(|due| due.id == job.id));
+
+        let retry = store.claim_due(target + 1, target + 1).unwrap();
+        assert_eq!(retry.len(), 1);
+        let fired = store
+            .record_dispatch_result(
+                &retry[0].id,
+                &DispatchResultOptions {
+                    now: Some(target + 1),
+                    outcome: "ran",
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fired.status, JobStatus::Completed);
+        assert_eq!(fired.run_count, 1);
+        assert_eq!(fired.next_run_at, None);
     }
 
     #[pa_test_scratch::pa_test]
@@ -719,7 +764,10 @@ mod tests {
         let at = target + 1_000;
         let dispatches = store.claim_due(at, at).unwrap();
         assert_eq!(dispatches.len(), 1);
-        assert_eq!(dispatches[0].job.next_run_at, None);
+        assert_eq!(
+            dispatches[0].job.next_run_at.as_deref(),
+            Some(iso_from_millis(target).as_str())
+        );
         store
             .record_dispatch_result(
                 &dispatches[0].id,

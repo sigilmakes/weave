@@ -241,7 +241,7 @@ fn local_offset_ms(millis: u64) -> i64 {
 /// The local wall-clock rendering of `millis` (ISO 8601 with a numeric
 /// offset). Falls back to UTC when the platform cannot read the local zone.
 #[must_use]
-pub fn format_local_time(millis: u64) -> String {
+pub(crate) fn format_local_time(millis: u64) -> String {
     if let Some((year, month, day, hour, minute, second, offset_ms)) = local_time_parts(millis) {
         let sign = if offset_ms < 0 { '-' } else { '+' };
         let offset_seconds = offset_ms.unsigned_abs() / 1000;
@@ -679,25 +679,43 @@ pub fn next_run_at_for_schedule(
     }
 }
 
-/// The next run after a due claim. An interval advances from the fire
-/// instant, matching the pre-existing rollover, so a downtime backlog
-/// collapses into one fire instead of a burst. A backwards clock leaves a
-/// future slot unchanged. Cron picks its next slot after the claim.
+/// The next run after a due claim. An interval advances from the scheduled
+/// slot, so a claim that is a little late does not push the cadence later on
+/// every fire. A claim later than one whole interval collapses the downtime
+/// backlog into one fire and re-anchors from the claim instant, so a long
+/// outage never replays as a burst. A backwards clock leaves a future slot
+/// unchanged. Cron picks its next slot after the claim.
 pub(crate) fn next_claimed_run_at(
     schedule: &AgentCronSchedule,
     scheduled_for: Option<u64>,
     now: u64,
 ) -> Option<u64> {
     match schedule.kind {
-        ScheduleKind::Once => None,
+        // A one-shot keeps its target while claimed; only a recorded fire
+        // completes it. This lets a deferred one-shot retry after the
+        // session frees up instead of silently disappearing.
+        ScheduleKind::Once => scheduled_for,
         ScheduleKind::Interval => {
             let interval_ms = schedule.interval_ms.filter(|interval| *interval > 0)?;
+            let Some(scheduled) = scheduled_for else {
+                return Some(now.saturating_add(interval_ms));
+            };
+            if now < scheduled {
+                return Some(scheduled);
+            }
+            let next = scheduled.saturating_add(interval_ms);
+            if next > now {
+                Some(next)
+            } else {
+                Some(now.saturating_add(interval_ms))
+            }
+        }
+        ScheduleKind::Cron => {
             if scheduled_for.is_some_and(|scheduled| now < scheduled) {
                 return scheduled_for;
             }
-            Some(now.saturating_add(interval_ms))
+            next_cron_run_after(&schedule.expression, now).ok()
         }
-        ScheduleKind::Cron => next_cron_run_after(&schedule.expression, now).ok(),
     }
 }
 
@@ -1301,6 +1319,7 @@ mod tests {
             formatted.contains("runs=3 schedule=\"every 5m\" prompt=\"keep working\" error=boom")
         );
     }
+    #[cfg(unix)]
     #[pa_test_scratch::pa_test]
     #[test]
     fn local_at_time_round_trips_through_the_local_zone() {
@@ -1337,9 +1356,15 @@ mod tests {
             next_claimed_run_at(&schedule, Some(first_next), first_next),
             Some(BASE + 60_000)
         );
+        // A claim a quarter second late keeps the original phase, so
+        // dispatch latency does not accumulate across fires.
+        assert_eq!(
+            next_claimed_run_at(&schedule, Some(first_next), first_next + 250),
+            Some(BASE + 60_000)
+        );
         // A wake 100 s after the scheduled slot fires once and moves the
-        // next slot one interval past the fire instant instead of
-        // replaying the backlog.
+        // next slot one interval past the claim instead of replaying the
+        // backlog.
         let late = BASE + 130_000;
         assert_eq!(
             next_claimed_run_at(&schedule, Some(first_next), late),
@@ -1356,7 +1381,11 @@ mod tests {
             expression: "in 10m".to_string(),
             interval_ms: None,
         };
-        assert_eq!(next_claimed_run_at(&once, Some(first_next), late), None);
+        assert_eq!(
+            next_claimed_run_at(&once, Some(first_next), late),
+            Some(first_next),
+            "a claimed one-shot keeps its target until it actually fires"
+        );
         assert_eq!(missed_schedule_occurrences(&once, first_next, late), 0);
     }
     #[pa_test_scratch::pa_test]
@@ -1370,5 +1399,10 @@ mod tests {
             Some(next + 3_600_000)
         );
         assert_eq!(missed_schedule_occurrences(&schedule, next, next), 0);
+        // A clock that moved backwards before the claim leaves the slot be.
+        assert_eq!(
+            next_claimed_run_at(&schedule, Some(next), next - 60_000),
+            Some(next)
+        );
     }
 }

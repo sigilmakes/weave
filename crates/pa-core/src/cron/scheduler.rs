@@ -640,7 +640,11 @@ mod tests {
         assert_eq!(ran, 0);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         let jobs = store.list();
-        assert_eq!(jobs[0].status, crate::cron::JobStatus::Completed);
+        assert_eq!(jobs[0].status, crate::cron::JobStatus::Active);
+        assert_eq!(
+            crate::cron::parse_iso_millis(jobs[0].next_run_at.as_deref().unwrap()),
+            Some(now)
+        );
         assert!(jobs[0].last_skipped_at.is_some());
         scheduler.stop().await;
     }
@@ -743,9 +747,11 @@ mod tests {
             .find(|job| job.id == job_id)
             .expect("job kept");
         assert_eq!(job.last_error, None);
+        // The interval stays anchored to the deferred slot, so a late
+        // claim does not shift the cadence.
         assert_eq!(
             crate::cron::parse_iso_millis(job.next_run_at.as_deref().unwrap()),
-            Some(t3 + 60_000)
+            Some(t3 + 59_999)
         );
         // The failure after it restarts at the base pause.
         let t4 = t3 + 60_000 + 1;
