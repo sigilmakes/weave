@@ -21,6 +21,21 @@ Audio and video decoding run in the Python kernel environment. The first Python 
 
 A model without image input refuses a video attachment. A model that accepts audio input through a transport that cannot carry audio in a tool result gets the frames (or the text) plus an explicit omission note. Nothing is silently dropped.
 
+## Transport support
+
+| API | User audio | Tool-result audio | Images |
+| --- | --- | --- | --- |
+| `openai-responses` | `input_audio` with an `audio_url` data URL | explicit omission text | carried |
+| `openai-codex-responses` | `input_audio` with an `audio_url` data URL | nested `input_audio` for WAV/MP3; explicit omission otherwise | carried |
+| `azure-openai-responses` | same as `openai-responses` | explicit omission text | carried |
+| `openai-completions` | explicit omission text | explicit omission text | carried when the model accepts images |
+| `google-generative-ai`, `google-vertex` | `inlineData` with the audio MIME type | explicit omission text | carried |
+| `anthropic-messages` | explicit omission text (the Messages API has no audio part) | explicit omission text | carried |
+| `bedrock-converse-stream` | explicit omission text in this build | explicit omission text | carried |
+| `mistral` | explicit omission text | explicit omission text | carried when the model accepts images |
+
+An omission is always a text block in the same message, never a dropped part. The Bedrock Converse API itself has an audio block, but this build does not send it; that remains a transport limit, not a model capability.
+
 ## Capability truth
 
 `model.info` reports:

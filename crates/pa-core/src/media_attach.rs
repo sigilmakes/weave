@@ -119,7 +119,7 @@ impl std::error::Error for MediaAttachError {}
 /// # Errors
 ///
 /// Returns a refusal when neither interpreter exists.
-pub fn media_python() -> Result<PathBuf, MediaAttachError> {
+pub(crate) fn media_python() -> Result<PathBuf, MediaAttachError> {
     let override_python = std::env::var("PRIME_AGENT_KERNEL_PYTHON").ok();
     let venv_python = crate::kernel::kernel_venv_python(&crate::kernel::kernel_venv_dir());
     select_media_python(override_python.as_deref(), &venv_python)
@@ -180,7 +180,7 @@ pub async fn expand_media_path(
 ///
 /// Returns the refusal for a model without image input, a missing
 /// interpreter, a failed expander, or a malformed response.
-pub async fn expand_video(req: &MediaAttachRequest) -> Result<AttachedMedia, MediaAttachError> {
+pub(crate) async fn expand_video(req: &MediaAttachRequest) -> Result<AttachedMedia, MediaAttachError> {
     if !req.accepts_images {
         return Err(MediaAttachError::new(format!(
             "video attachment {} needs a model that accepts image input",
