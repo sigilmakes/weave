@@ -349,7 +349,7 @@ fn set_model_rebinds_the_kernel_model_facts() {
     let facts_on_b = read_receipt(&mut client, &session_id, &on_b, "gm-b");
     assert_eq!(
         facts_on_b["model_info"],
-        json!({ "id": "vision-b", "provider": "battery", "input": ["text", "image"], "toolOutputMedia": ["text"] }),
+        json!({ "id": "vision-b", "provider": "battery", "input": ["text", "image"], "toolOutputMedia": ["text", "image"] }),
         "model.info must follow the switched-to model: {facts_on_b}"
     );
     assert_eq!(
