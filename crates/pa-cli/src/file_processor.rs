@@ -222,34 +222,7 @@ fn is_media_container_from_path(path: &Path) -> std::io::Result<bool> {
 /// exact audio/video split; this only keeps non-media files on the text and
 /// image paths.
 fn is_media_container(bytes: &[u8]) -> bool {
-    if bytes.len() >= 12
-        && (bytes.starts_with(b"RIFF") || bytes.starts_with(b"RF64"))
-        && &bytes[8..12] == b"WAVE"
-    {
-        return true;
-    }
-    if bytes.starts_with(b"fLaC") || bytes.starts_with(b"OggS") || bytes.starts_with(b"ID3") {
-        return true;
-    }
-    if is_mpeg_frame_sync(bytes) {
-        return true;
-    }
-    // ISO base media: MP4, MOV, M4A, M4V.
-    if bytes.get(4..8) == Some(b"ftyp") {
-        return true;
-    }
-    // EBML: WebM and Matroska.
-    bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
-}
-
-/// An MPEG audio frame sync (`0xFFE`, the MPEG/ADTS header prefix). Layer I
-/// headers (`0xFE`/`0xFF`) are excluded so a UTF-16 BOM or a run of `0xFF`
-/// bytes stays on the lossy text path.
-fn is_mpeg_frame_sync(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        [0xff, second, ..] if second & 0xe0 == 0xe0 && *second != 0xfe && *second != 0xff
-    )
+    pa_core::media_attach::is_media_container(bytes)
 }
 
 #[cfg(test)]

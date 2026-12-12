@@ -141,12 +141,20 @@ fn select_media_python(
     )))
 }
 
+/// Whether a bounded prefix names a supported audio or video container.
+/// This is the one container classifier; CLI attachment and the host expander
+/// must not disagree about which files are media.
+#[must_use]
+pub fn is_media_container(prefix: &[u8]) -> bool {
+    !matches!(sniff_media(prefix), MediaKind::Unknown)
+}
+
 /// Whether expanding this path needs the Python video reader rather than the
 /// native audio path. Missing or unreadable files return `false`: expansion
 /// reports the real error without paying for a kernel warm-up.
 #[must_use]
 pub fn requires_kernel(path: &Path) -> bool {
-    read_prefix(path, 64).is_ok_and(|prefix| matches!(sniff_media(&prefix), MediaKind::Video))
+    read_prefix(path, 512).is_ok_and(|prefix| matches!(sniff_media(&prefix), MediaKind::Video))
 }
 
 /// Expand one media path into prompt content.
@@ -180,7 +188,9 @@ pub async fn expand_media_path(
 ///
 /// Returns the refusal for a model without image input, a missing
 /// interpreter, a failed expander, or a malformed response.
-pub(crate) async fn expand_video(req: &MediaAttachRequest) -> Result<AttachedMedia, MediaAttachError> {
+pub(crate) async fn expand_video(
+    req: &MediaAttachRequest,
+) -> Result<AttachedMedia, MediaAttachError> {
     if !req.accepts_images {
         return Err(MediaAttachError::new(format!(
             "video attachment {} needs a model that accepts image input",
@@ -430,8 +440,19 @@ fn decode_image(raw: &RawImage, index: usize) -> Result<ImageContent, MediaAttac
     Ok(ImageContent {
         data: raw.data.clone(),
         mime_type: raw.mime_type.clone(),
-        rest: serde_json::Map::new(),
+        rest: session_media_rest(),
     })
+}
+
+/// A host-expanded video frame is session media, so the session store moves
+/// its bytes out of the JSONL just like a `read_video` frame.
+fn session_media_rest() -> serde_json::Map<String, serde_json::Value> {
+    let mut rest = serde_json::Map::new();
+    rest.insert(
+        crate::session::media::SESSION_MEDIA.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    rest
 }
 
 fn decode_audio(raw: &RawAudio) -> Result<AudioContent, MediaAttachError> {
@@ -697,7 +718,10 @@ fn sniff_media(prefix: &[u8]) -> MediaKind {
 }
 
 fn is_mp3_frame(prefix: &[u8]) -> bool {
-    matches!(prefix, [0xFF, high, ..] if high & 0xE0 == 0xE0)
+    matches!(
+        prefix,
+        [0xFF, high, ..] if high & 0xE0 == 0xE0 && *high != 0xFE && *high != 0xFF
+    )
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -760,7 +784,7 @@ mod tests {
             vec![ImageContent {
                 data: "QUJD".to_string(),
                 mime_type: "image/png".to_string(),
-                rest: serde_json::Map::new(),
+                rest: session_media_rest(),
             }]
         );
         assert_eq!(
@@ -930,6 +954,14 @@ mod tests {
         .expect("audio");
         assert!(!requires_kernel(&audio));
         assert!(!requires_kernel(&dir.path().join("missing.mp4")));
+        assert!(is_media_container(b"RIFF\x10\x00\x00\x00AVI LIST"));
+        assert!(is_media_container(b"FLV\x01\x05\x00\x00\x00\x09"));
+        let mut transport_stream = vec![0_u8; 376];
+        transport_stream[0] = 0x47;
+        transport_stream[188] = 0x47;
+        assert!(is_media_container(&transport_stream));
+        assert!(!is_media_container(b"plain text"));
+        assert!(!is_media_container(&[0xff, 0xfe, b'x']));
     }
 
     #[tokio::test]

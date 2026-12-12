@@ -1360,12 +1360,12 @@ impl SessionEngine for AgentSessionEngine {
                 .any(|path| pa_core::media_attach::requires_kernel(std::path::Path::new(path)));
             let expanded = self.runtime.block_on(async {
                 if needs_kernel {
-                    let Some(engine) = self.session.lock().await.clone() else {
-                        return Err("media attachment failed: the session is not built".to_string());
-                    };
-                    engine.ensure_kernel().await.map_err(|error| {
-                        format!("media attachment needs the Python kernel runtime: {error}")
-                    })?;
+                    let engine = self.session.lock().await.clone();
+                    if let Some(engine) = engine {
+                        engine.ensure_kernel().await.map_err(|error| {
+                            format!("media attachment needs the Python kernel runtime: {error}")
+                        })?;
+                    }
                 }
                 let mut text = String::new();
                 let mut images = Vec::new();

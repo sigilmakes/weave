@@ -17,7 +17,7 @@ Audio and video decoding run in the Python kernel environment. The first Python 
 ## Attaching files
 
 - CLI: `wv @recording.wav`, `wv @clip.mp4`, or `wv @note.md`. Images attach as inline image blocks; audio and video are expanded after the model is resolved. Files that are not media keep the existing text-embed behavior.
-- TUI: type `@path` in the prompt, including `@"path with spaces"`. The paths are resolved from the working directory and sent to the daemon, which expands them with the same rules. There is no file picker.
+- TUI: type `@path` in the prompt, including `@"path with spaces"`. Audio and video extensions are resolved from the working directory and sent to the daemon, which expands them with the same rules. Images and other files stay ordinary prompt text. A path that names a directory is not treated as media. There is no file picker.
 
 A model without image input refuses a video attachment. A model that accepts audio input through a transport that cannot carry audio in a tool result gets the frames (or the text) plus an explicit omission note. Nothing is silently dropped.
 
@@ -53,7 +53,7 @@ All audio blocks and video-frame images marked `sessionMedia` are stored outside
 session-artifacts/<session-id>/media/<sha256>.<extension>
 ```
 
-The row keeps an empty `data` and `"media": "<session-id>/media/<name>"`. In memory the row stays hydrated, so providers, exports, forks, and the TUI see the base64 they already expect. A missing file becomes `[media unavailable: <mime> (session media file missing)]`. Inline images from `attach_image`, the CLI, and the TUI remain inline, so older sessions and builds keep reading them.
+The row keeps an empty `data` and `"media": "<session-id>/media/<name>"`. In memory the row stays hydrated, so providers, exports, forks, and the TUI see the base64 they already expect. A missing file becomes `[media unavailable: <mime> (session media file missing)]`. Inline images from `attach_image` and the CLI remain inline, so older sessions and builds keep reading them. Host-expanded video frames carry `"sessionMedia": true`, so their bytes are externalized like frames from the `read_video` reader.
 
 ## Limits
 

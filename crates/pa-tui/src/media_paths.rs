@@ -25,12 +25,13 @@ pub fn collect_media_paths(text: &str, cwd: &Path) -> Vec<MediaPath> {
     parse_tokens(text)
         .into_iter()
         .filter(|raw| {
-            if has_media_extension(raw) {
-                return true;
+            if !has_media_extension(raw) {
+                return false;
             }
-            // A bare path with no extension may still be a media file; a named
-            // non-media file (for example `@notes.md`) stays ordinary text.
-            std::path::Path::new(raw).extension().is_none() && resolve_path(raw, cwd).exists()
+            let resolved = resolve_path(raw, cwd);
+            // A directory named `clip.mp4` is not media. Missing files stay
+            // named so the prompt reports the missing attachment.
+            !resolved.exists() || resolved.is_file()
         })
         .map(|raw| {
             let resolved = resolve_path(&raw, cwd);
@@ -54,12 +55,7 @@ fn has_media_extension(raw: &str) -> bool {
     matches!(
         extension.as_deref(),
         Some(
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "wav"
+            "wav"
                 | "mp3"
                 | "m4a"
                 | "ogg"
@@ -67,8 +63,17 @@ fn has_media_extension(raw: &str) -> bool {
                 | "webm"
                 | "mp4"
                 | "mov"
+                | "m4v"
                 | "mkv"
                 | "avi"
+                | "flv"
+                | "ts"
+                | "m2ts"
+                | "3gp"
+                | "wmv"
+                | "mpg"
+                | "mpeg"
+                | "ogv"
         )
     )
 }
@@ -195,9 +200,9 @@ mod tests {
     #[test]
     fn absolute_and_multiple_tokens_keep_text_order() {
         let (_guard, dir) = temp_dir();
-        let first = dir.join("one.png");
+        let first = dir.join("one.wav");
         let second = dir.join("two.mp4");
-        std::fs::write(&first, b"png").expect("write fixture");
+        std::fs::write(&first, b"wav").expect("write fixture");
         std::fs::write(&second, b"mp4").expect("write fixture");
         let text = format!(
             "@{} and @{}",
@@ -243,6 +248,10 @@ mod tests {
         assert_eq!(collect_media_paths("ping @here", &dir), Vec::new());
         std::fs::write(dir.join("notes.md"), "text").unwrap();
         assert_eq!(collect_media_paths("read @notes.md", &dir), Vec::new());
+        std::fs::write(dir.join("LICENSE"), "text").unwrap();
+        assert_eq!(collect_media_paths("read @LICENSE", &dir), Vec::new());
+        std::fs::create_dir(dir.join("folder.mp4")).unwrap();
+        assert_eq!(collect_media_paths("read @folder.mp4", &dir), Vec::new());
     }
 
     #[test]

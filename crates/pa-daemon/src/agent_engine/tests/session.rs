@@ -517,6 +517,83 @@ fn run_skill_prompt(prompt: &str) -> Vec<EngineEvent> {
 
 #[pa_test_scratch::pa_test]
 #[test]
+fn media_paths_attach_video_frames_as_session_media() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::TempDir::new().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    std::fs::write(&clip, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
+    let expander = dir.path().join("fake-python");
+    std::fs::write(
+        &expander,
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"text\":\"[video attached: clip.mp4]\",\"images\":[{\"mimeType\":\"image/jpeg\",\"data\":\"QUJD\"}]}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&expander, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let previous = std::env::var_os("PRIME_AGENT_KERNEL_PYTHON");
+    std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &expander);
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir: dir.path().join("agent"),
+        provider: None,
+        model: None,
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: Some(json!({ "responses": [{ "text": "ok" }] }).to_string()),
+        supervisor_link: None,
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let engine = std::sync::Arc::new(engine);
+    engine.register_arc();
+    let mut events = Vec::new();
+    engine.run_prompt(
+        0,
+        PromptRequest {
+            batch: Vec::new(),
+            images: Vec::new(),
+            media_paths: vec![clip.to_string_lossy().to_string()],
+            message: "watch".to_string(),
+            source: "user".to_string(),
+            agent_message_id: None,
+            custom_message: None,
+        },
+        &|| false,
+        &mut |event| {
+            events.push(event);
+            true.into()
+        },
+    );
+    let row = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::UserMessage(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("accepted user row: {events:?}"));
+    let blocks = row["content"].as_array().expect("content blocks");
+    let frame = blocks
+        .iter()
+        .find(|block| block["type"] == "image")
+        .expect("the video frame rides the accepted row");
+    assert_eq!(frame["mimeType"], "image/jpeg");
+    assert_eq!(frame["sessionMedia"], true);
+    match previous {
+        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
+        None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
+    }
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
 fn a_bare_skill_invocation_admits_the_expanded_block() {
     let events = run_skill_prompt("/skill:demo-skill");
     let texts = user_texts(&events);
