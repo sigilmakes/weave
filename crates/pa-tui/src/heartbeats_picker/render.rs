@@ -2,9 +2,9 @@
 //! detail drill-in's pairs, and the action rows.
 
 use super::{
-    default_heartbeat_name, fill_row, hug_row, human_schedule, next_run_label, plain_cell,
-    session_label, single_line, source_label, status_dot, str_width, truncate_line, HeartbeatEntry,
-    Line, Span, Theme, ThemeColor,
+    default_heartbeat_name, fill_row, format_timestamp, hug_row, human_schedule, next_run_label,
+    plain_cell, session_label, single_line, source_label, status_dot, str_width, truncate_line,
+    HeartbeatEntry, Line, Span, Theme, ThemeColor,
 };
 
 /// The table's column width caps: the schedule expression and the label
@@ -39,6 +39,7 @@ pub(super) fn detail_pairs(entry: &HeartbeatEntry, now_ms: u64) -> Vec<(&'static
             next_run_label(entry.job.next_run_at.as_deref(), now_ms),
         ),
         ("runs", entry.job.run_count.to_string()),
+        ("last run", last_run_outcome(entry)),
     ];
     if let Some(error) = entry.job.last_error.as_deref() {
         let error = single_line(error);
@@ -47,6 +48,20 @@ pub(super) fn detail_pairs(entry: &HeartbeatEntry, now_ms: u64) -> Vec<(&'static
         }
     }
     pairs
+}
+
+/// The last run's outcome beside its timestamp ("2026-01-02 03:04 (ran)");
+/// a heartbeat that has not fired reads "never".
+fn last_run_outcome(entry: &HeartbeatEntry) -> String {
+    let Some(last_run_at) = entry.job.last_run_at.as_deref() else {
+        return "never".to_string();
+    };
+    let outcome = if entry.job.last_error.is_some() {
+        "failed"
+    } else {
+        "ran"
+    };
+    format!("{} ({outcome})", format_timestamp(last_run_at))
 }
 
 /// The schedule fact for the drill-in's pairs: the human-readable form,

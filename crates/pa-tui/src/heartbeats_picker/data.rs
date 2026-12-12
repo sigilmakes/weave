@@ -23,6 +23,7 @@ pub struct HeartbeatJob {
     pub schedule_expression: String,
     pub created_at: String,
     pub next_run_at: Option<String>,
+    pub last_run_at: Option<String>,
     pub last_error: Option<String>,
     pub run_count: u64,
 }
@@ -89,6 +90,7 @@ pub fn parse_heartbeat_job(job: &Value) -> Option<HeartbeatJob> {
             .unwrap_or_default(),
         created_at: text("createdAt").unwrap_or_default(),
         next_run_at: text("nextRunAt"),
+        last_run_at: text("lastRunAt"),
         last_error: text("lastError"),
         run_count: job
             .get("runCount")

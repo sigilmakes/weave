@@ -401,4 +401,60 @@ impl Worker {
             Some(json!({ "heartbeat": heartbeat })),
         )
     }
+
+    /// `heartbeat_edit`: replace the session's heartbeat instruction text.
+    /// Both user- and agent-created jobs are editable; schedule, delivery
+    /// mode, and pause/stop state are left alone.
+    pub(crate) fn handle_heartbeat_edit(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("heartbeat_edit") {
+            return response;
+        }
+        let active_session_id = payload
+            .get("activeSessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let job_id = payload
+            .get("jobId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let prompt = payload
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        {
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.bind_store_artifact(&core);
+        }
+        let outcome = self.scheduled.store().update_heartbeat_prompt(
+            &active_session_id,
+            &job_id,
+            prompt,
+            crate::util::now_ms(),
+        );
+        let job = match outcome {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                return response_failure(
+                    None,
+                    "heartbeat_edit",
+                    "Heartbeat not found for this session",
+                    None,
+                )
+            }
+            Err(error) => {
+                return response_failure(None, "heartbeat_edit", &error.to_string(), None)
+            }
+        };
+        let heartbeat = serde_json::to_value(&job).unwrap_or(Value::Null);
+        response_success(
+            None,
+            "heartbeat_edit",
+            Some(json!({ "heartbeat": heartbeat })),
+        )
+    }
 }

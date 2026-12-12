@@ -533,26 +533,37 @@ fn short_viewports_never_clip_the_panes() {
 }
 
 #[test]
-fn a_long_prompt_clips_with_a_marker() {
+fn a_long_prompt_scrolls_instead_of_clipping() {
     let mut catalog = entries();
     catalog[0].job.prompt = (1..=40)
         .map(|n| format!("word-{n:02}"))
         .collect::<Vec<_>>()
         .join(" ");
-    // The schedule pair (item 3) rides the block too, so the prompt needs one more row than the
-    // fixture budgeted.
     let mut picker = HeartbeatsPicker::new(catalog, None, None, 23);
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 70, &kb());
     assert!(frame.len() <= 23, "the drill-in fits: {}", frame.len());
     let text = frame_text(&frame);
-    assert!(
-        text.iter().any(|row| row.trim() == "…"),
-        "the clipped tail carries a marker: {text:?}"
-    );
     let joined = text.join(" ");
-    assert!(joined.contains("word-01"));
-    assert!(!joined.contains("word-40"));
+    assert!(joined.contains("word-01"), "the head renders: {joined}");
+    assert!(
+        !joined.contains("word-40"),
+        "the tail starts below: {joined}"
+    );
+    assert!(
+        text.iter()
+            .any(|row| row.trim_start().starts_with("Prompt  ")),
+        "the overflow reports its window: {text:?}"
+    );
+    for _ in 0..8 {
+        picker.handle_key("pageDown", &kb());
+    }
+    let frame = picker.render(&theme(), 70, &kb());
+    let joined = frame_text(&frame).join(" ");
+    assert!(
+        joined.contains("word-40"),
+        "the tail is reachable: {joined}"
+    );
 }
 
 #[test]
@@ -609,7 +620,7 @@ fn the_schedule_pair_never_hides_the_error_row() {
     let mut catalog = entries();
     catalog[0].job.last_error = Some("provider 429".to_string());
     catalog[0].job.schedule_expression = "*/2 * * * *".to_string();
-    let mut picker = HeartbeatsPicker::new(catalog, None, None, 40);
+    let mut picker = HeartbeatsPicker::new(catalog.clone(), None, None, 40);
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 70, &kb());
     let text = frame_text(&frame);
@@ -626,6 +637,16 @@ fn the_schedule_pair_never_hides_the_error_row() {
         joined.contains("provider 429"),
         "the error's value renders: {joined}"
     );
+    // A pane too short for every pair still shows the error.
+    let mut short = HeartbeatsPicker::new(catalog, None, None, 20);
+    short.handle_key("enter", &kb());
+    let frame = short.render(&theme(), 70, &kb());
+    let joined = frame_text(&frame).join("\n");
+    assert!(
+        joined.contains("provider 429"),
+        "the error survives the short pane: {joined}"
+    );
+    assert!(frame.len() <= 20, "the short pane fits: {}", frame.len());
 }
 
 #[test]
@@ -790,4 +811,122 @@ fn timestamps_cut_to_minutes_and_whitespace_collapses() {
     );
     assert_eq!(format_timestamp("not a date"), "not a date");
     assert_eq!(single_line("a  \n b\t c "), "a b c");
+}
+
+/// #196 acceptance: a 4,000-character prompt in an 80x24 terminal reaches
+/// its last character by scrolling; the tail text is asserted in the frame.
+#[test]
+fn a_long_prompt_scrolls_to_its_last_character_in_80x24() {
+    let mut catalog = entries();
+    let body = "0123456789abcdef".repeat(250);
+    let prompt = format!("{body}TAIL-MARKER");
+    assert_eq!(prompt.chars().count(), 4011);
+    catalog[0].job.prompt = prompt;
+    let mut picker = HeartbeatsPicker::new(catalog, None, None, 24);
+    picker.handle_key("enter", &kb());
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(
+        !text.contains("TAIL-MARKER"),
+        "the tail starts below the window"
+    );
+    assert!(
+        text.contains("Prompt  1-"),
+        "the overflowed prompt reports its window: {text:?}"
+    );
+    for _ in 0..12 {
+        picker.handle_key("pageDown", &kb());
+    }
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(
+        text.contains("TAIL-MARKER"),
+        "the last characters are reachable without resizing: {text:?}"
+    );
+    assert!(
+        text.contains("PageDown") || text.contains("PgDn"),
+        "the scroll keys are advertised while the prompt overflows: {text:?}"
+    );
+    assert!(frame.len() <= 24);
+}
+
+/// #196 acceptance: Enter saves the exact draft (both owners share the
+/// surface), Escape cancels without touching the stored instruction.
+#[test]
+fn the_prompt_editor_saves_exactly_and_escape_discards_the_draft() {
+    let mut picker = HeartbeatsPicker::new(entries(), None, None, 24);
+    picker.handle_key("enter", &kb());
+    // The user heartbeat (paused) lists Resume, Edit prompt, Stop.
+    picker.handle_key("down", &kb());
+    assert_eq!(
+        picker.mode,
+        Mode::Detail {
+            heartbeat_id: "user-1".to_string(),
+            action_index: 1,
+        }
+    );
+    picker.handle_key("enter", &kb());
+    assert_eq!(
+        picker.mode,
+        Mode::Edit {
+            heartbeat_id: "user-1".to_string(),
+        }
+    );
+    picker.handle_key("shift+space", &kb());
+    for ch in "edited".chars() {
+        picker.handle_key(&ch.to_string(), &kb());
+    }
+    let action = picker.handle_key("enter", &kb());
+    match action {
+        HeartbeatsPickerAction::EditPrompt {
+            active_session_id,
+            job_id,
+            prompt,
+        } => {
+            assert_eq!(active_session_id, "live-1");
+            assert_eq!(job_id, "user-1");
+            assert_eq!(prompt, "tick user-1 edited");
+        }
+        other => panic!("expected the edited prompt, got {other:?}"),
+    }
+
+    // Escape cancels: the draft leaves, the stored text is re-read on the
+    // next open.
+    picker.handle_key("escape", &kb());
+    assert!(matches!(picker.mode, Mode::Detail { .. }));
+    assert!(picker.edit_editor.is_none());
+    picker.handle_key("down", &kb());
+    picker.handle_key("enter", &kb());
+    picker.handle_key("shift+space", &kb());
+    for ch in "discarded".chars() {
+        picker.handle_key(&ch.to_string(), &kb());
+    }
+    picker.handle_key("escape", &kb());
+    picker.handle_key("down", &kb());
+    picker.handle_key("enter", &kb());
+    let editor = picker.edit_editor.as_ref().expect("the editor remounts");
+    assert_eq!(editor.get_text(), "tick user-1");
+}
+
+/// #196 acceptance: a landed edit patches the row and returns to its
+/// detail, where the stored text and last run outcome render.
+#[test]
+fn a_landed_edit_patches_the_row_and_returns_to_the_detail() {
+    let mut picker = HeartbeatsPicker::new(entries(), None, None, 24);
+    picker.handle_key("enter", &kb());
+    let mut updated = picker.heartbeats[0].job.clone();
+    updated.prompt = "the stored edit".to_string();
+    updated.last_run_at = Some("2026-01-02T03:04:05.000Z".to_string());
+    picker.apply_edited_job(updated);
+    assert_eq!(
+        picker.mode,
+        Mode::Detail {
+            heartbeat_id: "user-1".to_string(),
+            action_index: 0,
+        }
+    );
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(text.contains("the stored edit"));
+    assert!(text.contains("last run") && text.contains("2026-01-02 03:04 (ran)"));
 }

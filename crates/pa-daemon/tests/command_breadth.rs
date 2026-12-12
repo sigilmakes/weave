@@ -73,6 +73,7 @@ const TS_DAEMON_COMMAND_TYPES: &[&str] = &[
     "cron_list",
     "heartbeats_list",
     "heartbeat_manage",
+    "heartbeat_edit",
     "cron_add",
     "cron_cancel",
     "heartbeat_get",
@@ -322,6 +323,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
     (
         "heartbeat_manage",
         r#"{"type": "heartbeat_manage", "activeSessionId": "sess", "jobId": "j", "action": "pause"}"#,
+    ),
+    (
+        "heartbeat_edit",
+        r#"{"type": "heartbeat_edit", "activeSessionId": "sess", "jobId": "j", "prompt": "p"}"#,
     ),
     (
         "cron_add",

@@ -3,8 +3,12 @@
 //! drill-in and the management actions in the `/mcp` control pattern.
 //! The table fills the full TUI width (the operator's 2026-09-24 ruling).
 
+use std::cell::Cell;
+
+use ratatui::style::Modifier;
 use serde_json::Value;
 
+use crate::editor::{Editor, EditorEvent};
 use crate::keybindings::{format_key_text, KeybindingsManager};
 use crate::menu_panel::{fill_row, hug_row, menu_list_layout, plain_cell, status_dot};
 use crate::theme::{Theme, ThemeColor};
@@ -36,9 +40,10 @@ const PREFERRED_VISIBLE: usize = 8;
 /// `menu_list_layout`'s reservation, never counted twice).
 const LIST_FRAME_ROWS: usize = 7;
 
-/// The detail pane's labeled-pair row budget: the seven base pairs all
-/// fit — the schedule fact never displaces the error row.
-const MAX_DETAIL_ROWS: usize = 7;
+/// The detail pane's labeled-pair row budget: the eight base pairs all
+/// fit — the last-run outcome and the error row never displace the
+/// schedule fact.
+const MAX_DETAIL_ROWS: usize = 8;
 
 /// The management-action vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,19 @@ enum Mode {
         heartbeat_id: String,
         action_index: usize,
     },
+    /// The detail drill-in's prompt editor: the instruction draft owns
+    /// the keys until Enter saves or Escape cancels.
+    Edit {
+        heartbeat_id: String,
+    },
+}
+
+/// One selectable row of the detail drill-in: a management action or the
+/// in-place prompt editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailAction {
+    Manage(HeartbeatAction),
+    EditPrompt,
 }
 
 /// One key press while the view is open.
@@ -84,12 +102,17 @@ pub enum HeartbeatsPickerAction {
         job_id: String,
         action: HeartbeatAction,
     },
-    /// Navigation only.
+    /// Enter in the prompt editor: the caller stores the exact draft.
+    EditPrompt {
+        active_session_id: String,
+        job_id: String,
+        prompt: String,
+    },
+    /// Navigation, editing, or prompt scrolling only.
     None,
 }
 
 /// The `/heartbeats` management view.
-#[derive(Debug)]
 pub struct HeartbeatsPicker {
     /// The scoped, sorted catalog.
     heartbeats: Vec<HeartbeatEntry>,
@@ -101,6 +124,28 @@ pub struct HeartbeatsPicker {
     /// The last management-action error.
     error: Option<String>,
     viewport_rows: usize,
+    /// The detail prompt's first visible wrapped line.
+    prompt_scroll: usize,
+    /// The last render's maximum prompt scroll (clamped on page moves).
+    prompt_max_scroll: Cell<usize>,
+    /// The prompt editor draft while [`Mode::Edit`] is active.
+    edit_editor: Option<Editor>,
+}
+
+/// The editor has no debug form; the pane's own state stays inspectable.
+impl std::fmt::Debug for HeartbeatsPicker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeartbeatsPicker")
+            .field("heartbeats", &self.heartbeats)
+            .field("selected_heartbeat_id", &self.selected_heartbeat_id)
+            .field("mode", &self.mode)
+            .field("fetch_error", &self.fetch_error)
+            .field("error", &self.error)
+            .field("viewport_rows", &self.viewport_rows)
+            .field("prompt_scroll", &self.prompt_scroll)
+            .field("prompt_max_scroll", &self.prompt_max_scroll.get())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeartbeatsPicker {
@@ -119,6 +164,9 @@ impl HeartbeatsPicker {
             fetch_error,
             error: None,
             viewport_rows,
+            prompt_scroll: 0,
+            prompt_max_scroll: Cell::new(0),
+            edit_editor: None,
         };
         // A carried selection (the dock's chosen row) survives the
         // open; anything else lands on the first row (TS default).
@@ -154,12 +202,40 @@ impl HeartbeatsPicker {
         self.conform_selection(selected.as_deref());
         self.mode = Mode::List;
         self.error = None;
+        self.edit_editor = None;
+        self.prompt_scroll = 0;
+    }
+
+    /// A landed prompt edit: replace the row's job and return to its
+    /// detail, where the stored text now renders.
+    pub fn apply_edited_job(&mut self, updated: HeartbeatJob) {
+        let heartbeat_id = updated.id.clone();
+        if let Some(entry) = self
+            .heartbeats
+            .iter_mut()
+            .find(|entry| entry.job.id == updated.id)
+        {
+            entry.job = updated;
+        }
+        self.mode = Mode::Detail {
+            heartbeat_id,
+            action_index: 0,
+        };
+        self.error = None;
+        self.edit_editor = None;
+        self.prompt_scroll = 0;
     }
 
     /// Surface a management-action failure.
     pub fn set_action_error(&mut self, error: String) {
         self.error = Some(error);
         self.mode = Mode::List;
+    }
+
+    /// Surface a prompt-write failure without discarding the draft: the
+    /// editor stays mounted for a retry.
+    pub fn set_edit_error(&mut self, error: String) {
+        self.error = Some(error);
     }
 
     /// A background-catalog refresh failure: the rows stay
@@ -173,6 +249,7 @@ impl HeartbeatsPicker {
     pub fn back_to_list(&mut self) {
         self.mode = Mode::List;
         self.error = None;
+        self.edit_editor = None;
     }
 
     /// Reset the selection to the first row when the selected job vanished.
@@ -186,14 +263,17 @@ impl HeartbeatsPicker {
 
     /// Drop a detail pane whose heartbeat vanished.
     fn dirty_conform_mode(&mut self) {
-        if let Mode::Detail { heartbeat_id, .. } = self.mode.clone() {
-            if !self
-                .heartbeats
-                .iter()
-                .any(|entry| entry.job.id == heartbeat_id)
-            {
-                self.mode = Mode::List;
-            }
+        let heartbeat_id = match self.mode.clone() {
+            Mode::Detail { heartbeat_id, .. } | Mode::Edit { heartbeat_id } => heartbeat_id,
+            Mode::List => return,
+        };
+        if !self
+            .heartbeats
+            .iter()
+            .any(|entry| entry.job.id == heartbeat_id)
+        {
+            self.mode = Mode::List;
+            self.edit_editor = None;
         }
     }
 
@@ -211,24 +291,29 @@ impl HeartbeatsPicker {
 
     /// The action rows of one heartbeat: the pause/resume complement of
     /// its status, then stop.
-    fn available_actions(entry: &HeartbeatEntry) -> Vec<(String, HeartbeatAction, String)> {
-        let mut actions = Vec::with_capacity(2);
+    fn available_actions(entry: &HeartbeatEntry) -> Vec<(String, DetailAction, String)> {
+        let mut actions = Vec::with_capacity(3);
         if entry.job.is_active() {
             actions.push((
                 "Pause heartbeat".to_string(),
-                HeartbeatAction::Pause,
+                DetailAction::Manage(HeartbeatAction::Pause),
                 "Stop deliveries until resumed".to_string(),
             ));
         } else {
             actions.push((
                 "Resume heartbeat".to_string(),
-                HeartbeatAction::Resume,
+                DetailAction::Manage(HeartbeatAction::Resume),
                 "Continue scheduled deliveries".to_string(),
             ));
         }
         actions.push((
+            "Edit prompt".to_string(),
+            DetailAction::EditPrompt,
+            "Read or change the full instruction".to_string(),
+        ));
+        actions.push((
             "Stop heartbeat".to_string(),
-            HeartbeatAction::Stop,
+            DetailAction::Manage(HeartbeatAction::Stop),
             "Permanently remove this heartbeat".to_string(),
         ));
         actions
@@ -237,7 +322,58 @@ impl HeartbeatsPicker {
     /// One key id (TS `handleInput`, minus the busy gate: the session UI
     /// awaits the management request itself).
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> HeartbeatsPickerAction {
-        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
+        if key == "ctrl+c" {
+            return HeartbeatsPickerAction::Close;
+        }
+        // The prompt editor owns every key while it is open: Escape and
+        // Back cancel the draft, Enter hands the exact text to the caller.
+        if let Mode::Edit { heartbeat_id } = self.mode.clone() {
+            if kb.matches(key, "tui.select.cancel") || kb.matches(key, "app.modal.back") {
+                self.mode = Mode::Detail {
+                    heartbeat_id,
+                    action_index: 0,
+                };
+                self.error = None;
+                self.edit_editor = None;
+                return HeartbeatsPickerAction::None;
+            }
+            let Some(mut editor) = self.edit_editor.take() else {
+                self.mode = Mode::List;
+                return HeartbeatsPickerAction::None;
+            };
+            editor.handle_input(key);
+            let submitted = editor
+                .take_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    EditorEvent::Submitted(text) => Some(text),
+                    _ => None,
+                });
+            let Some(prompt) = submitted else {
+                self.edit_editor = Some(editor);
+                return HeartbeatsPickerAction::None;
+            };
+            if prompt.trim().is_empty() {
+                self.error = Some("Heartbeat instruction cannot be empty".to_string());
+                self.edit_editor = Some(editor);
+                return HeartbeatsPickerAction::None;
+            }
+            let Some(entry) = self.find_entry(&heartbeat_id) else {
+                self.mode = Mode::List;
+                self.edit_editor = None;
+                return HeartbeatsPickerAction::None;
+            };
+            // The draft stays mounted until the daemon answers: a failed
+            // write leaves the editor and text in place for a retry.
+            let action = HeartbeatsPickerAction::EditPrompt {
+                active_session_id: entry.job.active_session_id.clone(),
+                job_id: entry.job.id.clone(),
+                prompt,
+            };
+            self.edit_editor = Some(editor);
+            return action;
+        }
+        if kb.matches(key, "tui.select.cancel") {
             return HeartbeatsPickerAction::Close;
         }
         // Back (left): the detail pane returns to the list, the list closes.
@@ -248,6 +384,27 @@ impl HeartbeatsPicker {
             self.mode = Mode::List;
             self.error = None;
             return HeartbeatsPickerAction::None;
+        }
+        // The detail prompt scrolls by page, and Home/End jump its ends.
+        if matches!(self.mode, Mode::Detail { .. }) {
+            if kb.matches(key, "tui.select.pageUp") || kb.matches(key, "tui.select.pageDown") {
+                let page = (self.viewport_rows / 2).max(1);
+                let direction = if kb.matches(key, "tui.select.pageUp") {
+                    -1isize
+                } else {
+                    1
+                };
+                self.scroll_prompt(direction, page);
+                return HeartbeatsPickerAction::None;
+            }
+            if kb.matches(key, "tui.select.top") {
+                self.prompt_scroll = 0;
+                return HeartbeatsPickerAction::None;
+            }
+            if kb.matches(key, "tui.select.bottom") {
+                self.prompt_scroll = self.prompt_max_scroll.get();
+                return HeartbeatsPickerAction::None;
+            }
         }
         if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
             let delta = if kb.matches(key, "tui.select.up") {
@@ -263,9 +420,20 @@ impl HeartbeatsPicker {
             return HeartbeatsPickerAction::None;
         }
         if kb.matches(key, "tui.select.confirm") {
-            return self.confirm_selection();
+            return self.confirm_selection(kb);
         }
         HeartbeatsPickerAction::None
+    }
+
+    /// Move the detail prompt's first visible line, clamped to the last
+    /// render's overflow.
+    fn scroll_prompt(&mut self, direction: isize, amount: usize) {
+        let max = self.prompt_max_scroll.get();
+        self.prompt_scroll = if direction < 0 {
+            self.prompt_scroll.saturating_sub(amount)
+        } else {
+            self.prompt_scroll.saturating_add(amount).min(max)
+        };
     }
 
     /// Move the selection: the list walks rows by job id, the detail
@@ -294,12 +462,13 @@ impl HeartbeatsPicker {
                     action_index: next,
                 };
             }
+            Mode::Edit { .. } => {}
         }
     }
 
     /// Enter on the list opens the selected heartbeat's detail drill-in;
     /// Enter on an action row runs it.
-    fn confirm_selection(&mut self) -> HeartbeatsPickerAction {
+    fn confirm_selection(&mut self, kb: &KeybindingsManager) -> HeartbeatsPickerAction {
         match self.mode.clone() {
             Mode::List => {
                 self.open_detail();
@@ -317,12 +486,19 @@ impl HeartbeatsPicker {
                 let Some((_, action, _)) = actions.get(action_index) else {
                     return HeartbeatsPickerAction::None;
                 };
-                HeartbeatsPickerAction::Manage {
-                    active_session_id: entry.job.active_session_id.clone(),
-                    job_id: entry.job.id.clone(),
-                    action: *action,
+                match action {
+                    DetailAction::Manage(action) => HeartbeatsPickerAction::Manage {
+                        active_session_id: entry.job.active_session_id.clone(),
+                        job_id: entry.job.id.clone(),
+                        action: *action,
+                    },
+                    DetailAction::EditPrompt => {
+                        self.open_edit(kb);
+                        HeartbeatsPickerAction::None
+                    }
                 }
             }
+            Mode::Edit { .. } => HeartbeatsPickerAction::None,
         }
     }
 
@@ -336,7 +512,31 @@ impl HeartbeatsPicker {
                 heartbeat_id: id,
                 action_index: 0,
             };
+            self.prompt_scroll = 0;
+            self.edit_editor = None;
         }
+    }
+
+    /// Mount the prompt editor over the selected heartbeat's current
+    /// instruction, with the same editor grammar as every other editable
+    /// field.
+    fn open_edit(&mut self, kb: &KeybindingsManager) {
+        let Some(entry) = self
+            .selected_heartbeat_id
+            .as_deref()
+            .and_then(|id| self.find_entry(id))
+        else {
+            return;
+        };
+        let heartbeat_id = entry.job.id.clone();
+        let mut editor = Editor::new();
+        editor.set_keybindings(kb.clone());
+        editor.set_text(&entry.job.prompt);
+        editor.clear_autocomplete_provider();
+        self.mode = Mode::Edit { heartbeat_id };
+        self.edit_editor = Some(editor);
+        self.error = None;
+        self.prompt_scroll = 0;
     }
 
     /// The list's visible-row budget (inline shape).
@@ -372,6 +572,7 @@ impl HeartbeatsPicker {
                 heartbeat_id,
                 action_index,
             } => self.render_detail(theme, width, kb, heartbeat_id, *action_index),
+            Mode::Edit { heartbeat_id } => self.render_edit(theme, width, kb, heartbeat_id),
         }
     }
 
@@ -434,8 +635,8 @@ impl HeartbeatsPicker {
         counts
     }
 
-    /// The detail drill-in: the full prompt text (wrapped, never
-    /// single-lined), the created-by facts, and the action rows.
+    /// The detail drill-in: the full prompt text (wrapped, scrollable,
+    /// never single-lined), the created-by facts, and the action rows.
     fn render_detail(
         &self,
         theme: &Theme,
@@ -451,7 +652,7 @@ impl HeartbeatsPicker {
                 Span::raw("  "),
                 theme.fg_span(ThemeColor::Muted, "This heartbeat is no longer available."),
             ]);
-            lines.extend(self.pane_footer(theme, width, &Self::detail_hint(kb)));
+            lines.extend(self.pane_footer(theme, width, &Self::detail_hint(kb, false)));
             return lines;
         };
         let name = entry
@@ -479,8 +680,8 @@ impl HeartbeatsPicker {
             _ => 0,
         };
         let fixed = 4 + 1 + actions.len() + 3 + error_rows;
-        // The created-by pairs shrink first (they summarize), then the prompt
-        // clips its tail — the action rows never yield.
+        // The created-by pairs shrink first (they summarize); the prompt
+        // keeps a scroll window and the action rows never yield.
         let prompt_width = width.saturating_sub(4).max(10);
         // Non-newline control characters scrub before the wrap (an escape
         // sequence in a prompt can never execute terminal control operations
@@ -505,37 +706,47 @@ impl HeartbeatsPicker {
                 .viewport_rows
                 .saturating_sub(fixed + 1 + pairs_rows + 2);
         }
-        if prompt_budget > 0 && !entry.job.prompt.trim().is_empty() {
+        let max_scroll = wrapped.len().saturating_sub(prompt_budget);
+        self.prompt_max_scroll.set(max_scroll);
+        let scroll = self.prompt_scroll.min(max_scroll);
+        if prompt_budget > 0 && has_prompt {
             lines.push(Vec::new());
-            lines.push(vec![
-                Span::raw("  "),
-                theme.fg_span(ThemeColor::Dim, "Prompt".to_string()),
-            ]);
-            let mut shown = wrapped.len().min(prompt_budget);
-            let mut clipped = false;
-            if wrapped.len() > shown && shown > 1 {
-                shown -= 1;
-                clipped = true;
-            }
-            for line in &wrapped[..shown] {
+            let label = if max_scroll > 0 {
+                format!(
+                    "Prompt  {}-{}/{}",
+                    scroll + 1,
+                    (scroll + prompt_budget).min(wrapped.len()),
+                    wrapped.len()
+                )
+            } else {
+                "Prompt".to_string()
+            };
+            lines.push(vec![Span::raw("  "), theme.fg_span(ThemeColor::Dim, label)]);
+            for line in wrapped.iter().skip(scroll).take(prompt_budget) {
                 let mut row = vec![Span::raw("  ")];
                 row.extend(line.iter().cloned());
                 lines.push(truncate_line(&row, width, ""));
             }
-            if clipped {
-                lines.push(vec![
-                    Span::raw("  "),
-                    theme.fg_span(ThemeColor::Dim, "\u{2026}".to_string()),
-                ]);
-            }
         }
         if pairs_rows > 0 {
+            let mut visible_pairs: Vec<(&'static str, String)> =
+                pairs.iter().take(pairs_rows).cloned().collect();
+            // The error is the pair that must survive a short pane: swap it
+            // into the last visible row when the leading-pair truncation
+            // would drop it.
+            let error_visible = visible_pairs
+                .iter()
+                .any(|(label, _)| *label == "last error");
+            if let Some(error) = pairs
+                .iter()
+                .find(|(label, _)| *label == "last error")
+                .filter(|_| !error_visible)
+            {
+                visible_pairs.pop();
+                visible_pairs.push(error.clone());
+            }
             lines.push(Vec::new());
-            lines.extend(detail_block_lines(
-                theme,
-                width,
-                &pairs.into_iter().take(pairs_rows).collect::<Vec<_>>(),
-            ));
+            lines.extend(detail_block_lines(theme, width, &visible_pairs));
         }
         lines.push(Vec::new());
         for (index, (label, _, description)) in actions.iter().enumerate() {
@@ -547,9 +758,104 @@ impl HeartbeatsPicker {
                 index == action_index,
             ));
         }
-        lines.extend(self.pane_footer(theme, width, &Self::detail_hint(kb)));
+        lines.extend(self.pane_footer(theme, width, &Self::detail_hint(kb, max_scroll > 0)));
         lines.truncate(self.viewport_rows.max(1));
         lines
+    }
+
+    /// The prompt editor pane: the same detail header, the draft through
+    /// the shared editor layout (wrapped, cursor visible), and the save /
+    /// cancel hint. Escape returns to the detail without writing.
+    fn render_edit(
+        &self,
+        theme: &Theme,
+        width: usize,
+        kb: &KeybindingsManager,
+        heartbeat_id: &str,
+    ) -> Vec<Line> {
+        let Some(entry) = self.find_entry(heartbeat_id) else {
+            let mut lines = pane_header_lines(theme, width, "Heartbeats", &[], None);
+            lines.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Muted, "This heartbeat is no longer available."),
+            ]);
+            lines.extend(self.pane_footer(theme, width, &Self::detail_hint(kb, false)));
+            return lines;
+        };
+        let name = entry
+            .job
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map_or_else(|| default_heartbeat_name(entry).to_string(), str::to_string);
+        let subtitle = format!(
+            "{} \u{b7} {} \u{b7} editing prompt",
+            human_schedule(&entry.job.schedule_expression),
+            entry.job.status
+        );
+        let mut lines = pane_header_lines(theme, width, &name, &[], Some(&subtitle));
+        let error_rows = if self.error.is_some() { 2 } else { 0 };
+        let budget = self.viewport_rows.saturating_sub(4 + 1 + 3 + error_rows);
+        let prompt_width = width.saturating_sub(4).max(10);
+        let Some(editor) = self.edit_editor.as_ref() else {
+            lines.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Muted, "The prompt editor is closed."),
+            ]);
+            lines.extend(self.pane_footer(theme, width, &Self::edit_hint(kb)));
+            return lines;
+        };
+        let layout = editor.layout_text(prompt_width);
+        let cursor_index = layout.iter().position(|line| line.has_cursor).unwrap_or(0);
+        let start = cursor_index.saturating_sub(budget.saturating_sub(1));
+        let end = (start + budget).min(layout.len());
+        lines.push(Vec::new());
+        let label = if layout.len() > budget {
+            format!("Prompt  {}-{}/{}", start + 1, end, layout.len())
+        } else {
+            "Prompt".to_string()
+        };
+        lines.push(vec![Span::raw("  "), theme.fg_span(ThemeColor::Dim, label)]);
+        for line in layout.iter().skip(start).take(budget) {
+            lines.push(truncate_line(
+                &Self::edit_prompt_line(theme, line),
+                width,
+                "",
+            ));
+        }
+        lines.extend(self.pane_footer(theme, width, &Self::edit_hint(kb)));
+        lines.truncate(self.viewport_rows.max(1));
+        lines
+    }
+
+    /// One laid-out prompt row with a reversed block cursor over the
+    /// character under the caret.
+    fn edit_prompt_line(theme: &Theme, line: &crate::editor::LayoutLine) -> Line {
+        let mut row = vec![Span::raw("  ")];
+        if !line.has_cursor {
+            row.push(theme.fg_span(ThemeColor::Text, line.text.clone()));
+            return row;
+        }
+        let chars: Vec<char> = line.text.chars().collect();
+        let cursor = line.cursor_pos.min(chars.len());
+        if cursor > 0 {
+            row.push(theme.fg_span(ThemeColor::Text, chars[..cursor].iter().collect::<String>()));
+        }
+        let under = chars.get(cursor).copied().unwrap_or(' ');
+        row.push(Span::styled(
+            under.to_string(),
+            theme
+                .fg_style(ThemeColor::Text)
+                .add_modifier(Modifier::REVERSED),
+        ));
+        if cursor < chars.len() {
+            row.push(theme.fg_span(
+                ThemeColor::Text,
+                chars[cursor + 1..].iter().collect::<String>(),
+            ));
+        }
+        row
     }
 
     /// The list's bottom hint line: every shortcut in one line. An override
@@ -576,18 +882,42 @@ impl HeartbeatsPicker {
         )
     }
 
-    /// The detail pane's bottom hint line.
-    fn detail_hint(kb: &KeybindingsManager) -> String {
+    /// The detail pane's bottom hint line; the page keys appear only while
+    /// the prompt overflows its window.
+    fn detail_hint(kb: &KeybindingsManager, scrollable: bool) -> String {
+        let key = |binding: &str, fallback: &str| {
+            kb.first_key(binding)
+                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
+        };
+        let scroll = if scrollable {
+            format!(
+                " \u{b7} {}/{} scroll",
+                key("tui.select.pageUp", "PgUp"),
+                key("tui.select.pageDown", "PgDn"),
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{}/{} move \u{b7} {} run{scroll} \u{b7} {} back \u{b7} {} close",
+            key("tui.select.up", "\u{2191}"),
+            key("tui.select.down", "\u{2193}"),
+            key("tui.select.confirm", "Enter"),
+            key("app.modal.back", "\u{2190}"),
+            key("tui.select.cancel", "Esc"),
+        )
+    }
+
+    /// The prompt editor's bottom hint line.
+    fn edit_hint(kb: &KeybindingsManager) -> String {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
                 .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
         };
         format!(
-            "{}/{} move \u{b7} {} run \u{b7} {} back \u{b7} {} close",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
+            "{} save \u{b7} {} newline \u{b7} {} cancel",
             key("tui.select.confirm", "Enter"),
-            key("app.modal.back", "\u{2190}"),
+            key("tui.input.newLine", "Shift+Enter"),
             key("tui.select.cancel", "Esc"),
         )
     }

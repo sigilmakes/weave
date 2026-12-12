@@ -287,6 +287,52 @@ impl AgentCronJobStore {
         self.write_jobs(&jobs)?;
         Ok(Some(updated_job))
     }
+
+    /// Replace one heartbeat's instruction text, whether a user
+    /// (`heartbeat`) or the agent (`rlm_heartbeat`) created it. The stored
+    /// text is the caller's exact string; a trimmed-empty draft is rejected.
+    /// Schedule, status, and delivery semantics are untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the instruction is empty or the write fails.
+    pub fn update_heartbeat_prompt(
+        &self,
+        active_session_id: &str,
+        id: &str,
+        prompt: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<AgentCronJob>> {
+        if prompt.trim().is_empty() {
+            anyhow::bail!("Heartbeat instruction cannot be empty");
+        }
+        let now_iso = iso_from_millis(now);
+        let mut updated = None;
+        let jobs: Vec<AgentCronJob> = self
+            .read_jobs()
+            .into_iter()
+            .map(|job| {
+                if job.id != id
+                    || job.active_session_id != active_session_id
+                    || !is_heartbeat_cron_job(&job)
+                    || matches!(job.status, JobStatus::Cancelled | JobStatus::Completed)
+                {
+                    return job;
+                }
+                let next = AgentCronJob {
+                    prompt: prompt.to_string(),
+                    updated_at: now_iso.clone(),
+                    ..job
+                };
+                updated = Some(next.clone());
+                next
+            })
+            .collect();
+        if updated.is_some() {
+            self.write_jobs(&jobs)?;
+        }
+        Ok(updated)
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +389,50 @@ mod tests {
         assert!(store
             .create_heartbeat(&input("nope", "in 10m", now))
             .is_err());
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn heartbeat_prompt_edit_round_trips_for_both_owners() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000;
+        let user = store
+            .create_heartbeat(&input("user first", "every 5m", now))
+            .unwrap();
+        let agent = store
+            .create_rlm_heartbeat(&input("agent first", "every 10m", now))
+            .unwrap();
+        let edited = "line one\nline two  ";
+        let updated = store
+            .update_heartbeat_prompt("live-1", &user.id, edited, now + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.prompt, edited);
+        assert_eq!(updated.schedule, user.schedule);
+        assert_eq!(updated.status, JobStatus::Active);
+        let stored = store
+            .list()
+            .into_iter()
+            .find(|job| job.id == user.id)
+            .unwrap();
+        assert_eq!(stored.prompt, edited);
+        let agent_updated = store
+            .update_heartbeat_prompt("live-1", &agent.id, "agent edited", now + 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent_updated.prompt, "agent edited");
+        assert_eq!(agent_updated.source.as_deref(), Some("rlm_heartbeat"));
+        assert!(store
+            .update_heartbeat_prompt("live-1", &user.id, "   ", now + 3)
+            .is_err());
+        assert!(store
+            .update_heartbeat_prompt("other", &user.id, "nope", now + 4)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .update_heartbeat_prompt("live-1", "missing", "nope", now + 5)
+            .unwrap()
+            .is_none());
     }
 }

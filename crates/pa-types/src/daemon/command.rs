@@ -750,6 +750,18 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Replace one heartbeat's instruction text (both user- and agent-owned
+    /// jobs). Additive to `heartbeat_manage`, whose action vocabulary stays
+    /// pause/resume/stop for older peers.
+    HeartbeatEdit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        job_id: String,
+        prompt: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     CronAdd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
