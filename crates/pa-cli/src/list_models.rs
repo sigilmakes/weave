@@ -256,4 +256,16 @@ mod tests {
     fn a_clean_refresh_emits_no_warning() {
         assert!(discovery_warnings(&ModelRefreshReport::default()).is_empty());
     }
+
+    #[test]
+    fn no_models_message_names_the_shipped_configuration_doc() {
+        let message = no_models_available_message();
+        assert!(
+            message.contains("docs/configuration-as-data.md"),
+            "{message}"
+        );
+        let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/configuration-as-data.md");
+        assert!(doc.is_file(), "missing {}", doc.display());
+    }
 }
