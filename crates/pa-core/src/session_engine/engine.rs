@@ -1036,6 +1036,21 @@ impl SessionEngine {
         std::sync::Arc::downgrade(&self.provisioner)
     }
 
+    /// Start the Python kernel when a caller needs its runtime before the
+    /// first Python tool call (host-side video attachment expansion). Returns
+    /// once the interpreter and installed skills are ready.
+    ///
+    /// # Errors
+    /// Returns the provisioner's startup error, or an error when the engine's
+    /// provisioner has already been dropped.
+    pub async fn ensure_kernel(&self) -> anyhow::Result<()> {
+        let provisioner = self
+            .kernel_provisioner_weak()
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("kernel provisioner is no longer available"))?;
+        provisioner.ensure(None, None).await.map(|_manager| ())
+    }
+
     /// Expand a `/skill:<name>` submission into its `<skill>` block for
     /// the accepted-turn row (TS `_expandSkillCommand`; the row the daemon
     /// emits before admission must match the text the model turn

@@ -3,6 +3,14 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [Unreleased]
+
+- `read_image`, `read_audio`, and `read_video` are prepared Python kernel readers. Image input keeps the existing resize and format rules. Audio decodes a bounded local range to mono 24 kHz WAV with PyAV. Video decodes a bounded clip to timestamped JPEG frames plus synchronized audio; video never travels as a native video block and is never transcribed.
+- Audio is a first-class content block through the types, kernel, session, and transport layers. The Responses APIs carry user audio; only `openai-codex-responses` carries audio inside a tool result. A transport that cannot carry a block now reports an explicit `[audio omitted: ...]` text block instead of dropping it.
+- `model.info` reports the model's `input` modalities and a `toolOutputMedia` list, so readers decide from live facts before decoding. Catalog discovery parses audio modalities, but advertises audio only for the verified OpenAI Responses and OpenAI Codex transports.
+- CLI `@file` and TUI `@path` attach user-supplied audio and video. Audio attaches as a user audio block; video expands to frames and audio with the same bounded decoder as `read_video`. Unsupported, oversized, or undecodable media produces a named refusal, never a binary text blob.
+- Session media bytes (all audio, and video frames marked `sessionMedia`) live in the session's artifact partition as content-addressed files; the JSONL keeps an empty `data` and a `media` reference. Reads hydrate the base64 for every existing consumer, and a missing file becomes an explicit `[media unavailable: ...]` text block. Existing inline images and older sessions load unchanged.
+
 ## [0.4.0] - 2026-12-02
 
 - `history.search` is a new call that reads the durable session record rather than the live view. Its default `scope` is `record`: it scans every recorded row in every branch, including rows a context edit dropped, a compaction covered, the tool-pair repair left unpaired, a rewrite replaced, and rows on another branch. Each match names the owning recorded row (`entry`) and reports its `role`, `preview`, `tokens`, and `place` — `in_view`, `dropped`, `covered`, `unpaired`, `off_path`, `not_sent`, or `stale` — with a `turn` only when the matched text sits in the current view. Up to 20 matches are returned; `count` is every match and `truncated` says more exist. `scope: "view"` keeps the narrower scan over the rows the request carries.

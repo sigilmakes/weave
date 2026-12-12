@@ -145,6 +145,10 @@ pub trait ModelExt {
     fn supports_image_input(&self) -> bool;
     /// Whether the model accepts audio input blocks.
     fn supports_audio_input(&self) -> bool;
+    /// Whether this model's transport encodes an audio block in a user
+    /// message. Google and the OpenAI Responses APIs carry it; a model that
+    /// merely accepts audio input on a text-only transport does not.
+    fn supports_audio_user_content(&self) -> bool;
     /// Whether this model's transport can carry an audio block inside a tool
     /// result. Only the Codex Responses protocol is known to accept
     /// `input_audio` in `function_call_output` content; the public Responses
@@ -173,6 +177,18 @@ impl ModelExt for Model {
         self.input
             .iter()
             .any(|mode| matches!(mode, ModelInput::Audio))
+    }
+
+    fn supports_audio_user_content(&self) -> bool {
+        self.supports_audio_input()
+            && matches!(
+                self.api.as_str(),
+                "openai-responses"
+                    | "openai-codex-responses"
+                    | "azure-openai-responses"
+                    | "google-generative-ai"
+                    | "google-vertex"
+            )
     }
 
     fn supports_audio_tool_output(&self) -> bool {
