@@ -880,6 +880,7 @@ async fn send_reply(
             message: request.text,
             input: PromptInput {
                 content: None,
+                media_paths: None,
                 images: None,
                 streaming_behavior: request.behavior,
                 queue_if_busy: None,

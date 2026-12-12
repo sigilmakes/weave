@@ -303,6 +303,7 @@ impl SupervisorChildSessionsInner {
             message: prompt.to_string(),
             input: PromptInput {
                 content: None,
+                media_paths: None,
                 images: None,
                 streaming_behavior: None,
                 queue_if_busy: None,
@@ -768,6 +769,7 @@ impl SupervisorChildSessionsInner {
             message: content,
             input: PromptInput {
                 content: None,
+                media_paths: None,
                 images: None,
                 streaming_behavior: None,
                 queue_if_busy: None,

@@ -255,10 +255,11 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
                 .as_deref(),
         ))
     };
-    // `@file` arguments expand into text and image attachments for the initial
-    // prompt; the file blocks ride every mode's first message.
-    let (file_text, initial_images) = if parsed.file_args.is_empty() {
-        (None, Vec::new())
+    // `@file` arguments expand into text, image attachments, and media paths
+    // for the initial prompt; the file blocks ride every mode's first message,
+    // and the media paths expand once the model is resolved.
+    let (file_text, initial_images, initial_media_paths) = if parsed.file_args.is_empty() {
+        (None, Vec::new(), Vec::new())
     } else {
         let auto_resize =
             pa_core::settings::SettingsManager::create(&cwd, &agent_dir).get_image_auto_resize();
@@ -266,6 +267,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
             Ok(processed) => (
                 Some(processed.text).filter(|text| !text.is_empty()),
                 processed.images,
+                processed.media_paths,
             ),
             Err(error) => {
                 eprintln!("{}", error.message);
@@ -294,6 +296,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         messages: cli_messages,
         initial_message,
         initial_images,
+        initial_media_paths,
         file_args: parsed.file_args.clone(),
         daemon_socket: parsed.daemon_socket.clone(),
         list_models: parsed.list_models,

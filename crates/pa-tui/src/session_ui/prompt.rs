@@ -28,6 +28,8 @@ pub(crate) struct PromptSubmitNote {
     pub(crate) text: String,
     pub(crate) behavior: SubmitBehavior,
     pub(crate) images: Option<serde_json::Value>,
+    /// Resolved `@path` media attachments; a rebind replay sends them again.
+    pub(crate) media_paths: Vec<String>,
     /// The submit-time image snapshot behind the text's markers: keeps the attachments rehydratable
     /// after the editor cleared and the registry could evict them.
     pub(crate) stashed_images: Vec<(u64, LoadedImage)>,
@@ -55,11 +57,40 @@ pub(crate) struct PromptOrder {
     pub(crate) text: String,
     pub(crate) behavior: SubmitBehavior,
     pub(crate) images: Option<serde_json::Value>,
+    /// Resolved `@path` media attachments named in the submitted text.
+    pub(crate) media_paths: Vec<String>,
     pub(crate) stashed_images: Vec<(u64, LoadedImage)>,
     pub(crate) stash_to_restore: Option<PromptStash>,
     pub(crate) expected_turn_end: u64,
     pub(crate) generation: u64,
     pub(crate) rebind_available: bool,
+}
+
+/// The input payload one prompt submit sends: the marked images plus any
+/// resolved `@path` media. Media rides only when paths were named.
+pub(crate) fn prompt_input(
+    images: Option<serde_json::Value>,
+    media_paths: Vec<String>,
+    behavior: SubmitBehavior,
+) -> pa_types::daemon::PromptInput {
+    pa_types::daemon::PromptInput {
+        content: None,
+        images,
+        media_paths: (!media_paths.is_empty()).then_some(media_paths),
+        streaming_behavior: Some(match behavior {
+            SubmitBehavior::Steer => pa_types::daemon::StreamingBehavior::Steer,
+            SubmitBehavior::FollowUp => pa_types::daemon::StreamingBehavior::FollowUp,
+        }),
+        queue_if_busy: Some(true),
+        expand_prompt_templates: None,
+        source: None,
+        agent_message_id: None,
+        custom_message: None,
+        queue_key: None,
+        prefix_messages: None,
+        admission_id: None,
+        rlm_notice_nonce: None,
+    }
 }
 
 // A refused request is definitive even when its message quotes a transport failure.
@@ -616,6 +647,30 @@ impl SessionUi {
             return Ok(());
         }
         let images = self.collect_images_for(text, view);
+        // Explicit `@path` media: resolve every token, refuse a missing path or
+        // a daemon that cannot accept mediaPaths before anything is sent, and
+        // keep the prompt text (including the `@path` tokens) intact.
+        let media_paths = crate::media_paths::collect_media_paths(text, &self.cwd);
+        if let Some(missing) = media_paths.iter().find(|path| path.missing) {
+            self.error_row(
+                &format!(
+                    "Media attachment not found: {} (from @{})",
+                    missing.resolved.display(),
+                    missing.raw
+                ),
+                view,
+            );
+            view.editor.set_text(text);
+            return Ok(());
+        }
+        if !media_paths.is_empty() && !self.client.supports_server_capability("media_attachments") {
+            self.error_row(
+                "daemon does not support media attachments; update or restart the daemon",
+                view,
+            );
+            view.editor.set_text(text);
+            return Ok(());
+        }
         // The submit resolves off the render path: the cleared editor paints THIS frame without the
         // daemon round trip; the outcome folds back through [`Self::apply_prompt_outcome`].
         let stashed_images: Vec<(u64, LoadedImage)> =
@@ -636,6 +691,10 @@ impl SessionUi {
             text.to_string(),
             behavior,
             images,
+            media_paths
+                .iter()
+                .map(|path| path.resolved.display().to_string())
+                .collect(),
             stashed_images,
             stash_to_restore,
             true,
@@ -661,6 +720,7 @@ impl SessionUi {
         text: String,
         behavior: SubmitBehavior,
         images: Option<serde_json::Value>,
+        media_paths: Vec<String>,
         stashed_images: Vec<(u64, LoadedImage)>,
         stash_to_restore: Option<PromptStash>,
         rebind_available: bool,
@@ -676,6 +736,7 @@ impl SessionUi {
             text,
             behavior,
             images,
+            media_paths,
             stashed_images,
             stash_to_restore,
             expected_turn_end,
@@ -695,23 +756,11 @@ impl SessionUi {
                 id: None,
                 active_session_id: order.active_session_id.clone(),
                 message: order.text.clone(),
-                input: pa_types::daemon::PromptInput {
-                    content: None,
-                    images: order.images.clone(),
-                    streaming_behavior: Some(match order.behavior {
-                        SubmitBehavior::Steer => pa_types::daemon::StreamingBehavior::Steer,
-                        SubmitBehavior::FollowUp => pa_types::daemon::StreamingBehavior::FollowUp,
-                    }),
-                    queue_if_busy: Some(true),
-                    expand_prompt_templates: None,
-                    source: None,
-                    agent_message_id: None,
-                    custom_message: None,
-                    queue_key: None,
-                    prefix_messages: None,
-                    admission_id: None,
-                    rlm_notice_nonce: None,
-                },
+                input: prompt_input(
+                    order.images.clone(),
+                    order.media_paths.clone(),
+                    order.behavior,
+                ),
                 rest: Map::default(),
             };
             let result = tokio::time::timeout(
@@ -731,6 +780,7 @@ impl SessionUi {
                 text: order.text,
                 behavior: order.behavior,
                 images: order.images,
+                media_paths: order.media_paths,
                 stashed_images: order.stashed_images,
                 stash_to_restore: order.stash_to_restore,
                 expected_turn_end: order.expected_turn_end,
@@ -827,6 +877,7 @@ impl SessionUi {
                             note.text.clone(),
                             note.behavior,
                             note.images.clone(),
+                            note.media_paths.clone(),
                             note.stashed_images.clone(),
                             note.stash_to_restore.clone(),
                             false,
@@ -916,7 +967,7 @@ impl SessionUi {
 
 #[cfg(test)]
 mod prompt_delivery_tests {
-    use super::prompt_may_have_been_sent;
+    use super::{prompt_input, prompt_may_have_been_sent, SubmitBehavior};
 
     #[test]
     fn distinguishes_ambiguous_delivery_from_definitive_failure() {
@@ -937,5 +988,24 @@ mod prompt_delivery_tests {
             error_info: None,
         };
         assert!(!prompt_may_have_been_sent(&anyhow::Error::new(refusal)));
+    }
+
+    #[test]
+    fn prompt_input_carries_resolved_media_paths_only_when_named() {
+        let images = serde_json::json!([{ "data": "QUJD", "mimeType": "image/png" }]);
+        let input = prompt_input(
+            Some(images.clone()),
+            vec!["/tmp/clip.mp4".to_string()],
+            SubmitBehavior::FollowUp,
+        );
+        assert_eq!(input.images, Some(images));
+        assert_eq!(input.media_paths, Some(vec!["/tmp/clip.mp4".to_string()]));
+        assert_eq!(
+            input.streaming_behavior,
+            Some(pa_types::daemon::StreamingBehavior::FollowUp)
+        );
+
+        let plain = prompt_input(None, Vec::new(), SubmitBehavior::Steer);
+        assert_eq!(plain.media_paths, None, "no paths named, no media field");
     }
 }

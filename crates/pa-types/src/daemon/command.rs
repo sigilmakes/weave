@@ -58,6 +58,8 @@ pub struct PromptInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_behavior: Option<StreamingBehavior>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_if_busy: Option<bool>,

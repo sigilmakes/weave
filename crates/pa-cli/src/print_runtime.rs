@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use pa_agent::types::Model as AgentModel;
+use pa_ai::types::ModelExt;
 use pa_core::session::discovery::{
     find_most_recent_session_for_cwd, resolve_session_path, ResolvedSession, SessionSelectorError,
 };
@@ -1488,12 +1489,38 @@ async fn run_prompts_and_emit(
     // Management results are visible but do not enter the live model context or history.
     let mut management_result: Option<String> = None;
     let mut surfaced_plugin_jobs = std::collections::HashSet::new();
-    // The `@file` image attachments ride the initial prompt only; the later CLI messages stay text.
-    'prompts: for (prompt, images) in options
-        .initial_message
+    // `@file` media expands here, after model resolution, from the model's live
+    // input modes. Refusals already travel as named text blocks.
+    let expanded_media = crate::file_processor::expand_media_paths(
+        &options.initial_media_paths,
+        model.supports_image_input(),
+        model.supports_audio_input(),
+        &crate::file_processor::CoreMediaExpander,
+    )
+    .await;
+    let first_prompt = crate::file_processor::initial_prompt_with_media(
+        options.initial_message.as_deref(),
+        &expanded_media.text,
+    );
+    let mut initial_images = options.initial_images.clone();
+    initial_images.extend(expanded_media.images);
+    // The `@file` image and audio attachments ride the initial prompt only; the
+    // later CLI messages stay text.
+    'prompts: for (prompt, images, audios) in first_prompt
         .iter()
-        .map(|prompt| (prompt, options.initial_images.clone()))
-        .chain(options.messages.iter().map(|prompt| (prompt, Vec::new())))
+        .map(|prompt| {
+            (
+                prompt,
+                initial_images.clone(),
+                expanded_media.audios.clone(),
+            )
+        })
+        .chain(
+            options
+                .messages
+                .iter()
+                .map(|prompt| (prompt, Vec::new(), Vec::new())),
+        )
     {
         management_result = None;
         let job_checkpoint = engine.plugin_job_checkpoint();
@@ -1560,9 +1587,10 @@ async fn run_prompts_and_emit(
             .await?;
         engine
             .session
-            .prompt_with_images(
+            .prompt_with_media(
                 &normalized,
                 images,
+                audios,
                 pa_core::session_engine::PromptOptions {
                     expand_prompt_templates: Some(false),
                     ..Default::default()
