@@ -57,7 +57,7 @@ pub fn run_prompt_command(args: &[String]) -> i32 {
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    match assemble_breakdown(&cwd, parsed.model.as_deref()) {
+    match assemble_breakdown(&cwd, parsed.model.as_deref(), &get_agent_dir()) {
         Ok((breakdown, errors)) => {
             for error in &errors {
                 eprintln!("Error: {error}");
@@ -79,9 +79,20 @@ pub fn run_prompt_command(args: &[String]) -> i32 {
 fn assemble_breakdown(
     cwd: &std::path::Path,
     model: Option<&str>,
+    agent_dir: &std::path::Path,
 ) -> anyhow::Result<(pa_core::prompts::SystemPromptBreakdown, Vec<String>)> {
-    let agent_dir = get_agent_dir();
-    let model_prompts = pa_core::prompts::model_prompts::load_model_prompts(model, &agent_dir);
+    let model_prompts = pa_core::prompts::model_prompts::load_model_prompts(model, agent_dir);
+    // Input modalities are catalog facts, not auth: resolve the selector so a
+    // vision model is described truthfully. Without a resolved model the dump
+    // makes no claim instead of guessing.
+    let resolved_model = model.and_then(|selector| {
+        let auth = pa_core::auth::AuthStorage::create(agent_dir);
+        let registry = pa_core::models::ModelRegistry::create_for_agent_dir(auth, agent_dir);
+        pa_core::models::find_exact_model_reference_match(selector, registry.get_all()).cloned()
+    });
+    let vision_capable = resolved_model
+        .as_ref()
+        .map(|model| model.input.contains(&pa_types::ai::ModelInput::Image));
     let settings = SettingsManager::create(cwd, &agent_dir);
     // MCP gating: auth-gated built-in integrations drop their skills; enabled persistent generic
     // servers add the prompt MCP guidance.
@@ -102,7 +113,7 @@ fn assemble_breakdown(
     let resources = load_resources(ResourceLoaderOptions {
         extra_builtin_skill_overrides: skill_overrides,
         system_prompt: None,
-        ..ResourceLoaderOptions::new(cwd.to_path_buf(), agent_dir.clone())
+        ..ResourceLoaderOptions::new(cwd.to_path_buf(), agent_dir)
     })?;
     let mut breakdown = pa_core::prompts::system_prompt::system_prompt_breakdown(
         &pa_core::prompts::BuildSystemPromptOptions {
@@ -123,7 +134,7 @@ fn assemble_breakdown(
             generic_mcp_servers: generic_servers,
             rlm_depth: Some(0),
             model_prompt_extras: model_prompts.extras.as_deref(),
-            vision_capable: Some(false),
+            vision_capable,
             append_system_prompt: Some(resources.append_system_prompt.join("\n\n")),
             ..Default::default()
         },
@@ -136,8 +147,9 @@ fn assemble_breakdown(
     let engine = runtime.block_on(pa_core::session_engine::engine::create_session(
         pa_core::session_engine::engine::SessionEngineConfig {
             cwd: cwd.to_path_buf(),
-            agent_dir,
+            agent_dir: agent_dir.to_path_buf(),
             model: Some(pa_agent::types::Model::unknown()),
+            model_info: resolved_model.clone(),
             stream_fn: Some(std::sync::Arc::new(|_, _, _| {
                 Box::pin(async { anyhow::bail!("prompt inspection cannot call a provider") })
             })),
@@ -151,6 +163,7 @@ fn assemble_breakdown(
         },
     ))?;
     let assembled = engine.assembled_system_prompt();
+
     // The inspection options above must describe the same base as the layer listing.
     anyhow::ensure!(
         assembled.starts_with(&breakdown.assembled),
@@ -265,7 +278,9 @@ mod tests {
     #[test]
     fn assembles_the_layered_prompt_for_a_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let (breakdown, errors) = assemble_breakdown(dir.path(), Some("mock/mock-1")).unwrap();
+        let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let (breakdown, errors) = assemble_breakdown(dir.path(), Some("mock/mock-1"), &agent).unwrap();
         assert!(errors.is_empty());
         assert!(breakdown.assembled.starts_with("# weave harness"));
         assert!(breakdown
@@ -287,5 +302,61 @@ mod tests {
                 segment.name
             );
         }
+    }
+
+    fn agent_dir_with_vision_model() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "fixture": {
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "apiKey": "none",
+                        "api": "openai-responses",
+                        "models": [
+                            {"id": "vision-model", "input": ["text", "image"]},
+                            {"id": "text-model", "input": ["text"]}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (dir, agent)
+    }
+
+    #[test]
+    fn a_resolved_vision_model_is_described_as_seeing_images() {
+        let (dir, agent) = agent_dir_with_vision_model();
+        let (vision, _) =
+            assemble_breakdown(dir.path(), Some("fixture/vision-model"), &agent).unwrap();
+        assert!(
+            vision.assembled.contains("this model can see images"),
+            "the dump must read the resolved model's image input"
+        );
+        assert!(
+            !vision
+                .assembled
+                .contains("Image input: this model cannot see images")
+        );
+
+        let (text, _) = assemble_breakdown(dir.path(), Some("fixture/text-model"), &agent).unwrap();
+        assert!(text.assembled.contains("this model cannot see images"));
+    }
+
+    #[test]
+    fn an_unresolved_model_makes_no_vision_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        let (breakdown, _) = assemble_breakdown(dir.path(), None, &agent).unwrap();
+        assert!(
+            !breakdown.assembled.contains("Image input:"),
+            "without a resolved model the dump must not guess a modality"
+        );
     }
 }
