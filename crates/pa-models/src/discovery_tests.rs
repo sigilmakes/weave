@@ -370,6 +370,95 @@ fn codex_routes_and_reported_capabilities_are_not_template_guesses() {
     assert!(rows.iter().find(|row| row.id == "hidden").unwrap().denied);
 }
 
+#[test]
+fn discovered_modality_arrays_report_audio_in_every_normalizer_that_maps_image() {
+    let shapes = [
+        (
+            CatalogFormat::OpenRouter,
+            json!({"data":[{"id":"audio-model","architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]}),
+        ),
+        (
+            CatalogFormat::Codex,
+            json!({"models":[{"slug":"audio-model","visibility":"list","input_modalities":["text","image","audio"]}]}),
+        ),
+        (
+            CatalogFormat::PrimeInference,
+            json!({"data":[{"id":"audio-model","specs":{"context_window":100_000,"max_output_tokens":4096,"supports_reasoning":false,"modalities":{"input":["text","image","audio"],"output":["text"]}}}]}),
+        ),
+        (
+            CatalogFormat::Ollama,
+            json!({"listedIds":["audio-model"],"deniedIds":[],"models":{"audio-model":{"capabilities":["tools","vision","audio"],"model_info":{"family.context_length":100_000}}}}),
+        ),
+    ];
+    for (format, payload) in shapes {
+        let rows: Vec<Metadata> =
+            serde_json::from_value(normalize(format, &payload, None).unwrap()).unwrap();
+        assert_eq!(
+            rows[0].input,
+            Some(vec![ModelInput::Text, ModelInput::Image, ModelInput::Audio]),
+            "{format:?}"
+        );
+    }
+    // A route that cannot accept text is never a chat input list, even when
+    // the wire array names the other modalities.
+    let rows = normalize_rows(
+        CatalogFormat::Codex,
+        &json!({"models":[{"slug":"speech-only","input_modalities":["audio"]}]}),
+    )
+    .unwrap();
+    assert_eq!(rows[0].input, None);
+}
+
+#[test]
+fn discovered_audio_survives_only_the_verified_provider_transports() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ProviderCatalog::new(Some(dir.path().into()));
+    let cases = [
+        (
+            CatalogFormat::Codex,
+            "openai-codex",
+            "openai-codex-responses",
+            true,
+            json!({"models":[{"slug":"audio-model","visibility":"list","input_modalities":["text","image","audio"]}]}),
+        ),
+        (
+            CatalogFormat::Codex,
+            "github-copilot",
+            "openai-responses",
+            false,
+            json!({"models":[{"slug":"audio-model","visibility":"list","input_modalities":["text","image","audio"]}]}),
+        ),
+        (
+            CatalogFormat::OpenRouter,
+            "openrouter",
+            "openai-completions",
+            false,
+            json!({"data":[{"id":"audio-model","architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]}),
+        ),
+        (
+            CatalogFormat::Ollama,
+            "ollama-cloud",
+            "openai-completions",
+            false,
+            json!({"listedIds":["audio-model"],"deniedIds":[],"models":{"audio-model":{"capabilities":["tools","vision","audio"],"model_info":{"family.context_length":100_000}}}}),
+        ),
+    ];
+    for (format, provider, api, keeps_audio, payload) in cases {
+        let mut src = source(format, None);
+        src.provider = provider.into();
+        let mut base = template(provider, "audio-model");
+        base.api = api.into();
+        seed_cache(&owner, &src, &payload);
+        let models = owner.resolve(&[src], &[base]).0;
+        let expected = if keeps_audio {
+            vec![ModelInput::Text, ModelInput::Image, ModelInput::Audio]
+        } else {
+            vec![ModelInput::Text, ModelInput::Image]
+        };
+        assert_eq!(models[0].input, expected, "{provider}/{api}");
+    }
+}
+
 #[tokio::test]
 async fn codex_catalog_ceiling_admits_every_current_and_future_gated_row() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

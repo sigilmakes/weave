@@ -29,6 +29,10 @@ pub struct PrimeInferenceEntry {
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     pub vision: Option<bool>,
+    /// The route declares audio input. The Prime Inference transport is
+    /// `openai-completions`, which rewrites audio parts into an omission
+    /// note, so a built model never projects this into `input`.
+    pub audio: Option<bool>,
     pub reasoning: Option<bool>,
     /// Request parameter names the live route declares; absent when the
     /// route reports none.
@@ -342,6 +346,7 @@ pub fn parse_prime_inference_model_catalog(
             entry.context_window = Some(context_window);
             entry.max_tokens = Some(max_tokens);
             entry.vision = Some(wire.specs.modalities.input.iter().any(|m| m == "image"));
+            entry.audio = Some(wire.specs.modalities.input.iter().any(|m| m == "audio"));
             entry.reasoning = wire.specs.supports_reasoning;
         }
         entries.push(entry);
@@ -484,6 +489,10 @@ pub fn build_prime_inference_models(
                 .or_else(|| template.map(|t| t.reasoning))
                 .unwrap_or_default(),
             thinking_level_map,
+            // Audio in the live modalities stays a catalog fact
+            // (`PrimeInferenceEntry::audio`): this transport is
+            // `openai-completions`, whose converter replaces audio blocks
+            // with an omission note, so the model must not claim it.
             input: if vision {
                 vec![ModelInput::Text, ModelInput::Image]
             } else {
@@ -646,6 +655,24 @@ mod tests {
         let built =
             build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
         assert_eq!(built.len(), 0, "entry without template and specs dropped");
+    }
+
+    #[test]
+    fn audio_modalities_parse_but_never_ride_the_completions_transport() {
+        let compiled = transports::prime_inference_offline_entries();
+        let mut value = payload(&["brand/audio-model"]);
+        value["data"][0]["specs"]["modalities"] =
+            json!({"input": ["text", "image", "audio"], "output": ["text"]});
+        let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
+        assert_eq!(entries[0].vision, Some(true));
+        assert_eq!(entries[0].audio, Some(true));
+        let built =
+            build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
+        assert_eq!(
+            built[0].input,
+            vec![ModelInput::Text, ModelInput::Image],
+            "openai-completions cannot carry audio input"
+        );
     }
 
     #[test]

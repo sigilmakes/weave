@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pa_types::ai::ModelInput;
 use pa_types::model_refresh::{
     ModelRefreshApplyReport, ModelRefreshReason as Reason, ModelRefreshSourceResult,
     ModelRefreshStatus as Status,
@@ -740,6 +741,87 @@ async fn provider_refresh_keeps_effective_bundled_models_beyond_compiled_templat
             "{provider} refresh removed trusted packaged model"
         );
     }
+}
+
+#[tokio::test]
+async fn openai_completions_discovery_never_reports_audio() {
+    let known = crate::transports::compiled_models()
+        .iter()
+        .find(|model| model.provider == "openrouter")
+        .unwrap()
+        .id
+        .clone();
+    let advertised = known.clone();
+    let server = Server::start(move |_| {
+        Response::json(json!({"data":[{
+            "id": advertised,
+            "architecture": {
+                "input_modalities": ["text", "image", "audio"],
+                "output_modalities": ["text"]
+            }
+        }]}))
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = server.catalog(dir.path());
+    let auth = credentials("openrouter", "fixture-key");
+    let reports = refresh(&catalog, true, &auth, Some(&only("openrouter"))).await;
+    assert_eq!(reports[0].status, Status::Updated);
+    let model = snapshot(&catalog, &auth)
+        .into_iter()
+        .find(|model| model.provider == "openrouter" && model.id == known)
+        .unwrap();
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(
+        model.input,
+        vec![ModelInput::Text, ModelInput::Image],
+        "the completions transport cannot carry an audio part"
+    );
+}
+
+#[tokio::test]
+async fn codex_discovery_reports_audio_over_the_codex_transport() {
+    let known = crate::transports::compiled_models()
+        .iter()
+        .find(|model| model.provider == "openai-codex")
+        .unwrap()
+        .id
+        .clone();
+    let listed = known.clone();
+    let server = Server::start(move |_| {
+        Response::json(json!({"models":[{
+            "slug": listed,
+            "visibility": "list",
+            "input_modalities": ["text", "image", "audio"]
+        }]}))
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = server.catalog(dir.path());
+    let mut auth = credentials("openai-codex", "fixture-key");
+    auth.sources[0].format = CatalogFormat::Codex;
+    auth.sources[0].url = format!("{}/codex/models", server.base);
+    let report = catalog
+        .refresh(
+            &auth,
+            &RefreshRequest {
+                policy: RefreshPolicy::Force,
+                sources: Some(only("openai-codex")),
+            },
+        )
+        .await;
+    assert_eq!(report.sources[0].status, Status::Updated);
+    let model = catalog
+        .snapshot(&auth)
+        .models
+        .into_iter()
+        .find(|model| model.provider == "openai-codex" && model.id == known)
+        .unwrap();
+    assert_eq!(model.api, "openai-codex-responses");
+    assert_eq!(
+        model.input,
+        vec![ModelInput::Text, ModelInput::Image, ModelInput::Audio]
+    );
 }
 
 #[tokio::test]

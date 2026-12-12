@@ -167,8 +167,13 @@ fn validate_entry(entry: &CatalogModelSchema) -> Result<(), String> {
     bounded(&entry.api, 1, 128)?;
     bounded(&entry.provider, 1, 128)?;
     bounded(&entry.base_url, 0, 2_048)?;
-    if entry.input.is_empty() || entry.input.len() > 2 {
+    if entry.input.is_empty() || entry.input.len() > 3 {
         return Err("Invalid model catalog entry".into());
+    }
+    for (index, mode) in entry.input.iter().enumerate() {
+        if entry.input[..index].contains(mode) {
+            return Err("Invalid model catalog entry".into());
+        }
     }
     for cost in [
         entry.cost.input,
@@ -279,6 +284,23 @@ mod tests {
         let parsed = parse_model_catalog(&payload, InvalidEntries::SkipInvalid).expect("kept rest");
         let ids: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["good"], "the headers-carrying entry drops");
+    }
+
+    #[test]
+    fn text_image_and_audio_are_the_model_inputs() {
+        let payload = catalog(vec![entry(&json!({
+            "input": ["text", "image", "audio"],
+        }))]);
+        let parsed =
+            parse_model_catalog(&payload, InvalidEntries::Reject).expect("three modalities");
+        assert_eq!(
+            parsed.models[0].input,
+            vec![ModelInput::Text, ModelInput::Image, ModelInput::Audio]
+        );
+        let payload = catalog(vec![entry(&json!({
+            "input": ["text", "image", "audio", "text"],
+        }))]);
+        assert!(parse_model_catalog(&payload, InvalidEntries::Reject).is_err());
     }
 
     #[test]

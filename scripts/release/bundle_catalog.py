@@ -97,7 +97,7 @@ def validate_bundled_model_catalog(path: Path, allow_small_fixture: bool = False
     The per-entry checks mirror the runtime's strict parse_model_catalog
     (schemaVersion 1, Reject): a malformed entry makes the runtime drop the
     WHOLE asset (fail-closed), so the packaging gate enforces the same shape
-    here — required bounded strings, boolean reasoning, 1-2 model inputs,
+    here — required bounded strings, boolean reasoning, 1-3 unique model inputs,
     finite bounded costs, bounded contextWindow/maxTokens, and unique
     (provider, id) pairs. The transport-tuple minimum stays the build gate.
     """
@@ -132,10 +132,11 @@ def validate_bundled_model_catalog(path: Path, allow_small_fixture: bool = False
         if not isinstance(model.get("reasoning"), bool):
             fail(f"Invalid bundled {entry}: reasoning must be a boolean")
         inputs = model.get("input")
-        if not isinstance(inputs, list) or not 1 <= len(inputs) <= 2 \
-                or not all(isinstance(item, str) and item in ("text", "image")
-                           for item in inputs):
-            fail(f"Invalid bundled {entry}: input must be 1-2 of text/image")
+        if not isinstance(inputs, list) or not 1 <= len(inputs) <= 3 \
+                or not all(isinstance(item, str) and item in ("text", "image", "audio")
+                           for item in inputs) \
+                or len(set(inputs)) != len(inputs):
+            fail(f"Invalid bundled {entry}: input must be 1-3 unique of text/image/audio")
         cost = model.get("cost")
         if not isinstance(cost, dict):
             fail(f"Invalid bundled {entry}: cost must be an object")
