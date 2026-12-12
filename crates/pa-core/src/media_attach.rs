@@ -146,9 +146,7 @@ fn select_media_python(
 /// reports the real error without paying for a kernel warm-up.
 #[must_use]
 pub fn requires_kernel(path: &Path) -> bool {
-    read_prefix(path, 64)
-        .ok()
-        .is_some_and(|prefix| matches!(sniff_media(&prefix), MediaKind::Video))
+    read_prefix(path, 64).is_ok_and(|prefix| matches!(sniff_media(&prefix), MediaKind::Video))
 }
 
 /// Expand one media path into prompt content.
