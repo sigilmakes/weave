@@ -220,10 +220,22 @@ pub fn convert_responses_messages(
                                 "detail": "auto",
                                 "image_url": format!("data:{mime_type};base64,{data}"),
                             }),
-                            crate::types::UserBlockPayload::Audio { data, mime_type } => json!({
-                                "type": "input_audio",
-                                "audio_url": format!("data:{mime_type};base64,{data}"),
-                            }),
+                            crate::types::UserBlockPayload::Audio { data, mime_type } => {
+                                if model.supports_audio_user_content() {
+                                    json!({
+                                        "type": "input_audio",
+                                        "audio_url": format!("data:{mime_type};base64,{data}"),
+                                    })
+                                } else {
+                                    json!({
+                                        "type": "input_text",
+                                        "text": format!(
+                                            "[audio omitted: {} cannot carry audio input]",
+                                            model.api
+                                        ),
+                                    })
+                                }
+                            }
                             crate::types::UserBlockPayload::Opaque(json) => json!({
                                 "type": "input_text",
                                 "text": sanitize_surrogates(&json),
@@ -1015,6 +1027,184 @@ mod tests {
         assert_eq!(
             function_output(&items),
             json!("[audio omitted: openai-codex-responses cannot carry audio in a tool result]")
+        );
+    }
+
+    fn image_block(data: &str, mime_type: &str) -> UserOrToolContent {
+        UserOrToolContent::Image(crate::types::ImageContent {
+            data: data.into(),
+            mime_type: mime_type.into(),
+            rest: Map::default(),
+        })
+    }
+
+    fn blocks_user(blocks: Vec<UserOrToolContent>) -> Message {
+        Message::User(UserMessage {
+            content: UserMessageContent::Blocks(blocks),
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    /// A user message keeps its own block order: text, image, then audio.
+    #[test]
+    fn user_text_image_and_audio_keep_block_order() {
+        let model = audio_model("openai-responses", "openai");
+        let items = convert(
+            &model,
+            vec![blocks_user(vec![
+                UserOrToolContent::Text(TextContent {
+                    text: "describe".into(),
+                    text_signature: None,
+                    rest: Map::default(),
+                }),
+                image_block("iVBORw0KGgo=", "image/png"),
+                audio_block("UklGRg==", "audio/wav"),
+            ])],
+        );
+        assert_eq!(
+            items,
+            vec![json!({
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "describe" },
+                    {
+                        "type": "input_image",
+                        "detail": "auto",
+                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    },
+                    {
+                        "type": "input_audio",
+                        "audio_url": "data:audio/wav;base64,UklGRg==",
+                    },
+                ],
+            })]
+        );
+    }
+
+    /// A model without audio input cannot receive the part: the block becomes explicit omitted
+    /// text in place, keeping the surrounding text order.
+    #[test]
+    fn user_audio_without_audio_input_becomes_omitted_text() {
+        let mut model = audio_model("openai-responses", "openai");
+        model.input = vec![crate::types::ModelInput::Text];
+        let items = convert(
+            &model,
+            vec![blocks_user(vec![
+                result_text("listen"),
+                audio_block("UklGRg==", "audio/wav"),
+            ])],
+        );
+        assert_eq!(
+            items,
+            vec![json!({
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "listen" },
+                    {
+                        "type": "input_text",
+                        "text": "[audio omitted: openai-responses cannot carry audio input]",
+                    },
+                ],
+            })]
+        );
+    }
+
+    /// Images are downgraded to a placeholder for text-only models instead of reaching the wire
+    /// as an image part the model rejects.
+    #[test]
+    fn user_image_without_image_input_becomes_placeholder() {
+        let mut model = audio_model("openai-responses", "openai");
+        model.input = vec![crate::types::ModelInput::Text];
+        let items = convert(
+            &model,
+            vec![blocks_user(vec![image_block("iVBORw0KGgo=", "image/png")])],
+        );
+        assert_eq!(
+            items,
+            vec![json!({
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "(image omitted: model does not support images)",
+                }],
+            })]
+        );
+    }
+
+    /// The tool-output content array is canonicalized to text, then images, then audio, whatever
+    /// order the blocks arrived in.
+    #[test]
+    fn tool_output_orders_text_images_and_audio() {
+        let model = audio_model("openai-codex-responses", "openai-codex");
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
+                media_tool_result(
+                    "call_audio",
+                    vec![
+                        audio_block("UklGRg==", "audio/wav"),
+                        image_block("iVBORw0KGgo=", "image/png"),
+                        result_text("transcript"),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(
+            function_output(&items),
+            json!([
+                { "type": "input_text", "text": "transcript" },
+                {
+                    "type": "input_image",
+                    "detail": "auto",
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": { "data": "UklGRg==", "format": "wav" },
+                },
+            ])
+        );
+    }
+
+    /// A fresh portable window converts media through the same shapes as a full conversation.
+    #[test]
+    fn fresh_window_scope_keeps_user_media() {
+        let model = audio_model("openai-codex-responses", "openai-codex");
+        let items = convert_responses_messages(
+            &model,
+            &Context {
+                system_prompt: None,
+                messages: vec![blocks_user(vec![
+                    image_block("iVBORw0KGgo=", "image/png"),
+                    audio_block("UklGRg==", "audio/wav"),
+                ])],
+                tools: None,
+            },
+            &OPENAI_TOOL_CALL_PROVIDERS,
+            ConvertResponsesMessagesOptions {
+                include_system_prompt: false,
+                scope: ResponsesMessageScope::FreshWindow,
+            },
+        );
+        assert_eq!(
+            items,
+            vec![json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "detail": "auto",
+                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    },
+                    {
+                        "type": "input_audio",
+                        "audio_url": "data:audio/wav;base64,UklGRg==",
+                    },
+                ],
+            })]
         );
     }
 }

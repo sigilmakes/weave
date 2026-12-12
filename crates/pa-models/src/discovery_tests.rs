@@ -435,6 +435,22 @@ fn discovered_audio_survives_only_the_verified_provider_transports() {
             false,
             json!({"data":[{"id":"audio-model","architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]}),
         ),
+        // Google's own catalog rows do not report modalities, but a source that does and routes
+        // to the Google transports keeps audio: `google_shared` encodes it as `inlineData`.
+        (
+            CatalogFormat::OpenRouter,
+            "google",
+            "google-generative-ai",
+            true,
+            json!({"data":[{"id":"audio-model","architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]}),
+        ),
+        (
+            CatalogFormat::OpenRouter,
+            "google-vertex",
+            "google-vertex",
+            true,
+            json!({"data":[{"id":"audio-model","architecture":{"input_modalities":["text","image","audio"],"output_modalities":["text"]}}]}),
+        ),
         (
             CatalogFormat::Ollama,
             "ollama-cloud",
