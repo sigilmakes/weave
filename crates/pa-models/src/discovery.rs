@@ -883,11 +883,17 @@ fn carried_input(input: &[ModelInput], provider: &str, api: &str) -> Vec<ModelIn
 
 /// The verified provider/transport pairs whose converters send audio parts.
 /// The API id alone is not evidence: gateways reuse `openai-responses` and
-/// `openai-codex-responses` without carrying audio.
+/// `openai-codex-responses` without carrying audio. Google's `generateContent`
+/// accepts inline audio input and `google_shared` encodes it as `inlineData`,
+/// so both Google transports advertise the modality when a catalog reports it.
+/// Azure and gateway ids stay out: they have no distinct verified shape here.
 fn carries_audio(provider: &str, api: &str) -> bool {
     matches!(
         (provider, api),
-        ("openai", "openai-responses") | ("openai-codex", "openai-codex-responses")
+        ("openai", "openai-responses")
+            | ("openai-codex", "openai-codex-responses")
+            | ("google", "google-generative-ai")
+            | ("google-vertex", "google-vertex")
     )
 }
 

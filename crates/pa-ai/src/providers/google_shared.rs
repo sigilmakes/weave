@@ -204,13 +204,29 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                             crate::types::UserBlockPayload::Text(text) => {
                                 json!({ "text": sanitize_surrogates(text) })
                             }
-                            crate::types::UserBlockPayload::Image { data, mime_type }
-                            | crate::types::UserBlockPayload::Audio { data, mime_type } => json!({
+                            crate::types::UserBlockPayload::Image { data, mime_type } => json!({
                                 "inlineData": {
                                     "mimeType": mime_type,
                                     "data": data,
                                 },
                             }),
+                            crate::types::UserBlockPayload::Audio { data, mime_type } => {
+                                if model.supports_audio_user_content() {
+                                    json!({
+                                        "inlineData": {
+                                            "mimeType": mime_type,
+                                            "data": data,
+                                        },
+                                    })
+                                } else {
+                                    json!({
+                                        "text": format!(
+                                            "[audio omitted: {} cannot carry audio input]",
+                                            model.api
+                                        ),
+                                    })
+                                }
+                            }
                             crate::types::UserBlockPayload::Opaque(json) => {
                                 json!({ "text": sanitize_surrogates(&json) })
                             }
@@ -369,6 +385,15 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                     "functionResponse": Value::Object(function_response),
                 });
 
+                // Gemini < 3 `functionResponse` cannot carry parts, so a tool image rides a
+                // following user turn. It must include the inline data: a caption alone would drop
+                // the pixels the model accepts.
+                let separate_image_turn = || {
+                    let mut parts = vec![json!({ "text": "Tool result image:" })];
+                    parts.extend(image_content.iter().cloned());
+                    json!({ "role": "user", "parts": parts })
+                };
+
                 // Cloud Code Assist requires all function responses in a single user turn: merge
                 // into the previous one when possible.
                 if let Some(last) = contents.last_mut() {
@@ -388,10 +413,7 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                             .push(function_response_part);
                         // For Gemini < 3, images go in a separate user turn.
                         if has_images && !model_supports_multimodal_function_response {
-                            contents.push(json!({
-                                "role": "user",
-                                "parts": [{"text": "Tool result image:"}],
-                            }));
+                            contents.push(separate_image_turn());
                         }
                         continue;
                     }
@@ -403,10 +425,7 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
 
                 // For Gemini < 3, add images in a separate user message.
                 if has_images && !model_supports_multimodal_function_response {
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [{"text": "Tool result image:"}],
-                    }));
+                    contents.push(separate_image_turn());
                 }
             }
         }
@@ -761,6 +780,265 @@ mod tests {
                 }],
             })),
             "the tool result reports the omitted audio: {contents:?}"
+        );
+    }
+
+    fn image_block(data: &str, mime_type: &str) -> UserOrToolContent {
+        UserOrToolContent::Image(crate::types::ImageContent {
+            data: data.into(),
+            mime_type: mime_type.into(),
+            rest: Map::default(),
+        })
+    }
+
+    fn text_block(text: &str) -> UserOrToolContent {
+        UserOrToolContent::Text(crate::types::TextContent {
+            text: text.into(),
+            text_signature: None,
+            rest: Map::default(),
+        })
+    }
+
+    fn user_blocks(blocks: Vec<UserOrToolContent>) -> crate::types::Message {
+        crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Blocks(blocks),
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    fn context(messages: Vec<crate::types::Message>) -> Context {
+        Context {
+            system_prompt: None,
+            messages,
+            tools: None,
+        }
+    }
+
+    fn tool_call_turn(model: &Model) -> crate::types::Message {
+        crate::types::Message::Assistant(crate::types::AssistantMessage {
+            content: vec![AssistantContent::ToolCall(crate::types::ToolCall {
+                id: "call_media".into(),
+                name: "read_media".into(),
+                arguments: Map::default(),
+                thought_signature: None,
+                rest: Map::default(),
+            })],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    fn tool_result_turn(content: Vec<UserOrToolContent>) -> crate::types::Message {
+        crate::types::Message::ToolResult(crate::types::ToolResultMessage {
+            tool_call_id: "call_media".into(),
+            tool_name: "read_media".into(),
+            content,
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    /// A user message keeps its block order: text, image, then audio, all as `inlineData` for the
+    /// binary parts.
+    #[test]
+    fn user_text_image_and_audio_keep_block_order() {
+        let contents = convert_messages(
+            &google_model(),
+            &context(vec![user_blocks(vec![
+                text_block("describe"),
+                image_block("iVBORw0KGgo=", "image/png"),
+                UserOrToolContent::Audio(crate::types::AudioContent {
+                    data: "UklGRg==".into(),
+                    mime_type: "audio/wav".into(),
+                    rest: Map::default(),
+                }),
+            ])]),
+        );
+        assert_eq!(
+            contents,
+            vec![json!({
+                "role": "user",
+                "parts": [
+                    { "text": "describe" },
+                    { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } },
+                    { "inlineData": { "mimeType": "audio/wav", "data": "UklGRg==" } },
+                ],
+            })]
+        );
+    }
+
+    /// Without the audio modality the block is reported in place as omitted text instead of
+    /// sending `inlineData` the model rejects.
+    #[test]
+    fn user_audio_without_audio_input_becomes_omitted_text() {
+        let mut model = google_model();
+        model.input = vec![
+            crate::types::ModelInput::Text,
+            crate::types::ModelInput::Image,
+        ];
+        let contents = convert_messages(
+            &model,
+            &context(vec![user_blocks(vec![
+                text_block("listen"),
+                UserOrToolContent::Audio(crate::types::AudioContent {
+                    data: "UklGRg==".into(),
+                    mime_type: "audio/wav".into(),
+                    rest: Map::default(),
+                }),
+            ])]),
+        );
+        assert_eq!(
+            contents,
+            vec![json!({
+                "role": "user",
+                "parts": [
+                    { "text": "listen" },
+                    { "text": "[audio omitted: google-generative-ai cannot carry audio input]" },
+                ],
+            })]
+        );
+    }
+
+    /// Text-only models get the shared image placeholder rather than an `inlineData` part.
+    #[test]
+    fn user_image_without_image_input_becomes_placeholder() {
+        let mut model = google_model();
+        model.input = vec![crate::types::ModelInput::Text];
+        let contents = convert_messages(
+            &model,
+            &context(vec![user_blocks(vec![image_block(
+                "iVBORw0KGgo=",
+                "image/png",
+            )])]),
+        );
+        assert_eq!(
+            contents,
+            vec![json!({
+                "role": "user",
+                "parts": [{ "text": "(image omitted: model does not support images)" }],
+            })]
+        );
+    }
+
+    /// Gemini 3 accepts multimodal `functionResponse.parts`: the tool image rides inside the
+    /// response object.
+    #[test]
+    fn tool_result_image_gemini3_rides_function_response_parts() {
+        let mut model = google_model();
+        model.id = "gemini-3-pro-preview".into();
+        let contents = convert_messages(
+            &model,
+            &context(vec![
+                tool_call_turn(&model),
+                tool_result_turn(vec![image_block("iVBORw0KGgo=", "image/png")]),
+            ]),
+        );
+        assert_eq!(
+            contents.last(),
+            Some(&json!({
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "read_media",
+                        "response": { "output": "(see attached image)" },
+                        "parts": [{
+                            "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+                        }],
+                    },
+                }],
+            })),
+            "the tool image stays in functionResponse.parts: {contents:?}"
+        );
+    }
+
+    /// Gemini < 3 cannot put parts on `functionResponse`, so the tool image rides a following
+    /// user turn. The inline data must be there: a caption alone would silently drop the pixels.
+    #[test]
+    fn tool_result_image_pre_gemini3_rides_a_separate_user_turn() {
+        let model = google_model();
+        let contents = convert_messages(
+            &model,
+            &context(vec![
+                tool_call_turn(&model),
+                tool_result_turn(vec![
+                    text_block("here"),
+                    image_block("iVBORw0KGgo=", "image/png"),
+                ]),
+            ]),
+        );
+        assert_eq!(
+            contents,
+            vec![
+                json!({
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": { "name": "read_media", "args": {} },
+                    }],
+                }),
+                json!({
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": "read_media",
+                            "response": { "output": "here" },
+                        },
+                    }],
+                }),
+                json!({
+                    "role": "user",
+                    "parts": [
+                        { "text": "Tool result image:" },
+                        {
+                            "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+                        },
+                    ],
+                }),
+            ]
+        );
+    }
+
+    /// A text-only model never receives the image part; the shared placeholder text reports it.
+    #[test]
+    fn tool_result_image_without_image_input_becomes_placeholder_text() {
+        let mut model = google_model();
+        model.input = vec![crate::types::ModelInput::Text];
+        let contents = convert_messages(
+            &model,
+            &context(vec![
+                tool_call_turn(&model),
+                tool_result_turn(vec![
+                    text_block("here"),
+                    image_block("iVBORw0KGgo=", "image/png"),
+                ]),
+            ]),
+        );
+        assert_eq!(
+            contents.last(),
+            Some(&json!({
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "read_media",
+                        "response": {
+                            "output": "here\n(tool image omitted: model does not support images)",
+                        },
+                    },
+                }],
+            })),
+            "the unsupported tool image is reported: {contents:?}"
         );
     }
 }
