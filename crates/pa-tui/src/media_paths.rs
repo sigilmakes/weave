@@ -25,11 +25,12 @@ pub fn collect_media_paths(text: &str, cwd: &Path) -> Vec<MediaPath> {
     parse_tokens(text)
         .into_iter()
         .filter(|raw| {
-            let resolved = resolve_path(raw, cwd);
-            resolved.exists()
-                || raw.contains('/')
-                || raw.starts_with("~/")
-                || has_media_extension(raw)
+            if has_media_extension(raw) {
+                return true;
+            }
+            // A bare path with no extension may still be a media file; a named
+            // non-media file (for example `@notes.md`) stays ordinary text.
+            std::path::Path::new(raw).extension().is_none() && resolve_path(raw, cwd).exists()
         })
         .map(|raw| {
             let resolved = resolve_path(&raw, cwd);
@@ -240,6 +241,8 @@ mod tests {
         assert_eq!(collect_media_paths("just @ here", &dir), Vec::new());
         assert_eq!(collect_media_paths("@@clip.wav", &dir), Vec::new());
         assert_eq!(collect_media_paths("ping @here", &dir), Vec::new());
+        std::fs::write(dir.join("notes.md"), "text").unwrap();
+        assert_eq!(collect_media_paths("read @notes.md", &dir), Vec::new());
     }
 
     #[test]
