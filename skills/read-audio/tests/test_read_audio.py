@@ -18,7 +18,7 @@ import pytest
 _SKILLS_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_SKILLS_ROOT / "read-audio" / "src"))
 
-from read_audio import decode_audio_range, probe_audio, run  # noqa: E402
+from read_audio import AudioInfo, decode_audio_range, probe_audio, run  # noqa: E402
 
 _DISPLAY_MIME = "application/vnd.prime-agent.attachment+json"
 
@@ -70,7 +70,7 @@ def _write_mp3(path: Path, *, seconds: float = 1.0, rate: int = 8_000):
     try:
         with av.open(str(path), mode="w", format="mp3") as container:
             stream = container.add_stream("libmp3lame", rate=rate)
-            stream.cctx.layout = "mono"
+            stream.codec_context.layout = "mono"
             for base in range(0, sample_count, 1024):
                 count = min(1024, sample_count - base)
                 samples = b"".join(
@@ -95,9 +95,9 @@ def _write_video_only(path: Path):
     try:
         with av.open(str(path), mode="w", format="mp4") as container:
             stream = container.add_stream("mpeg4", rate=1)
-            stream.cctx.width = 16
-            stream.cctx.height = 16
-            stream.cctx.pix_fmt = "yuv420p"
+            stream.codec_context.width = 16
+            stream.codec_context.height = 16
+            stream.codec_context.pix_fmt = "yuv420p"
             frame = av.VideoFrame(16, 16, "yuv420p")
             for packet in stream.encode(frame):
                 container.mux(packet)
@@ -110,6 +110,21 @@ def _write_video_only(path: Path):
 def _decode_wav(data: bytes):
     with wave.open(io.BytesIO(data)) as wav:
         return wav.getparams(), wav.readframes(wav.getnframes())
+
+
+def test_probe_reads_the_public_codec_context_on_a_synthetic_wav(tmp_path):
+    path = tmp_path / "probe.wav"
+    _write_wav(path, seconds=0.5, rate=8_000)
+
+    info = probe_audio(str(path))
+
+    assert info == AudioInfo(
+        duration_seconds=0.5,
+        sample_rate=8_000,
+        channels=1,
+        codec_name="pcm_s16le",
+        has_audio=True,
+    )
 
 
 def test_probe_and_decode_wav_roundtrip(tmp_path):
