@@ -972,9 +972,15 @@ fn core_layer_documents_every_runtime_field() {
         let source = read_workspace_file(relative);
         let fields = python_dataclass_fields(&source, class);
         assert!(!fields.is_empty(), "{relative} has no dataclass {class}");
+        let documented = documented_dataclass_fields(class);
+        assert!(
+            !documented.is_empty(),
+            "the core layer lists no field line for {class}; every documented dataclass \
+             needs a `- `Class`:` line the guard can read"
+        );
         for field in fields {
             assert!(
-                CORE_LAYER.contains(&field),
+                documented.contains(&field),
                 "the core layer documents no {class}.{field}; keep the handle, roster, \
                  and result field lists whole when the runtime gains a field"
             );
@@ -984,7 +990,8 @@ fn core_layer_documents_every_runtime_field() {
 
 /// The field names the core layer lists on one `- Class: ...` line, in
 /// order. Segments are semicolon-separated and each starts with a backticked
-/// `name: type`; a prose gloss after the type is not a field.
+/// field name, optionally followed by its type; a prose gloss after that is
+/// not a field.
 fn documented_dataclass_fields(class: &str) -> Vec<String> {
     let prefix = format!("- `{class}`:");
     let Some(line) = CORE_LAYER.lines().find(|line| line.starts_with(&prefix)) else {
@@ -1015,14 +1022,16 @@ fn documented_dataclass_fields(class: &str) -> Vec<String> {
 fn core_layer_documents_no_stale_runtime_fields() {
     for (class, relative) in DOCUMENTED_DATACLASSES {
         let documented = documented_dataclass_fields(class);
-        if documented.is_empty() {
-            continue;
-        }
+        assert!(
+            !documented.is_empty(),
+            "the core layer lists no field line for {class}; a guard that skips the \
+             class would hide a stale field list"
+        );
         let source = read_workspace_file(relative);
         let fields = python_dataclass_fields(&source, class);
-        for field in documented {
+        for field in &documented {
             assert!(
-                fields.contains(&field),
+                fields.contains(field),
                 "the core layer documents {class}.{field}, but {relative} has no such \
                  field; a stale field list must shrink with the runtime class"
             );
