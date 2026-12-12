@@ -328,3 +328,264 @@ pub(crate) fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
         other => Err(format!("Unhandled stop reason: {other}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        AudioContent, ImageContent, ModelInput, TextContent, ToolResultMessage, UserMessage,
+        UserMessageContent, UserOrToolContent,
+    };
+
+    fn anthropic_model(input: Vec<ModelInput>) -> Model {
+        Model {
+            id: "claude-sonnet-4-5".into(),
+            name: "Claude Sonnet 4.5".into(),
+            api: crate::providers::anthropic::API_ANTHROPIC_MESSAGES.into(),
+            provider: "anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input,
+            cost: crate::types::zero_model_cost(),
+            context_window: 200_000,
+            max_tokens: 8192,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    fn vision_model() -> Model {
+        anthropic_model(vec![ModelInput::Text, ModelInput::Image])
+    }
+
+    fn text_only_model() -> Model {
+        anthropic_model(vec![ModelInput::Text])
+    }
+
+    fn params(messages: Vec<Message>, model: &Model) -> Vec<Value> {
+        convert_messages(
+            &Context {
+                system_prompt: None,
+                messages,
+                tools: None,
+            },
+            model,
+            /*is_oauth_token*/ false,
+            None,
+        )
+    }
+
+    fn text_block(text: &str) -> UserOrToolContent {
+        UserOrToolContent::Text(TextContent {
+            text: text.into(),
+            text_signature: None,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn image_block() -> UserOrToolContent {
+        UserOrToolContent::Image(ImageContent {
+            data: "QUJD".into(),
+            mime_type: "image/png".into(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn audio_block() -> UserOrToolContent {
+        UserOrToolContent::Audio(AudioContent {
+            data: "UklGRg==".into(),
+            mime_type: "audio/wav".into(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn user_blocks(blocks: Vec<UserOrToolContent>) -> Message {
+        Message::User(UserMessage {
+            content: UserMessageContent::Blocks(blocks),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn read_audio_call() -> Message {
+        Message::Assistant(crate::types::AssistantMessage {
+            content: vec![AssistantContent::ToolCall(crate::types::ToolCall {
+                id: "toolu_audio".into(),
+                name: "read_audio".into(),
+                arguments: serde_json::Map::default(),
+                thought_signature: None,
+                rest: serde_json::Map::default(),
+            })],
+            api: crate::providers::anthropic::API_ANTHROPIC_MESSAGES.into(),
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-5".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn tool_result(content: Vec<UserOrToolContent>, is_error: bool) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "toolu_audio".into(),
+            tool_name: "read_audio".into(),
+            content,
+            details: None,
+            is_error,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    /// User blocks keep their own order: the audio block becomes an explicit omission note in
+    /// place, and the image rides its own `image` block.
+    #[test]
+    fn user_blocks_keep_text_image_audio_order() {
+        assert_eq!(
+            params(
+                vec![user_blocks(vec![
+                    text_block("frame one"),
+                    image_block(),
+                    audio_block(),
+                    text_block("frame two"),
+                ])],
+                &vision_model(),
+            ),
+            vec![json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "frame one" },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "QUJD",
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "[audio omitted: anthropic-messages cannot carry audio input]",
+                    },
+                    { "type": "text", "text": "frame two" },
+                ],
+            })]
+        );
+    }
+
+    /// A tool result has no audio block: its content stays a text string that carries the
+    /// omission after the result's own text.
+    #[test]
+    fn tool_result_audio_is_reported_as_omitted() {
+        assert_eq!(
+            params(
+                vec![
+                    read_audio_call(),
+                    tool_result(vec![text_block("transcript"), audio_block()], false),
+                ],
+                &vision_model(),
+            ),
+            vec![
+                json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_audio",
+                        "name": "read_audio",
+                        "input": {},
+                    }],
+                }),
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_audio",
+                        "content": "transcript\n[audio omitted: anthropic-messages cannot carry \
+                                    audio input]",
+                        "is_error": false,
+                    }],
+                }),
+            ]
+        );
+    }
+
+    /// Audio-only tool output still reaches the model as the omission note.
+    #[test]
+    fn tool_result_with_only_audio_reports_the_omission() {
+        let params = params(
+            vec![read_audio_call(), tool_result(vec![audio_block()], false)],
+            &vision_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["content"],
+            json!("[audio omitted: anthropic-messages cannot carry audio input]")
+        );
+    }
+
+    /// A tool result image becomes an image block, with a text block ahead of it because the
+    /// model needs something to read alongside it.
+    #[test]
+    fn tool_result_image_is_carried() {
+        let params = params(
+            vec![read_audio_call(), tool_result(vec![image_block()], false)],
+            &vision_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["content"],
+            json!([
+                { "type": "text", "text": "(see attached image)" },
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "QUJD",
+                    },
+                },
+            ])
+        );
+    }
+
+    /// A model without image input never receives the bytes, and the shared transform says so
+    /// instead of letting the image vanish.
+    #[test]
+    fn tool_result_image_is_annotated_for_a_text_only_model() {
+        let params = params(
+            vec![read_audio_call(), tool_result(vec![image_block()], false)],
+            &text_only_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["content"],
+            json!("(tool image omitted: model does not support images)")
+        );
+    }
+
+    /// A user turn made only of media has no text of its own; the image block still goes out.
+    #[test]
+    fn user_turn_of_media_only_keeps_the_image() {
+        let params = params(vec![user_blocks(vec![image_block()])], &vision_model());
+        assert_eq!(
+            params,
+            vec![json!({
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "QUJD",
+                    },
+                }],
+            })]
+        );
+    }
+}

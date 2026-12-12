@@ -433,3 +433,240 @@ mod supports_always_on_adaptive_thinking_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use crate::types::{
+        AudioContent, ImageContent, ModelInput, TextContent, ToolResultMessage, UserMessage,
+        UserMessageContent, UserOrToolContent,
+    };
+
+    fn bedrock_model(input: Vec<ModelInput>) -> Model {
+        Model {
+            id: "us.anthropic.claude-sonnet-4-5-20250929-v1:0".into(),
+            name: "Claude Sonnet 4.5".into(),
+            api: crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM.into(),
+            provider: "amazon-bedrock".into(),
+            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input,
+            cost: crate::types::zero_model_cost(),
+            context_window: 200_000,
+            max_tokens: 8192,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    fn vision_model() -> Model {
+        bedrock_model(vec![ModelInput::Text, ModelInput::Image])
+    }
+
+    fn text_only_model() -> Model {
+        bedrock_model(vec![ModelInput::Text])
+    }
+
+    fn params(messages: Vec<Message>, model: &Model) -> Vec<Value> {
+        convert_messages(
+            &Context {
+                system_prompt: None,
+                messages,
+                tools: None,
+            },
+            model,
+            CacheRetention::None,
+        )
+    }
+
+    fn text_block(text: &str) -> UserOrToolContent {
+        UserOrToolContent::Text(TextContent {
+            text: text.into(),
+            text_signature: None,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn image_block() -> UserOrToolContent {
+        UserOrToolContent::Image(ImageContent {
+            data: "QUJD".into(),
+            mime_type: "image/png".into(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn audio_block() -> UserOrToolContent {
+        UserOrToolContent::Audio(AudioContent {
+            data: "UklGRg==".into(),
+            mime_type: "audio/wav".into(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn user_blocks(blocks: Vec<UserOrToolContent>) -> Message {
+        Message::User(UserMessage {
+            content: UserMessageContent::Blocks(blocks),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn read_audio_call() -> Message {
+        Message::Assistant(crate::types::AssistantMessage {
+            content: vec![AssistantContent::ToolCall(crate::types::ToolCall {
+                id: "toolu_audio".into(),
+                name: "read_audio".into(),
+                arguments: serde_json::Map::default(),
+                thought_signature: None,
+                rest: serde_json::Map::default(),
+            })],
+            api: crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM.into(),
+            provider: "amazon-bedrock".into(),
+            model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage::default(),
+            stop_reason: crate::types::StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn tool_result(content: Vec<UserOrToolContent>, is_error: bool) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "toolu_audio".into(),
+            tool_name: "read_audio".into(),
+            content,
+            details: None,
+            is_error,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    /// User blocks keep their own order: the audio block becomes an explicit omission note in
+    /// place, and the image rides the Converse `image` block.
+    #[test]
+    fn user_blocks_keep_text_image_audio_order() {
+        assert_eq!(
+            params(
+                vec![user_blocks(vec![
+                    text_block("frame one"),
+                    image_block(),
+                    audio_block(),
+                    text_block("frame two"),
+                ])],
+                &vision_model(),
+            ),
+            vec![json!({
+                "role": "user",
+                "content": [
+                    { "text": "frame one" },
+                    {
+                        "image": {
+                            "format": "png",
+                            "source": { "bytes": "QUJD" },
+                        },
+                    },
+                    { "text": "[audio omitted: bedrock cannot carry audio input]" },
+                    { "text": "frame two" },
+                ],
+            })]
+        );
+    }
+
+    /// A Converse tool result carries text and image blocks only: the audio block is reported
+    /// after the result's own text instead of disappearing.
+    #[test]
+    fn tool_result_audio_is_reported_as_omitted() {
+        assert_eq!(
+            params(
+                vec![
+                    read_audio_call(),
+                    tool_result(vec![text_block("transcript"), audio_block()], false),
+                ],
+                &vision_model(),
+            ),
+            vec![
+                json!({
+                    "role": "assistant",
+                    "content": [{
+                        "toolUse": {
+                            "toolUseId": "toolu_audio",
+                            "name": "read_audio",
+                            "input": {},
+                        },
+                    }],
+                }),
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "toolResult": {
+                            "toolUseId": "toolu_audio",
+                            "content": [
+                                { "text": "transcript" },
+                                { "text": "[audio omitted: bedrock cannot carry audio input]" },
+                            ],
+                            "status": "success",
+                        },
+                    }],
+                }),
+            ]
+        );
+    }
+
+    /// Audio-only tool output still reaches the model as the omission note.
+    #[test]
+    fn tool_result_with_only_audio_reports_the_omission() {
+        let params = params(
+            vec![read_audio_call(), tool_result(vec![audio_block()], false)],
+            &vision_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["toolResult"]["content"],
+            json!([{ "text": "[audio omitted: bedrock cannot carry audio input]" }])
+        );
+    }
+
+    /// Tool result images are carried as Converse image blocks.
+    #[test]
+    fn tool_result_image_is_carried() {
+        let params = params(
+            vec![read_audio_call(), tool_result(vec![image_block()], true)],
+            &vision_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["toolResult"],
+            json!({
+                "toolUseId": "toolu_audio",
+                "content": [{
+                    "image": {
+                        "format": "png",
+                        "source": { "bytes": "QUJD" },
+                    },
+                }],
+                "status": "error",
+            })
+        );
+    }
+
+    /// A model without image input never receives the bytes, and the shared transform says so
+    /// inside the tool result instead of letting the image vanish.
+    #[test]
+    fn tool_result_image_is_annotated_for_a_text_only_model() {
+        let params = params(
+            vec![read_audio_call(), tool_result(vec![image_block()], false)],
+            &text_only_model(),
+        );
+        assert_eq!(
+            params[1]["content"][0]["toolResult"]["content"],
+            json!([{ "text": "(tool image omitted: model does not support images)" }])
+        );
+    }
+}
