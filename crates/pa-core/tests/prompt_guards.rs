@@ -982,8 +982,8 @@ fn core_layer_documents_every_runtime_field() {
     }
 }
 
-/// The field names the core layer lists on one `- \`Class\`: ...` line, in
-/// order. Segments are `;`-separated and each starts with a backticked
+/// The field names the core layer lists on one `- Class: ...` line, in
+/// order. Segments are semicolon-separated and each starts with a backticked
 /// `name: type`; a prose gloss after the type is not a field.
 fn documented_dataclass_fields(class: &str) -> Vec<String> {
     let prefix = format!("- `{class}`:");
