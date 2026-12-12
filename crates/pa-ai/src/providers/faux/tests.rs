@@ -8,7 +8,7 @@ use super::*;
 use crate::event_stream::AssistantMessageEventExt;
 use crate::registry::get_api_provider;
 use crate::stream::{complete, stream};
-use crate::types::{ErrorStopReason, Tool, UserMessage, UserOrToolContent};
+use crate::types::{AudioContent, ErrorStopReason, Tool, UserMessage, UserOrToolContent};
 
 fn user_text(text: &str) -> Message {
     Message::User(UserMessage {
@@ -515,6 +515,11 @@ async fn estimates_prompt_and_output_tokens_from_serialized_context() {
                         data: "abcd".into(),
                         rest: Map::default(),
                     }),
+                    UserOrToolContent::Audio(AudioContent {
+                        mime_type: "audio/wav".into(),
+                        data: "efgh".into(),
+                        rest: Map::default(),
+                    }),
                 ]),
                 timestamp: 1,
                 rest: Map::default(),
@@ -526,11 +531,18 @@ async fn estimates_prompt_and_output_tokens_from_serialized_context() {
             Message::ToolResult(ToolResultMessage {
                 tool_call_id: "tool-1".into(),
                 tool_name: "echo".into(),
-                content: vec![UserOrToolContent::Text(TextContent {
-                    text: "tool out".into(),
-                    text_signature: None,
-                    rest: Map::default(),
-                })],
+                content: vec![
+                    UserOrToolContent::Text(TextContent {
+                        text: "tool out".into(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    }),
+                    UserOrToolContent::Audio(AudioContent {
+                        mime_type: "audio/wav".into(),
+                        data: "efgh".into(),
+                        rest: Map::default(),
+                    }),
+                ],
                 details: None,
                 is_error: false,
                 timestamp: 2,
@@ -545,9 +557,9 @@ async fn estimates_prompt_and_output_tokens_from_serialized_context() {
         .unwrap();
     let prompt_text = [
         "system:sys".to_string(),
-        "user:hello\n[image:image/png:4]".to_string(),
+        "user:hello\n[image:image/png:4]\n[audio:audio/wav:4]".to_string(),
         "assistant:prior".to_string(),
-        "toolResult:echo\ntool out".to_string(),
+        "toolResult:echo\ntool out\n[audio:audio/wav:4]".to_string(),
         format!(
             "tools:{}",
             serde_json::to_string(&[Tool {

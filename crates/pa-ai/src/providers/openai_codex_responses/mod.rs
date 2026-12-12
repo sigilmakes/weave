@@ -1153,6 +1153,192 @@ mod tests {
         assert_eq!(function_call.get("call_id"), Some(&json!("call_abc")));
     }
 
+    fn codex_media_model() -> Model {
+        let mut model = codex_wire_model();
+        model.input = vec![ModelInput::Text, ModelInput::Image, ModelInput::Audio];
+        model
+    }
+
+    fn read_audio_call(tool_call_id: &str) -> AssistantMessage {
+        AssistantMessage {
+            content: vec![crate::types::AssistantContent::ToolCall(
+                crate::types::ToolCall {
+                    id: tool_call_id.into(),
+                    name: "read_audio".into(),
+                    arguments: Map::default(),
+                    thought_signature: None,
+                    rest: Map::default(),
+                },
+            )],
+            api: "openai-codex-responses".into(),
+            provider: "openai-codex".into(),
+            model: "gpt-5.1-codex".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        }
+    }
+
+    fn mixed_tool_result_context() -> Context {
+        Context {
+            system_prompt: None,
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserMessageContent::Text("listen".into()),
+                    timestamp: 0,
+                    rest: Map::default(),
+                }),
+                Message::Assistant(read_audio_call("call_audio")),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "call_audio".into(),
+                    tool_name: "read_audio".into(),
+                    content: vec![
+                        UserOrToolContent::Text(TextContent {
+                            text: "transcript".into(),
+                            text_signature: None,
+                            rest: Map::default(),
+                        }),
+                        UserOrToolContent::Image(crate::types::ImageContent {
+                            data: "iVBORw0KGgo=".into(),
+                            mime_type: "image/png".into(),
+                            rest: Map::default(),
+                        }),
+                        UserOrToolContent::Audio(crate::types::AudioContent {
+                            data: "UklGRg==".into(),
+                            mime_type: "audio/wav".into(),
+                            rest: Map::default(),
+                        }),
+                    ],
+                    details: None,
+                    is_error: false,
+                    timestamp: 0,
+                    rest: Map::default(),
+                }),
+            ],
+            tools: None,
+        }
+    }
+
+    fn mixed_tool_output_item() -> Value {
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_audio",
+            "output": [
+                { "type": "input_text", "text": "transcript" },
+                {
+                    "type": "input_image",
+                    "detail": "auto",
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": { "data": "UklGRg==", "format": "wav" },
+                },
+            ],
+        })
+    }
+
+    /// Request-body fixture: the codex body carries a mixed tool result (text + image + audio) as
+    /// one `function_call_output` whose content array names every block, with the audio in the
+    /// nested `input_audio` shape the endpoint accepts.
+    #[test]
+    fn codex_request_body_carries_a_mixed_tool_result() {
+        let model = codex_media_model();
+        let body = build_request_body(
+            &model,
+            &mixed_tool_result_context(),
+            &OpenAICodexResponsesOptions::default(),
+        );
+        assert_eq!(
+            body,
+            json!({
+                "model": "gpt-5.1-codex",
+                "store": false,
+                "stream": true,
+                "instructions": "You are a helpful assistant.",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "listen" }],
+                    },
+                    {
+                        "type": "function_call",
+                        "call_id": "call_audio",
+                        "name": "read_audio",
+                        "arguments": "{}",
+                    },
+                    mixed_tool_output_item(),
+                ],
+                "text": { "verbosity": "low" },
+                "include": ["reasoning.encrypted_content"],
+                "tool_choice": "auto",
+                "parallel_tool_calls": true,
+            })
+        );
+    }
+
+    /// Cached continuation: production rebuilds the replayed assistant items from the recorded
+    /// message, and the next request sends only the delta. That delta must be the new
+    /// `function_call_output` with its audio content intact.
+    #[test]
+    fn cached_continuation_keeps_audio_in_the_new_tool_output() {
+        let model = codex_media_model();
+        let options = OpenAICodexResponsesOptions::default();
+        let first_body = build_request_body(&model, &codex_test_context("listen"), &options);
+        let next_body = build_request_body(&model, &mixed_tool_result_context(), &options);
+
+        // The production continuation path (`run_websocket_attempt`) converts the recorded
+        // assistant message and drops any `function_call_output` from that replay.
+        let assistant = read_audio_call("call_audio");
+        let replayed = convert_responses_messages(
+            &model,
+            &Context {
+                system_prompt: None,
+                messages: vec![assistant_as_message(&assistant)],
+                tools: None,
+            },
+            &OPENAI_TOOL_CALL_PROVIDERS,
+            ConvertResponsesMessagesOptions {
+                include_system_prompt: false,
+                ..Default::default()
+            },
+        );
+        // An unanswered tool call makes the converter synthesize a `No result provided`
+        // `function_call_output`; the continuation path drops every tool output from the replay
+        // and keeps the assistant items alone.
+        let response_items: Vec<Value> = replayed
+            .into_iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) != Some("function_call_output"))
+            .collect();
+        assert_eq!(
+            response_items.first(),
+            next_body["input"].get(1),
+            "the replayed assistant item must match the request item"
+        );
+
+        let continuation = ContinuationState {
+            last_request_body: first_body,
+            last_response_id: "resp_audio".into(),
+            last_response_items: response_items,
+            connection_id: 42,
+        };
+        let request = build_cached_websocket_request_body(Some(&continuation), &next_body, 42);
+        assert_eq!(
+            request.get("previous_response_id"),
+            Some(&json!("resp_audio"))
+        );
+        assert_eq!(
+            request.get("input"),
+            Some(&json!([mixed_tool_output_item()]))
+        );
+    }
+
     /// Degenerate wire shape: `function_call` items without an `fc_` item id. The recorded tool
     /// call id carries an empty item segment; the follow-up request must omit the `id` key (never
     /// `id: ""`).
