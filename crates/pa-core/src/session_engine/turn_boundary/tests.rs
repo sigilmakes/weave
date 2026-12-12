@@ -22,6 +22,7 @@ fn model_info() -> ModelInfo {
     ModelInfo {
         id: "faux-1".to_string(),
         provider: "faux".to_string(),
+        api: "test".to_string(),
         input: vec![pa_types::ai::ModelInput::Text],
     }
 }
@@ -170,6 +171,7 @@ async fn model_info_reports_the_bound_model() {
         model_info: ModelInfo {
             id: "other-1".to_string(),
             provider: "other".to_string(),
+            api: "test".to_string(),
             input: Vec::new(),
         },
     });
@@ -179,6 +181,57 @@ async fn model_info_reports_the_bound_model() {
     assert_eq!(response["id"], "other-1");
     assert_eq!(response["provider"], "other");
     assert_eq!(response["input"], json!([]));
+}
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn model_info_reports_audio_and_transport_tool_output_capability() {
+    let requests = Arc::new(TurnBoundaryRequests::new());
+    let mut handlers = HostRequestHandlers::default();
+    requests.register_model_info_handler(
+        &mut handlers,
+        ModelInfo {
+            id: "gpt-6.3-astra".to_string(),
+            provider: "openai-codex".to_string(),
+            api: "openai-codex-responses".to_string(),
+            input: vec![
+                pa_types::ai::ModelInput::Text,
+                pa_types::ai::ModelInput::Image,
+                pa_types::ai::ModelInput::Audio,
+            ],
+        },
+    );
+    let response = handler(&handlers, "model.info")(payload(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response["input"], json!(["text", "image", "audio"]));
+    assert_eq!(
+        response["toolOutputMedia"],
+        json!(["text", "image", "audio"]),
+        "codex carries audio in a tool result"
+    );
+
+    // The same modalities over the public Responses API cannot put audio in a
+    // tool result: the reader must see that limitation from model.info alone.
+    let mut handlers = HostRequestHandlers::default();
+    let requests = Arc::new(TurnBoundaryRequests::new());
+    requests.register_model_info_handler(
+        &mut handlers,
+        ModelInfo {
+            id: "gpt-6.3-astra".to_string(),
+            provider: "openai".to_string(),
+            api: "openai-responses".to_string(),
+            input: vec![
+                pa_types::ai::ModelInput::Text,
+                pa_types::ai::ModelInput::Image,
+                pa_types::ai::ModelInput::Audio,
+            ],
+        },
+    );
+    let response = handler(&handlers, "model.info")(payload(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response["toolOutputMedia"], json!(["text", "image"]));
 }
 
 #[tokio::test]

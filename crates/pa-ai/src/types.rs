@@ -9,15 +9,15 @@ pub use pa_types::JsNumber;
 
 pub use pa_types::ai::{
     AnthropicMessagesCompat, Api, AssistantContentBlock as AssistantContent, AssistantMessage,
-    AssistantMessageDiagnostic, AssistantMessageEvent, CacheControlFormat, CacheRetention,
-    CompatKind, Context, DataCollection, DiagnosticCode, DiagnosticErrorInfo, DoneStopReason,
-    ErrorStopReason, ImageContent, KnownApi, KnownProvider, MaxTokensField, Message, Model,
-    ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString, OpenAiCompletionsCompat,
-    OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
-    OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
-    TextSignaturePhase, TextSignatureV1, ThinkingBudgets, ThinkingContent, ThinkingFormat,
-    ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage, Transport, Usage,
-    UsageCost, UserContent as UserMessageContent, UserContentBlock as UserOrToolContent,
+    AssistantMessageDiagnostic, AssistantMessageEvent, AudioContent, CacheControlFormat,
+    CacheRetention, CompatKind, Context, DataCollection, DiagnosticCode, DiagnosticErrorInfo,
+    DoneStopReason, ErrorStopReason, ImageContent, KnownApi, KnownProvider, MaxTokensField,
+    Message, Model, ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString,
+    OpenAiCompletionsCompat, OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting,
+    OpenRouterSort, OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason,
+    TextContent, TextSignaturePhase, TextSignatureV1, ThinkingBudgets, ThinkingContent,
+    ThinkingFormat, ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage, Transport,
+    Usage, UsageCost, UserContent as UserMessageContent, UserContentBlock as UserOrToolContent,
     UserMessage,
 };
 
@@ -36,6 +36,7 @@ pub type JsonSchema = serde_json::Value;
 pub enum UserBlockPayload<'a> {
     Text(&'a str),
     Image { data: &'a str, mime_type: &'a str },
+    Audio { data: &'a str, mime_type: &'a str },
     Opaque(String),
 }
 
@@ -46,6 +47,9 @@ pub fn user_block_payload(block: &UserOrToolContent) -> UserBlockPayload<'_> {
     }
     if let Some((data, mime_type)) = block.image() {
         return UserBlockPayload::Image { data, mime_type };
+    }
+    if let Some((data, mime_type)) = block.audio() {
+        return UserBlockPayload::Audio { data, mime_type };
     }
     // Un-modeled without recognized text/image fields: pass the block JSON through as text so a
     // resumed conversation never silently loses content.
@@ -139,6 +143,13 @@ pub trait ModelExt {
     fn thinking_level_map_value(&self, level: ModelThinkingLevel) -> Option<Option<&String>>;
     /// Whether the model accepts image input blocks.
     fn supports_image_input(&self) -> bool;
+    /// Whether the model accepts audio input blocks.
+    fn supports_audio_input(&self) -> bool;
+    /// Whether this model's transport can carry an audio block inside a tool
+    /// result. Only the Codex Responses protocol is known to accept
+    /// `input_audio` in `function_call_output` content; the public Responses
+    /// API documents audio parts for user messages only.
+    fn supports_audio_tool_output(&self) -> bool;
 }
 
 impl ModelExt for Model {
@@ -156,6 +167,16 @@ impl ModelExt for Model {
         self.input
             .iter()
             .any(|mode| matches!(mode, ModelInput::Image))
+    }
+
+    fn supports_audio_input(&self) -> bool {
+        self.input
+            .iter()
+            .any(|mode| matches!(mode, ModelInput::Audio))
+    }
+
+    fn supports_audio_tool_output(&self) -> bool {
+        self.supports_audio_input() && self.api == "openai-codex-responses"
     }
 }
 

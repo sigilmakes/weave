@@ -70,6 +70,10 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                                 "type": "image_url",
                                 "image_url": { "url": format!("data:{mime_type};base64,{data}") },
                             }),
+                            crate::types::UserBlockPayload::Audio { .. } => json!({
+                                "type": "text",
+                                "text": "[audio omitted: openai-completions cannot carry audio input]",
+                            }),
                             crate::types::UserBlockPayload::Opaque(json) => json!({
                                 "type": "text",
                                 "text": sanitize_surrogates(&json),

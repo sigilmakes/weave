@@ -107,6 +107,16 @@ pub struct ImageContent {
     pub mime_type: String,
 }
 
+/// Base64-encoded audio content block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContent {
+    /// Base64 encoded audio data.
+    pub data: String,
+    /// e.g. "audio/wav", "audio/mpeg".
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AssistantContent {
@@ -234,6 +244,7 @@ impl Default for UserContent {
 pub enum UserPart {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,6 +325,7 @@ pub struct ToolResultMessage {
 pub enum ToolResultContent {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
 }
 
 impl ToolResultContent {

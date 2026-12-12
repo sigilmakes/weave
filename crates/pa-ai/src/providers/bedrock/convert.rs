@@ -179,6 +179,9 @@ pub fn convert_messages(
                             crate::types::UserBlockPayload::Image { data, mime_type } => {
                                 json!({ "image": create_image_block(mime_type, data) })
                             }
+                            crate::types::UserBlockPayload::Audio { .. } => json!({
+                                "text": "[audio omitted: bedrock cannot carry audio input]"
+                            }),
                             crate::types::UserBlockPayload::Opaque(json) => {
                                 json!({ "text": sanitize_surrogates(&json) })
                             }
@@ -279,6 +282,9 @@ pub fn convert_messages(
                                 crate::types::UserBlockPayload::Image { data, mime_type } => {
                                     json!({ "image": create_image_block(mime_type, data) })
                                 }
+                                crate::types::UserBlockPayload::Audio { .. } => json!({
+                                    "text": "[audio omitted: bedrock cannot carry audio input]"
+                                }),
                                 crate::types::UserBlockPayload::Opaque(json) => {
                                     json!({ "text": sanitize_surrogates(&json) })
                                 }

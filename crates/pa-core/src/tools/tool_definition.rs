@@ -27,6 +27,11 @@ pub enum ToolContentBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 
 impl ToolContentBlock {
@@ -39,7 +44,7 @@ impl ToolContentBlock {
     pub fn as_text(&self) -> Option<&str> {
         match self {
             ToolContentBlock::Text { text } => Some(text),
-            ToolContentBlock::Image { .. } => None,
+            ToolContentBlock::Image { .. } | ToolContentBlock::Audio { .. } => None,
         }
     }
 }

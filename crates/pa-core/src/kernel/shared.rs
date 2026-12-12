@@ -109,6 +109,9 @@ pub struct KernelAttachment {
     pub data: String,
     /// Source path, surfaced to the TUI renderer.
     pub path: Option<String>,
+    /// Optional content label (a video frame timestamp or audio range), emitted
+    /// as a text block immediately before the media block.
+    pub label: Option<String>,
 }
 
 /// A delivery receipt for one agent message sent from the kernel.
@@ -372,6 +375,7 @@ pub fn parse_attachment_display(
         mime_type: mime_type.to_string(),
         data: data.to_string(),
         path: obj.get("path").and_then(Value::as_str).map(str::to_string),
+        label: obj.get("label").and_then(Value::as_str).map(str::to_string),
     }))
 }
 

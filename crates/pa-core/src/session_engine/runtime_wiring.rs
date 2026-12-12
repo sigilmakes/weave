@@ -404,6 +404,7 @@ fn convert_execute_result(
             .map(|attachment| KernelAttachment {
                 mime_type: attachment.mime_type,
                 data: attachment.data,
+                label: attachment.label,
             })
             .collect(),
         sent_agent_messages: result.sent_agent_messages.unwrap_or_default(),

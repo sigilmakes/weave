@@ -587,6 +587,7 @@ mod tests {
             model_info: ModelInfo {
                 id: "faux-1".to_string(),
                 provider: "faux".to_string(),
+                api: "test".to_string(),
                 input: Vec::new(),
             },
         });
@@ -1410,6 +1411,7 @@ mod tests {
             model_info: ModelInfo {
                 id: "faux-1".to_string(),
                 provider: "faux".to_string(),
+                api: "test".to_string(),
                 input: Vec::new(),
             },
         });

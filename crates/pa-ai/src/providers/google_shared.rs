@@ -210,6 +210,12 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                                     "data": data,
                                 },
                             }),
+                            crate::types::UserBlockPayload::Audio { data, mime_type } => json!({
+                                "inlineData": {
+                                    "mimeType": mime_type,
+                                    "data": data,
+                                },
+                            }),
                             crate::types::UserBlockPayload::Opaque(json) => {
                                 json!({ "text": sanitize_surrogates(&json) })
                             }
@@ -297,15 +303,25 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                 }));
             }
             Message::ToolResult(tool_result) => {
-                let text_result = tool_result
+                let mut text_parts: Vec<String> = tool_result
                     .content
                     .iter()
                     .filter_map(|block| match block {
                         UserOrToolContent::Text(text) => Some(text.text.clone()),
                         _ => None,
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .collect();
+                if tool_result
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, UserOrToolContent::Audio(_)))
+                {
+                    text_parts.push(
+                        "[audio omitted: google function responses cannot carry audio input]"
+                            .to_string(),
+                    );
+                }
+                let text_result = text_parts.join("\n");
                 let image_content: Vec<Value> = if model.supports_image_input() {
                     tool_result
                         .content

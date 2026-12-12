@@ -92,6 +92,16 @@ impl ConvertResponsesMessagesOptions {
     }
 }
 
+/// The audio container format the Responses `input_audio` part names for a
+/// mime type. WAV and MP3 are the two formats the public API documents; the
+/// extension keeps a WAV payload from being mislabeled as MP3.
+fn audio_format(mime_type: &str) -> &'static str {
+    match mime_type {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        _ => "wav",
+    }
+}
+
 fn normalize_id_part(part: &str) -> String {
     let sanitized: String = part
         .chars()
@@ -199,6 +209,10 @@ pub fn convert_responses_messages(
                                 "type": "input_image",
                                 "detail": "auto",
                                 "image_url": format!("data:{mime_type};base64,{data}"),
+                            }),
+                            crate::types::UserBlockPayload::Audio { data, mime_type } => json!({
+                                "type": "input_audio",
+                                "audio_url": format!("data:{mime_type};base64,{data}"),
                             }),
                             crate::types::UserBlockPayload::Opaque(json) => json!({
                                 "type": "input_text",
@@ -326,6 +340,27 @@ pub fn convert_responses_messages(
                     .content
                     .iter()
                     .any(|block| matches!(block, UserOrToolContent::Image(_)));
+                let audio_blocks: Vec<&crate::types::AudioContent> = tool_result
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        UserOrToolContent::Audio(audio) => Some(audio),
+                        _ => None,
+                    })
+                    .collect();
+                let text_result = if audio_blocks.is_empty() || model.supports_audio_tool_output() {
+                    text_result
+                } else {
+                    let mut text = text_result;
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!(
+                        "[audio omitted: {} cannot carry audio in a tool result]",
+                        model.api
+                    ));
+                    text
+                };
                 let has_text = !text_result.is_empty();
                 let call_id = tool_result
                     .tool_call_id
@@ -333,7 +368,9 @@ pub fn convert_responses_messages(
                     .next()
                     .unwrap_or_default();
 
-                let output_value = if has_images && model.supports_image_input() {
+                let carries_audio = model.supports_audio_tool_output() && !audio_blocks.is_empty();
+                let output_value = if (has_images && model.supports_image_input()) || carries_audio
+                {
                     let mut content_parts: Vec<Value> = Vec::new();
                     if has_text {
                         content_parts.push(json!({
@@ -342,12 +379,26 @@ pub fn convert_responses_messages(
                         }));
                     }
                     for block in &tool_result.content {
-                        if let UserOrToolContent::Image(image) = block {
-                            content_parts.push(json!({
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-                            }));
+                        match block {
+                            UserOrToolContent::Image(image) if model.supports_image_input() => {
+                                content_parts.push(json!({
+                                    "type": "input_image",
+                                    "detail": "auto",
+                                    "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
+                                }));
+                            }
+                            UserOrToolContent::Audio(audio)
+                                if model.supports_audio_tool_output() =>
+                            {
+                                content_parts.push(json!({
+                                    "type": "input_audio",
+                                    "input_audio": {
+                                        "data": audio.data,
+                                        "format": audio_format(&audio.mime_type),
+                                    },
+                                }));
+                            }
+                            _ => {}
                         }
                     }
                     json!(content_parts)
@@ -678,5 +729,113 @@ mod tests {
             panic!("missing message item in {items:?}");
         };
         assert_eq!(message.get("id"), Some(&json!("msg_1")));
+    }
+
+    fn audio_model(api: &str, provider: &str) -> Model {
+        let mut model = codex_model();
+        model.api = api.into();
+        model.provider = provider.into();
+        model.input = vec![
+            crate::types::ModelInput::Text,
+            crate::types::ModelInput::Image,
+            crate::types::ModelInput::Audio,
+        ];
+        model
+    }
+
+    fn audio_block(data: &str, mime_type: &str) -> UserOrToolContent {
+        UserOrToolContent::Audio(crate::types::AudioContent {
+            data: data.into(),
+            mime_type: mime_type.into(),
+            rest: Map::default(),
+        })
+    }
+
+    fn audio_tool_result(tool_call_id: &str) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: tool_call_id.into(),
+            tool_name: "read_audio".into(),
+            content: vec![audio_block("UklGRg==", "audio/wav")],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: Map::default(),
+        })
+    }
+
+    #[test]
+    fn user_audio_rides_a_data_url_part() {
+        let model = audio_model("openai-responses", "openai");
+        let items = convert(
+            &model,
+            vec![Message::User(UserMessage {
+                content: UserMessageContent::Blocks(vec![audio_block("UklGRg==", "audio/wav")]),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+        );
+        assert_eq!(
+            items,
+            vec![json!({
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "audio_url": "data:audio/wav;base64,UklGRg==",
+                }],
+            })]
+        );
+    }
+
+    #[test]
+    fn codex_tool_output_carries_input_audio() {
+        let model = audio_model("openai-codex-responses", "openai-codex");
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
+                audio_tool_result("call_audio"),
+            ],
+        );
+        let output = items
+            .iter()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .and_then(|item| item.get("output"))
+            .and_then(Value::as_array)
+            .cloned()
+            .expect("content-array tool output");
+        assert_eq!(
+            output,
+            vec![json!({
+                "type": "input_audio",
+                "input_audio": { "data": "UklGRg==", "format": "wav" },
+            })]
+        );
+    }
+
+    #[test]
+    fn openai_responses_tool_output_reports_omitted_audio() {
+        let model = audio_model("openai-responses", "openai");
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
+                audio_tool_result("call_audio"),
+            ],
+        );
+        let output = items
+            .iter()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .and_then(|item| item.get("output"))
+            .cloned()
+            .expect("tool output");
+        let Some(text) = output.as_str() else {
+            panic!("a string output is the documented fallback: {output}");
+        };
+        assert!(
+            text.contains("[audio omitted: openai-responses cannot carry audio in a tool result]"),
+            "the omission is explicit: {text}"
+        );
     }
 }

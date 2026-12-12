@@ -148,6 +148,18 @@ _Avoid_: Plugin interface, tool protocol
 
 ## Context and memory
 
+**Media attachment**:
+A bounded image or audio block carried in a user or tool-result message, plus the timestamped frames and synchronized audio a local video reader produces. An attachment is model-facing content, distinct from the file path it came from.
+_Avoid_: File upload, document
+
+**Media reader**:
+A model-facing Python skill that decodes a local image, audio file, or video interval into media attachments. A reader is bounded by input size, duration, frame count, and pixel dimensions, and reads live model capability before attaching.
+_Avoid_: Server tool, transcoder
+
+**Session media store**:
+The content-addressed files under a session's artifact partition that hold media bytes referenced by session rows. Inline media from older sessions stays readable; new media is hydrated from the store when the session loads.
+_Avoid_: Blob cache, CDN
+
 **Context view**:
 The ordered material presented for a particular model call, derived from history and explicit contributions. It can differ from the complete recorded conversation.
 _Avoid_: Canonical history, session file

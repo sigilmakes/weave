@@ -183,6 +183,12 @@ fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Value> {
                                 }));
                             }
                             crate::types::UserBlockPayload::Image { .. } => {}
+                            crate::types::UserBlockPayload::Audio { .. } => {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": "[audio omitted: mistral cannot carry audio input]",
+                                }));
+                            }
                             crate::types::UserBlockPayload::Opaque(json) => {
                                 content.push(json!({
                                     "type": "text",

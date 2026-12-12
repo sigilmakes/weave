@@ -318,11 +318,13 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         Some(full) => super::turn_boundary::ModelInfo {
             id: full.id,
             provider: full.provider,
+            api: full.api,
             input: full.input,
         },
         None => super::turn_boundary::ModelInfo {
             id: model.id.clone(),
             provider: model.provider.clone(),
+            api: model.api.clone(),
             input: Vec::new(),
         },
     };
@@ -1019,6 +1021,7 @@ impl SessionEngine {
             super::turn_boundary::ModelInfo {
                 id: model.id.clone(),
                 provider: model.provider.clone(),
+                api: model.api.clone(),
                 input: model.input.clone(),
             },
             (model.context_window > 0).then_some(model.context_window),
