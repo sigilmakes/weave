@@ -346,8 +346,10 @@ impl AgentCronJobStore {
         None
     }
 
-    /// Record the outcome of a claimed dispatch: release the claim, roll the job's next run, and
-    /// complete one-shots. Returns the updated job.
+    /// Record the outcome of a claimed dispatch: release the claim, mark a deferral or record
+    /// the fire, and complete a one-shot only when it actually ran. The claim already rolled a
+    /// recurring slot and kept a one-shot's target, so a skipped one-shot stays active for the
+    /// next claim. Returns the updated job.
     ///
     /// # Errors
     ///
