@@ -139,7 +139,7 @@ use crate::event::{
 use crate::{csi, Command};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use std::fmt::{self, Display};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitflags::bitflags;
 use std::hash::{Hash, Hasher};
@@ -311,10 +311,13 @@ pub(crate) fn poll_internal_with_lock_wait<F>(
 where
     F: Filter,
 {
+    let started = Instant::now();
     let Some(mut reader) = try_lock_internal_event_reader_for(lock_wait) else {
         return Ok(false);
     };
-    reader.poll(Some(hold), filter)
+    // The lock wait comes out of the hold, so a slice never runs past the
+    // answer window it was given.
+    reader.poll(Some(hold.saturating_sub(started.elapsed())), filter)
 }
 
 /// Reads a single `InternalEvent`.
