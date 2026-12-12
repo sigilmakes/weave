@@ -1,0 +1,16 @@
+[project]
+name = "prime-agent-skill-read-video"
+version = "0.1.0"
+description = "Read bounded local video intervals as timestamped frames and synchronized audio."
+requires-python = ">=3.10"
+dependencies = ["av>=14", "pillow>=10", "prime-agent-runtime"]
+
+[project.scripts]
+read_video = "rlm.skill:cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/read_video"]
