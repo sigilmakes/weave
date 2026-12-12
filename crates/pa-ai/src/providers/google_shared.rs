@@ -204,13 +204,8 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                             crate::types::UserBlockPayload::Text(text) => {
                                 json!({ "text": sanitize_surrogates(text) })
                             }
-                            crate::types::UserBlockPayload::Image { data, mime_type } => json!({
-                                "inlineData": {
-                                    "mimeType": mime_type,
-                                    "data": data,
-                                },
-                            }),
-                            crate::types::UserBlockPayload::Audio { data, mime_type } => json!({
+                            crate::types::UserBlockPayload::Image { data, mime_type }
+                            | crate::types::UserBlockPayload::Audio { data, mime_type } => json!({
                                 "inlineData": {
                                     "mimeType": mime_type,
                                     "data": data,
@@ -583,6 +578,7 @@ pub fn budget_effort(effort: crate::types::ModelThinkingLevel) -> GoogleBudgetTh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::UserOrToolContent;
 
     #[test]
     fn thinking_budgets_per_model() {
@@ -637,5 +633,134 @@ mod tests {
         assert!(is_gemini3_pro_model("gemini-3-pro-preview"));
         assert!(is_gemini3_flash_model("Gemini-3.1-Flash"));
         assert!(!is_gemini3_pro_model("gemini-2.5-pro"));
+    }
+
+    fn google_model() -> Model {
+        Model {
+            id: "gemini-2.5-flash".into(),
+            name: "Gemini 2.5 Flash".into(),
+            api: API_GOOGLE_GENERATIVE_AI.into(),
+            provider: "google".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            reasoning: true,
+            thinking_level_map: None,
+            input: vec![
+                crate::types::ModelInput::Text,
+                crate::types::ModelInput::Image,
+                crate::types::ModelInput::Audio,
+            ],
+            cost: crate::types::zero_model_cost(),
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    /// Google accepts audio user input as `inlineData` with the mime type carried beside the
+    /// base64 payload.
+    #[test]
+    fn user_audio_rides_inline_data() {
+        let contents = convert_messages(
+            &google_model(),
+            &Context {
+                system_prompt: None,
+                messages: vec![crate::types::Message::User(crate::types::UserMessage {
+                    content: crate::types::UserMessageContent::Blocks(vec![
+                        UserOrToolContent::Audio(crate::types::AudioContent {
+                            data: "UklGRg==".into(),
+                            mime_type: "audio/wav".into(),
+                            rest: Map::default(),
+                        }),
+                    ]),
+                    timestamp: 0,
+                    rest: Map::default(),
+                })],
+                tools: None,
+            },
+        );
+        assert_eq!(
+            contents,
+            vec![json!({
+                "role": "user",
+                "parts": [{
+                    "inlineData": { "mimeType": "audio/wav", "data": "UklGRg==" },
+                }],
+            })]
+        );
+    }
+
+    /// Google function responses carry text (and images on multimodal models) only: audio is
+    /// reported as omitted text rather than dropped silently.
+    #[test]
+    fn tool_result_audio_is_reported_as_omitted() {
+        let contents = convert_messages(
+            &google_model(),
+            &Context {
+                system_prompt: None,
+                messages: vec![
+                    crate::types::Message::Assistant(crate::types::AssistantMessage {
+                        content: vec![AssistantContent::ToolCall(crate::types::ToolCall {
+                            id: "call_audio".into(),
+                            name: "read_audio".into(),
+                            arguments: Map::default(),
+                            thought_signature: None,
+                            rest: Map::default(),
+                        })],
+                        api: API_GOOGLE_GENERATIVE_AI.into(),
+                        provider: "google".into(),
+                        model: "gemini-2.5-flash".into(),
+                        response_model: None,
+                        response_id: None,
+                        diagnostics: None,
+                        usage: crate::types::Usage::default(),
+                        stop_reason: StopReason::ToolUse,
+                        stop_reason_raw: None,
+                        error_message: None,
+                        timestamp: 0,
+                        rest: Map::default(),
+                    }),
+                    crate::types::Message::ToolResult(crate::types::ToolResultMessage {
+                        tool_call_id: "call_audio".into(),
+                        tool_name: "read_audio".into(),
+                        content: vec![
+                            UserOrToolContent::Text(crate::types::TextContent {
+                                text: "transcript".into(),
+                                text_signature: None,
+                                rest: Map::default(),
+                            }),
+                            UserOrToolContent::Audio(crate::types::AudioContent {
+                                data: "UklGRg==".into(),
+                                mime_type: "audio/wav".into(),
+                                rest: Map::default(),
+                            }),
+                        ],
+                        details: None,
+                        is_error: false,
+                        timestamp: 0,
+                        rest: Map::default(),
+                    }),
+                ],
+                tools: None,
+            },
+        );
+        assert_eq!(
+            contents.last(),
+            Some(&json!({
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "read_audio",
+                        "response": {
+                            "output": "transcript\n[audio omitted: google function responses \
+                                       cannot carry audio input]",
+                        },
+                    },
+                }],
+            })),
+            "the tool result reports the omitted audio: {contents:?}"
+        );
     }
 }

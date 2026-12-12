@@ -92,13 +92,23 @@ impl ConvertResponsesMessagesOptions {
     }
 }
 
-/// The audio container format the Responses `input_audio` part names for a
-/// mime type. WAV and MP3 are the two formats the public API documents; the
-/// extension keeps a WAV payload from being mislabeled as MP3.
-fn audio_format(mime_type: &str) -> &'static str {
-    match mime_type {
-        "audio/mpeg" | "audio/mp3" => "mp3",
-        _ => "wav",
+/// The container format the nested Responses `input_audio` part names for a mime type. Only
+/// `mp3` and `wav` are valid where a tool result carries audio; `None` means the payload has no
+/// representable container and must be reported as omitted text instead of being mislabeled. A
+/// user message names its container in the `audio_url` data URL and carries no `format` field.
+fn tool_output_audio_format(mime_type: &str) -> Option<&'static str> {
+    let essence = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" | "audio/x-mp3" => {
+            Some("mp3")
+        }
+        _ => None,
     }
 }
 
@@ -327,19 +337,14 @@ pub fn convert_responses_messages(
                 messages.extend(output);
             }
             Message::ToolResult(tool_result) => {
-                let text_result = tool_result
+                let mut text_parts: Vec<String> = tool_result
                     .content
                     .iter()
                     .filter_map(|block| match block {
                         UserOrToolContent::Text(text) => Some(text.text.clone()),
                         _ => None,
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let has_images = tool_result
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, UserOrToolContent::Image(_)));
+                    .collect();
                 let audio_blocks: Vec<&crate::types::AudioContent> = tool_result
                     .content
                     .iter()
@@ -348,28 +353,47 @@ pub fn convert_responses_messages(
                         _ => None,
                     })
                     .collect();
-                let text_result = if audio_blocks.is_empty() || model.supports_audio_tool_output() {
-                    text_result
-                } else {
-                    let mut text = text_result;
-                    if !text.is_empty() {
-                        text.push('\n');
+                let mut audio_parts: Vec<Value> = Vec::new();
+                if model.supports_audio_tool_output() {
+                    for audio in &audio_blocks {
+                        if let Some(format) = tool_output_audio_format(&audio.mime_type) {
+                            audio_parts.push(json!({
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": audio.data,
+                                    "format": format,
+                                },
+                            }));
+                        } else {
+                            let note = format!(
+                                "[audio omitted: {} tool results carry only mp3 or wav audio, not {}]",
+                                model.api, audio.mime_type
+                            );
+                            if !text_parts.contains(&note) {
+                                text_parts.push(note);
+                            }
+                        }
                     }
-                    text.push_str(&format!(
+                } else if !audio_blocks.is_empty() {
+                    text_parts.push(format!(
                         "[audio omitted: {} cannot carry audio in a tool result]",
                         model.api
                     ));
-                    text
-                };
+                }
+                let text_result = text_parts.join("\n");
                 let has_text = !text_result.is_empty();
+                let has_images = tool_result
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, UserOrToolContent::Image(_)));
                 let call_id = tool_result
                     .tool_call_id
                     .split('|')
                     .next()
                     .unwrap_or_default();
 
-                let carries_audio = model.supports_audio_tool_output() && !audio_blocks.is_empty();
-                let output_value = if (has_images && model.supports_image_input()) || carries_audio
+                let output_value = if (has_images && model.supports_image_input())
+                    || !audio_parts.is_empty()
                 {
                     let mut content_parts: Vec<Value> = Vec::new();
                     if has_text {
@@ -379,28 +403,18 @@ pub fn convert_responses_messages(
                         }));
                     }
                     for block in &tool_result.content {
-                        match block {
-                            UserOrToolContent::Image(image) if model.supports_image_input() => {
-                                content_parts.push(json!({
-                                    "type": "input_image",
-                                    "detail": "auto",
-                                    "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-                                }));
+                        if let UserOrToolContent::Image(image) = block {
+                            if !model.supports_image_input() {
+                                continue;
                             }
-                            UserOrToolContent::Audio(audio)
-                                if model.supports_audio_tool_output() =>
-                            {
-                                content_parts.push(json!({
-                                    "type": "input_audio",
-                                    "input_audio": {
-                                        "data": audio.data,
-                                        "format": audio_format(&audio.mime_type),
-                                    },
-                                }));
-                            }
-                            _ => {}
+                            content_parts.push(json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
+                            }));
                         }
                     }
+                    content_parts.extend(audio_parts);
                     json!(content_parts)
                 } else {
                     json!(sanitize_surrogates(if has_text {
@@ -751,11 +765,19 @@ mod tests {
         })
     }
 
-    fn audio_tool_result(tool_call_id: &str) -> Message {
+    fn result_text(text: &str) -> UserOrToolContent {
+        UserOrToolContent::Text(TextContent {
+            text: text.into(),
+            text_signature: None,
+            rest: Map::default(),
+        })
+    }
+
+    fn media_tool_result(tool_call_id: &str, content: Vec<UserOrToolContent>) -> Message {
         Message::ToolResult(ToolResultMessage {
             tool_call_id: tool_call_id.into(),
             tool_name: "read_audio".into(),
-            content: vec![audio_block("UklGRg==", "audio/wav")],
+            content,
             details: None,
             is_error: false,
             timestamp: 0,
@@ -763,27 +785,79 @@ mod tests {
         })
     }
 
+    fn function_output(items: &[Value]) -> Value {
+        items
+            .iter()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .and_then(|item| item.get("output"))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing function_call_output in {items:?}"))
+    }
+
+    /// WAV and MP3 families map to the only two containers the nested tool-output part accepts;
+    /// every other container has no representable format and must be reported as omitted text.
     #[test]
-    fn user_audio_rides_a_data_url_part() {
-        let model = audio_model("openai-responses", "openai");
-        let items = convert(
-            &model,
-            vec![Message::User(UserMessage {
-                content: UserMessageContent::Blocks(vec![audio_block("UklGRg==", "audio/wav")]),
-                timestamp: 0,
-                rest: Map::default(),
-            })],
-        );
-        assert_eq!(
-            items,
-            vec![json!({
-                "role": "user",
-                "content": [{
-                    "type": "input_audio",
-                    "audio_url": "data:audio/wav;base64,UklGRg==",
-                }],
-            })]
-        );
+    fn tool_output_audio_format_maps_containers() {
+        for (mime_type, expected) in [
+            ("audio/wav", Some("wav")),
+            ("audio/x-wav", Some("wav")),
+            ("audio/wave", Some("wav")),
+            ("audio/vnd.wave", Some("wav")),
+            ("audio/wav; codecs=1", Some("wav")),
+            ("audio/mpeg", Some("mp3")),
+            ("audio/mp3", Some("mp3")),
+            ("audio/mpeg3", Some("mp3")),
+            ("audio/x-mp3", Some("mp3")),
+            ("Audio/MPEG", Some("mp3")),
+            ("audio/ogg", None),
+            ("audio/flac", None),
+            ("audio/webm", None),
+            ("audio/mp4", None),
+            ("audio/aac", None),
+            ("", None),
+        ] {
+            assert_eq!(tool_output_audio_format(mime_type), expected, "{mime_type}");
+        }
+    }
+
+    /// A user audio block rides the `audio_url` data URL with no `format` field for both
+    /// Responses APIs; the container lives in the mime type.
+    #[test]
+    fn user_audio_rides_a_data_url_part_for_both_responses_apis() {
+        for (api, provider) in [
+            ("openai-responses", "openai"),
+            ("openai-codex-responses", "openai-codex"),
+        ] {
+            let model = audio_model(api, provider);
+            let items = convert(
+                &model,
+                vec![Message::User(UserMessage {
+                    content: UserMessageContent::Blocks(vec![
+                        audio_block("UklGRg==", "audio/wav"),
+                        audio_block("SUQzBA==", "audio/mpeg"),
+                    ]),
+                    timestamp: 0,
+                    rest: Map::default(),
+                })],
+            );
+            assert_eq!(
+                items,
+                vec![json!({
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "audio_url": "data:audio/wav;base64,UklGRg==",
+                        },
+                        {
+                            "type": "input_audio",
+                            "audio_url": "data:audio/mpeg;base64,SUQzBA==",
+                        },
+                    ],
+                })],
+                "{api}"
+            );
+        }
     }
 
     #[test]
@@ -794,25 +868,111 @@ mod tests {
             vec![
                 user("listen"),
                 assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
-                audio_tool_result("call_audio"),
+                media_tool_result("call_audio", vec![audio_block("UklGRg==", "audio/wav")]),
             ],
         );
-        let output = items
-            .iter()
-            .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
-            .and_then(|item| item.get("output"))
-            .and_then(Value::as_array)
-            .cloned()
-            .expect("content-array tool output");
         assert_eq!(
-            output,
-            vec![json!({
+            function_output(&items),
+            json!([{
                 "type": "input_audio",
                 "input_audio": { "data": "UklGRg==", "format": "wav" },
-            })]
+            }])
         );
     }
 
+    /// The nested tool-output part names its container, so an MP3 payload must say `mp3` instead
+    /// of inheriting the WAV default.
+    #[test]
+    fn codex_tool_output_names_the_mp3_container() {
+        let model = audio_model("openai-codex-responses", "openai-codex");
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
+                media_tool_result("call_audio", vec![audio_block("SUQzBA==", "audio/mpeg")]),
+            ],
+        );
+        assert_eq!(
+            function_output(&items),
+            json!([{
+                "type": "input_audio",
+                "input_audio": { "data": "SUQzBA==", "format": "mp3" },
+            }])
+        );
+    }
+
+    /// A container with no representable nested format is reported as omitted text; its bytes are
+    /// never relabeled as a WAV payload.
+    #[test]
+    fn codex_tool_output_reports_unsupported_audio_container() {
+        let model = audio_model("openai-codex-responses", "openai-codex");
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
+                media_tool_result(
+                    "call_audio",
+                    vec![
+                        result_text("transcript"),
+                        audio_block("ZkxhQw==", "audio/flac"),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(
+            function_output(&items),
+            json!(
+                "transcript\n[audio omitted: openai-codex-responses tool results carry only mp3 or \
+                 wav audio, not audio/flac]"
+            )
+        );
+    }
+
+    /// The Codex tool-output content array keeps a mixed result in order: text, then image, then
+    /// audio.
+    #[test]
+    fn codex_tool_output_keeps_text_image_and_audio() {
+        let model = audio_model("openai-codex-responses", "openai-codex");
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
+                media_tool_result(
+                    "call_audio",
+                    vec![
+                        result_text("transcript"),
+                        UserOrToolContent::Image(crate::types::ImageContent {
+                            data: "iVBORw0KGgo=".into(),
+                            mime_type: "image/png".into(),
+                            rest: Map::default(),
+                        }),
+                        audio_block("UklGRg==", "audio/wav"),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(
+            function_output(&items),
+            json!([
+                { "type": "input_text", "text": "transcript" },
+                {
+                    "type": "input_image",
+                    "detail": "auto",
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": { "data": "UklGRg==", "format": "wav" },
+                },
+            ])
+        );
+    }
+
+    /// The public Responses API documents audio parts for user messages only: a tool result keeps
+    /// its text and reports the audio as omitted instead of dropping it silently.
     #[test]
     fn openai_responses_tool_output_reports_omitted_audio() {
         let model = audio_model("openai-responses", "openai");
@@ -821,21 +981,40 @@ mod tests {
             vec![
                 user("listen"),
                 assistant(vec![tool_call("call_audio")], "gpt-6.3-astra"),
-                audio_tool_result("call_audio"),
+                media_tool_result(
+                    "call_audio",
+                    vec![
+                        result_text("transcript"),
+                        audio_block("UklGRg==", "audio/wav"),
+                    ],
+                ),
             ],
         );
-        let output = items
-            .iter()
-            .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
-            .and_then(|item| item.get("output"))
-            .cloned()
-            .expect("tool output");
-        let Some(text) = output.as_str() else {
-            panic!("a string output is the documented fallback: {output}");
-        };
-        assert!(
-            text.contains("[audio omitted: openai-responses cannot carry audio in a tool result]"),
-            "the omission is explicit: {text}"
+        assert_eq!(
+            function_output(&items),
+            json!(
+                "transcript\n[audio omitted: openai-responses cannot carry audio in a tool \
+                 result]"
+            )
+        );
+    }
+
+    /// Without audio input capability the Codex route reports the omission too; capability, not
+    /// the API name alone, decides the shape.
+    #[test]
+    fn codex_model_without_audio_input_reports_omitted_audio() {
+        let model = codex_model();
+        let items = convert(
+            &model,
+            vec![
+                user("listen"),
+                assistant(vec![tool_call("call_audio")], "gpt-5.1-codex"),
+                media_tool_result("call_audio", vec![audio_block("UklGRg==", "audio/wav")]),
+            ],
+        );
+        assert_eq!(
+            function_output(&items),
+            json!("[audio omitted: openai-codex-responses cannot carry audio in a tool result]")
         );
     }
 }
