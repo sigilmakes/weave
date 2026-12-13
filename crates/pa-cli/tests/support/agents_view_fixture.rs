@@ -84,6 +84,8 @@ fn graceful_shutdown(socket: &Path) {
 /// Spawn the real supervisor for `dir`, with its agent and session directories
 /// pinned under `dir`. Readiness is the protocol handshake, not the socket file:
 /// a listener that exists but never answers must not pass for a started daemon.
+// The returned `Supervisor` owns this child; its `Drop` kills and waits for it,
+// and `OwnedChild::drop` reaps the group if setup exits early.
 #[allow(clippy::zombie_processes)]
 pub fn spawn_supervisor(dir: &Path) -> Supervisor {
     let socket = dir.join("daemon.sock");
