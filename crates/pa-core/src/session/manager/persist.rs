@@ -165,6 +165,15 @@ impl SessionManager {
                 store.hydrate_entry(entry);
             }
         }
+        // An empty tail, or one that only repeats indexed rows, needs no
+        // whole-history parent map. Refresh sits on the pre-inference and
+        // pre-append path, so keep the no-op cheap.
+        if !entries.iter().any(|entry| {
+            !matches!(entry, FileEntry::Header { .. })
+                && !entry.id().is_some_and(|id| self.by_id.contains_key(id))
+        }) {
+            return Ok(());
+        }
         let mut changed = false;
         let selection_changed = entries.iter().any(|entry| {
             matches!(
