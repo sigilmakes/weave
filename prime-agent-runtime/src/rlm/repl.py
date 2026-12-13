@@ -14,6 +14,7 @@ import codecs
 import contextvars
 import ctypes
 import functools
+import hashlib
 import inspect
 import io
 import json
@@ -39,6 +40,9 @@ PROTOCOL_VERSION = 3
 
 SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
+# Payloads up to this size are assembled in memory so an unchanged namespace
+# rewrites nothing; a larger one spills to the streaming temp file and commits.
+_SNAPSHOT_MEMORY_LIMIT = 64 * 1024 * 1024
 
 # Plain ASCII, never a pickle start: _restore_state sniffs it to tell v2 framed
 # payloads from legacy (single dill-pickled dict) ones.
@@ -824,6 +828,103 @@ def _reject_plugin_snapshot_reference(value: Any) -> None:
             raise pickle.PicklingError("live history references are not restored from snapshots")
 
 
+class _SnapshotStage:
+    """Stage one payload: in memory up to `limit`, then in a temp file.
+
+    A routine payload stays in memory so the commit decision can be made before
+    anything reaches the filesystem: when the bytes match the committed payload,
+    nothing is written. A payload past the bound spills into the staged temp and
+    is always committed, exactly as the streaming path always did. The digest
+    covers the same bytes on either path.
+    """
+
+    def __init__(self, limit: int, open_temp: Callable[[], tuple[Any, str]]) -> None:
+        self._limit = limit
+        self._open_temp = open_temp
+        self._buffer = io.BytesIO()
+        self._handle: Any = None
+        self._name = ""
+        self._digest = hashlib.sha256()
+        self.size = 0
+
+    @property
+    def spilled(self) -> bool:
+        return self._handle is not None
+
+    @property
+    def digest(self) -> str:
+        return self._digest.hexdigest()
+
+    def write(self, data: bytes) -> int:
+        if self._handle is None and self.size + len(data) > self._limit:
+            self._spill()
+        self._digest.update(data)
+        self.size += len(data)
+        if self._handle is not None:
+            return self._handle.write(data)
+        return self._buffer.write(data)
+
+    def _spill(self) -> None:
+        handle, name = self._open_temp()
+        try:
+            handle.write(self._buffer.getbuffer())
+        except BaseException:
+            with handle:
+                pass
+            raise
+        self._handle = handle
+        self._name = name
+        self._buffer = io.BytesIO()
+
+    def finish(self) -> str:
+        """Close the staged temp file and return its path."""
+        if self._handle is None:
+            handle, name = self._open_temp()
+            with handle:
+                handle.write(self._buffer.getbuffer())
+            self._buffer = io.BytesIO()
+            return name
+        handle = self._handle
+        self._handle = None
+        with handle:
+            pass
+        return self._name
+
+    def matches_committed(
+        self,
+        manifest: dict[str, Any] | None,
+        path: str,
+        size: int,
+        saved: list[str],
+        skipped: list[dict[str, str]],
+    ) -> bool:
+        """True when the committed pair already describes exactly this commit.
+
+        Byte identity alone is not enough: the same payload with a different
+        per-variable cap can skip a different set of names, and the manifest is the
+        only record of that. The payload's on-disk size must also match the size this
+        commit would write and the size the manifest declares -- a cheap bound that a
+        truncated or replaced payload fails, not a claim of filesystem integrity.
+        Anything unknown (no manifest, no digest, no readable size) reads as a
+        mismatch, so an older or damaged pair is always rewritten.
+        """
+        if self._handle is not None:
+            return False  # the streaming path always commits
+        if manifest is None:
+            return False
+        try:
+            on_disk = os.path.getsize(path)
+        except OSError:
+            return False
+        return (
+            on_disk == size
+            and manifest.get("bytes") == size
+            and manifest.get("payloadSha256") == self.digest
+            and manifest.get("savedNames") == saved
+            and manifest.get("skipped") == skipped
+        )
+
+
 def _snapshot_state(
     ns: dict[str, Any],
     path: str,
@@ -885,70 +986,88 @@ def _snapshot_state(
             if max_bytes < len(_SNAPSHOT_MAGIC):
                 # Even the header alone busts the cap: keep the committed-payload <= cap invariant.
                 return {"error": "write failed: snapshot exceeds aggregate snapshot size cap"}
-            fh, tmp = stage_temp(path, "wb")
+            payload = _SnapshotStage(_SNAPSHOT_MEMORY_LIMIT, lambda: stage_temp(path, "wb"))
+            # Single pass: each variable is dill-serialized exactly once into the staged
+            # payload. The record header is charged against the aggregate cap up front,
+            # so a completed record can never overflow it (no prefix re-dump).
+            total = payload.write(_SNAPSHOT_MAGIC)
+            for name in list(ns.keys()):
+                if name.startswith("_") or name in _ALWAYS_SKIP:
+                    continue
+                value = ns.get(name, missing)
+                if value is missing:
+                    # A background thread deleted the name after the key listing.
+                    skipped.append({"name": name, "reason": "deleted during snapshot"})
+                    continue
+                try:
+                    encoded = name.encode("utf-8")
+                except UnicodeEncodeError as err:
+                    # A lone-surrogate name (e.g. "\ud800") cannot ride the
+                    # v2 record header; skip it like any other unserializable
+                    # name instead of failing the whole snapshot.
+                    skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+                    continue
+                # Record header: 4-byte name length + 8-byte blob length, plus the name itself.
+                budget = max_bytes - total - 12 - len(encoded)
+                # The write bound is whichever of the two byte limits is smaller: the
+                # per-variable cap, or what the aggregate cap still allows. A value over
+                # it stays in the namespace and is only left out of the payload.
+                limit = min(max_variable_bytes, budget)
+                buffer = io.BytesIO()
+                try:
+                    SnapshotPickler(_CappedWriter(buffer, limit)).dump(value)
+                    blob = buffer.getvalue()
+                except _SnapshotSizeLimitExceeded:
+                    reason = (
+                        "exceeds aggregate snapshot size cap"
+                        if budget < max_variable_bytes
+                        else "exceeds per-variable snapshot size cap"
+                    )
+                    skipped.append({"name": name, "reason": reason})
+                    continue
+                except Exception as err:  # noqa: BLE001 - one unpicklable name must not abort the snapshot
+                    skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+                    continue
+                payload.write(len(encoded).to_bytes(4, "little"))
+                payload.write(encoded)
+                payload.write(len(blob).to_bytes(8, "little"))
+                payload.write(blob)
+                total += 12 + len(encoded) + len(blob)
+                saved.append(name)
+            saved.sort()
+            manifest = {
+                "version": 1,
+                "savedNames": saved,
+                "skipped": skipped,
+                # The manifest schema keeps its pruning key; nothing prunes any more.
+                "pruned": [],
+                "bytes": total,
+                # Identity of the payload bytes: an unchanged namespace rewrites nothing.
+                "payloadSha256": payload.digest,
+                "pythonVersion": sys.version.split()[0],
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            committed_manifest = None if payload.spilled else _read_manifest(manifest_path)
+            if payload.matches_committed(committed_manifest, path, total, saved, skipped):
+                # The persistable namespace is byte-identical to the committed payload:
+                # leave both files untouched and report the commit they already describe.
+                # Adopt that manifest, so a process that never committed in-process still
+                # lists what was saved and skipped.
+                _last_manifest = committed_manifest
+                result = {"saved": saved, "skipped": skipped, "pruned": [], "bytes": total, "unchanged": True}
+                if committed is not None:
+                    committed.append(result)
+                return result
+            try:
+                # The in-memory payload becomes the staged temp here, before the
+                # manifest is staged: both temps exist before either replace.
+                tmp = payload.finish()
+            except OSError as err:
+                return {"error": f"write failed: {err}"}
+            stage = "manifest write"
+            fh, manifest_tmp = stage_temp(manifest_path, "w")
             with fh:
-                # Single pass: each variable is dill-serialized exactly once, streamed
-                # into the staged temp. The record header is charged against the aggregate
-                # cap up front, so a completed record can never overflow it (no prefix re-dump).
-                total = fh.write(_SNAPSHOT_MAGIC)
-                for name in list(ns.keys()):
-                    if name.startswith("_") or name in _ALWAYS_SKIP:
-                        continue
-                    value = ns.get(name, missing)
-                    if value is missing:
-                        # A background thread deleted the name after the key listing.
-                        skipped.append({"name": name, "reason": "deleted during snapshot"})
-                        continue
-                    try:
-                        encoded = name.encode("utf-8")
-                    except UnicodeEncodeError as err:
-                        # A lone-surrogate name (e.g. "\ud800") cannot ride the
-                        # v2 record header; skip it like any other unserializable
-                        # name instead of failing the whole snapshot.
-                        skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
-                        continue
-                    # Record header: 4-byte name length + 8-byte blob length, plus the name itself.
-                    budget = max_bytes - total - 12 - len(encoded)
-                    # The write bound is whichever of the two byte limits is smaller: the
-                    # per-variable cap, or what the aggregate cap still allows. A value over
-                    # it stays in the namespace and is only left out of the payload.
-                    limit = min(max_variable_bytes, budget)
-                    buffer = io.BytesIO()
-                    try:
-                        SnapshotPickler(_CappedWriter(buffer, limit)).dump(value)
-                        blob = buffer.getvalue()
-                    except _SnapshotSizeLimitExceeded:
-                        reason = (
-                            "exceeds aggregate snapshot size cap"
-                            if budget < max_variable_bytes
-                            else "exceeds per-variable snapshot size cap"
-                        )
-                        skipped.append({"name": name, "reason": reason})
-                        continue
-                    except Exception as err:  # noqa: BLE001 - one unpicklable name must not abort the snapshot
-                        skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
-                        continue
-                    fh.write(len(encoded).to_bytes(4, "little"))
-                    fh.write(encoded)
-                    fh.write(len(blob).to_bytes(8, "little"))
-                    fh.write(blob)
-                    total += 12 + len(encoded) + len(blob)
-                    saved.append(name)
-                saved.sort()
-                manifest = {
-                    "version": 1,
-                    "savedNames": saved,
-                    "skipped": skipped,
-                    # The manifest schema keeps its pruning key; nothing prunes any more.
-                    "pruned": [],
-                    "bytes": total,
-                    "pythonVersion": sys.version.split()[0],
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                }
-                stage = "manifest write"
-                fh, manifest_tmp = stage_temp(manifest_path, "w")
-                with fh:
-                    json.dump(manifest, fh)
+                json.dump(manifest, fh)
         except BaseException as err:  # noqa: BLE001 - Exception -> error dict, rest propagates
             if not isinstance(err, Exception):
                 raise  # e.g. KeyboardInterrupt: clean up (outer finally), then propagate
