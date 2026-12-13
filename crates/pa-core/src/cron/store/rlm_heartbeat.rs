@@ -171,6 +171,10 @@ impl AgentCronJobStore {
                             };
                             next.next_run_at = None;
                             next.trigger_armed = true;
+                            // A trigger's "already fired" fact belongs to
+                            // the old form: switching forms starts fresh so
+                            // a once-run time job cannot suppress the event.
+                            next.last_run_at = None;
                         }
                         Err(_) => return job,
                     }
@@ -367,5 +371,43 @@ mod tests {
         assert_eq!(cancelled.len(), 1);
         assert_eq!(second.status, JobStatus::Active);
         assert_eq!(cancelled[0].status, JobStatus::Cancelled);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn switching_to_a_trigger_form_forgets_the_old_last_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000;
+        let mut rlm_input = input("watch pods", "every 10m", now);
+        rlm_input.source = Some("rlm_heartbeat".to_string());
+        let job = store.create_rlm_heartbeat(&rlm_input).unwrap();
+        let ran = store
+            .record_run_result(
+                &job.id,
+                &crate::cron::store::RecordRunOptions {
+                    now: Some(now + 1),
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(ran.last_run_at.is_some());
+
+        let switched = store
+            .update_rlm_heartbeat(
+                "live-1",
+                &job.id,
+                &RlmHeartbeatUpdate {
+                    trigger: Some("session:resume".to_string()),
+                    now: Some(now + 2),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched.trigger.as_deref(), Some("session:resume"));
+        assert_eq!(switched.last_run_at, None);
+        assert!(switched.trigger_armed);
     }
 }
