@@ -142,6 +142,34 @@ struct ExpandedMedia {
     decoded_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+enum RevalidateError {
+    Revoked,
+    Unavailable,
+}
+
+impl RevalidateError {
+    fn rejection(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Revoked => (
+                "revoked",
+                "plugin event authority changed while the event was being accepted",
+            ),
+            Self::Unavailable => (
+                "unavailable",
+                "session history is temporarily unavailable; retry the event",
+            ),
+        }
+    }
+
+    fn wake_warning(self) -> &'static str {
+        match self {
+            Self::Revoked => "wake skipped: authority changed after the row was recorded",
+            Self::Unavailable => "wake skipped: session history was temporarily unavailable",
+        }
+    }
+}
+
 impl PluginEvents {
     #[must_use]
     pub fn new(
@@ -444,19 +472,21 @@ impl PluginEvents {
         consent_id: &str,
         anchor: Option<&str>,
         handoff_token: Option<&str>,
-    ) -> Result<Option<String>, ()> {
+    ) -> Result<Option<String>, RevalidateError> {
         if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst)
             || !self.source_active(&producer.plugin, Some(producer.generation), source)
         {
-            return Err(());
+            return Err(RevalidateError::Revoked);
         }
-        let subscription = self.subscription(&producer.plugin, source).ok_or(())?;
+        let subscription = self
+            .subscription(&producer.plugin, source)
+            .ok_or(RevalidateError::Revoked)?;
         if !subscription.enabled
             || subscription.session_id != self.inner.session_id
             || subscription.consent_id != consent_id
             || subscription.source != source
         {
-            return Err(());
+            return Err(RevalidateError::Revoked);
         }
         if let Some(handoff_token) = handoff_token {
             // A stop/revoke removes the handoff. In-flight work that captured
@@ -475,16 +505,18 @@ impl PluginEvents {
                     && handoff.expires_at > now
             });
             if !live {
-                return Err(());
+                return Err(RevalidateError::Revoked);
             }
         }
         let mut session = self.inner.session.lock().await;
         // A hidden row can commit between the caller's refresh and this
         // commit. Fold it in before testing ancestry: otherwise the walk stops
         // at the unseen parent and a valid anchor looks like a branch change.
-        session.refresh_committed_entries().map_err(|_| ())?;
+        session
+            .refresh_committed_entries()
+            .map_err(|_| RevalidateError::Unavailable)?;
         if anchor.is_some_and(|anchor| !session.branch_contains(anchor)) {
-            return Err(());
+            return Err(RevalidateError::Revoked);
         }
         Ok(session.get_leaf_id().map(str::to_owned))
     }
@@ -1130,14 +1162,26 @@ impl PluginEvents {
         };
         let branch_ok = match branch {
             Ok(branch_ok) => branch_ok,
-            Err(error) => {
-                self.inner
+            Err(_error) => {
+                let mut state = self
+                    .inner
                     .state
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reserved
-                    .remove(&reservation);
-                return PluginEventReceipt::rejected("unavailable", error.to_string());
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.rejected += 1;
+                state.reserved.remove(&reservation);
+                state.record_outcome(
+                    &producer.plugin,
+                    source,
+                    &event.event_id,
+                    delivery,
+                    "rejected",
+                    Some("unavailable"),
+                );
+                return PluginEventReceipt::rejected(
+                    "unavailable",
+                    "session history is temporarily unavailable; retry the event",
+                );
             }
         };
         if !branch_ok {
@@ -1310,26 +1354,27 @@ impl PluginEvents {
                 handoff_token,
             )
             .await;
-        let Ok(branch_id) = revalidated else {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.rejected += 1;
-            state.reserved.remove(&reservation);
-            state.record_outcome(
-                &producer.plugin,
-                source,
-                &event.event_id,
-                delivery,
-                "rejected",
-                Some("revoked"),
-            );
-            return PluginEventReceipt::rejected(
-                "revoked",
-                "plugin event authority changed while the event was being accepted",
-            );
+        let branch_id = match revalidated {
+            Ok(branch_id) => branch_id,
+            Err(error) => {
+                let (reason, message) = error.rejection();
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.rejected += 1;
+                state.reserved.remove(&reservation);
+                state.record_outcome(
+                    &producer.plugin,
+                    source,
+                    &event.event_id,
+                    delivery,
+                    "rejected",
+                    Some(reason),
+                );
+                return PluginEventReceipt::rejected(reason, message);
+            }
         };
         let content = build_content(
             &producer.plugin,
@@ -1389,7 +1434,7 @@ impl PluginEvents {
             }
         };
         let wake = if delivery >= PluginEventMode::React {
-            if self
+            match self
                 .revalidate(
                     &producer,
                     source,
@@ -1398,23 +1443,27 @@ impl PluginEvents {
                     handoff_token,
                 )
                 .await
-                .is_ok()
             {
-                if self.deliver_wake(
-                    &producer,
-                    source,
-                    &event.event_id,
-                    &subscription.consent_id,
-                    Some(event_row_id),
-                    delivery,
-                ) {
-                    warnings.push("wake coalesced with a pending event for the same source".into());
+                Ok(_) => {
+                    if self.deliver_wake(
+                        &producer,
+                        source,
+                        &event.event_id,
+                        &subscription.consent_id,
+                        Some(event_row_id),
+                        delivery,
+                    ) {
+                        warnings
+                            .push("wake coalesced with a pending event for the same source".into());
+                    }
+                    "best-effort"
                 }
-                "best-effort"
-            } else {
-                // The row keeps its recorded delivery; authority moved before
-                // delivery, so only the best-effort wake is dropped.
-                "none"
+                Err(error) => {
+                    // The row is already durable. Keep acceptance and name the
+                    // dropped best-effort wake; never invite a duplicate publish.
+                    warnings.push(error.wake_warning().into());
+                    "skipped"
+                }
             }
         } else {
             "none"
@@ -1439,7 +1488,7 @@ impl PluginEvents {
             while state.recent.len() > MAX_DEDUP_ROWS {
                 state.recent.pop_front();
             }
-            if delivery >= PluginEventMode::React {
+            if delivery >= PluginEventMode::React && wake == "best-effort" {
                 let now = pa_agent::now_ms();
                 let key = (producer.plugin.clone(), source.to_string());
                 state.source_last_wake.insert(key.clone(), now);
@@ -2557,11 +2606,27 @@ mod tests {
     struct WakeWriter {
         log: Mutex<crate::session_log::SessionLog>,
         wake: Mutex<Option<String>>,
+        reads: Mutex<usize>,
+        fail_read_at: Mutex<Option<usize>>,
     }
 
     impl WakeWriter {
+        fn new(log: crate::session_log::SessionLog) -> Self {
+            Self {
+                log: Mutex::new(log),
+                wake: Mutex::new(None),
+                reads: Mutex::new(0),
+                fail_read_at: Mutex::new(None),
+            }
+        }
+
         fn arm(&self, id: &str) {
             *self.wake.lock().unwrap() = Some(id.to_owned());
+        }
+
+        fn fail_read_at(&self, nth: usize) {
+            *self.reads.lock().unwrap() = 0;
+            *self.fail_read_at.lock().unwrap() = Some(nth);
         }
 
         fn append_value(&self, value: &serde_json::Value) -> std::io::Result<()> {
@@ -2582,6 +2647,20 @@ mod tests {
             &self,
             cursor: &mut crate::session_log::ReadCursor,
         ) -> std::io::Result<Vec<FileEntry>> {
+            let read = {
+                let mut reads = self.reads.lock().unwrap();
+                *reads += 1;
+                let mut fail_at = self.fail_read_at.lock().unwrap();
+                if *fail_at == Some(*reads) {
+                    *fail_at = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if read {
+                return Err(std::io::Error::other("injected transient log read failure"));
+            }
             self.log
                 .lock()
                 .unwrap()
@@ -2663,10 +2742,7 @@ mod tests {
             log.append(&header, std::time::Instant::now()),
             crate::session_log::Outcome::Committed { .. }
         ));
-        let writer = Arc::new(WakeWriter {
-            log: Mutex::new(log),
-            wake: Mutex::new(None),
-        });
+        let writer = Arc::new(WakeWriter::new(log));
         let mut cursor = crate::session_log::ReadCursor::default();
         writer
             .log
@@ -2817,6 +2893,148 @@ mod tests {
 
     #[tokio::test]
     #[pa_test_scratch::pa_test]
+    async fn precommit_refresh_failure_is_retryable_without_a_row() {
+        let fixture = hidden_wake_fixture("refresh-precommit").await;
+        let before_leaf = fixture
+            .session
+            .lock()
+            .await
+            .get_leaf_id()
+            .unwrap()
+            .to_owned();
+        fixture.writer.fail_read_at(2);
+        let failed = fixture
+            .events
+            .publish_with_handoff(
+                &fixture.token,
+                PluginEventInput {
+                    event_id: "R1".into(),
+                    mode: Some("react".into()),
+                    text: Some("R1-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&failed, PluginEventReceipt::Rejected { reason, .. } if reason == "unavailable"),
+            "a transient refresh failure before commit is retryable, not revoked: {failed:?}"
+        );
+        assert!(fixture.wakes.0.lock().unwrap().is_empty());
+        {
+            let session = fixture.session.lock().await;
+            assert_eq!(session.get_leaf_id(), Some(before_leaf.as_str()));
+            let visible = serde_json::to_string(&session.active_context().messages).unwrap();
+            assert!(!visible.contains("R1-TEXT"), "{visible}");
+        }
+        let retried = fixture
+            .events
+            .publish_with_handoff(
+                &fixture.token,
+                PluginEventInput {
+                    event_id: "R1".into(),
+                    mode: Some("react".into()),
+                    text: Some("R1-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(retried, PluginEventReceipt::Accepted { .. }),
+            "{retried:?}"
+        );
+        let visible = {
+            let session = fixture.session.lock().await;
+            serde_json::to_string(&session.active_context().messages).unwrap()
+        };
+        assert_eq!(visible.matches("R1-TEXT").count(), 1, "{visible}");
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn postcommit_refresh_failure_keeps_the_row_and_reports_a_skipped_wake() {
+        let fixture = hidden_wake_fixture("refresh-postcommit").await;
+        fixture.writer.fail_read_at(4);
+        let receipt = fixture
+            .events
+            .publish_with_handoff(
+                &fixture.token,
+                PluginEventInput {
+                    event_id: "R2".into(),
+                    mode: Some("react".into()),
+                    text: Some("R2-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        match &receipt {
+            PluginEventReceipt::Accepted { wake, warnings, .. } => {
+                assert_eq!(
+                    wake, "skipped",
+                    "a committed row keeps acceptance and names the skipped wake: {receipt:?}"
+                );
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("temporarily unavailable")),
+                    "{warnings:?}"
+                );
+            }
+            other => panic!("expected accepted row, got {other:?}"),
+        }
+        assert!(fixture.wakes.0.lock().unwrap().is_empty());
+        let visible = {
+            let session = fixture.session.lock().await;
+            serde_json::to_string(&session.active_context().messages).unwrap()
+        };
+        assert_eq!(visible.matches("R2-TEXT").count(), 1, "{visible}");
+        let duplicate = fixture
+            .events
+            .publish_with_handoff(
+                &fixture.token,
+                PluginEventInput {
+                    event_id: "R2".into(),
+                    mode: Some("react".into()),
+                    text: Some("R2-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(duplicate, PluginEventReceipt::Duplicate { .. }),
+            "a committed row must acknowledge a retry as duplicate, not invite another publish: {duplicate:?}"
+        );
+        let next = fixture
+            .events
+            .publish_with_handoff(
+                &fixture.token,
+                PluginEventInput {
+                    event_id: "R3".into(),
+                    mode: Some("react".into()),
+                    text: Some("R3-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert_eq!(
+            accepted_wake(&next),
+            "best-effort",
+            "a skipped wake must not consume the source's pacing slot: {next:?}"
+        );
+        let visible = {
+            let session = fixture.session.lock().await;
+            serde_json::to_string(&session.active_context().messages).unwrap()
+        };
+        assert_eq!(visible.matches("R2-TEXT").count(), 1, "{visible}");
+        assert_eq!(visible.matches("R3-TEXT").count(), 1, "{visible}");
+    }
+
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
     async fn revocation_and_sibling_selection_still_reject_after_recovery() {
         let fixture = hidden_wake_fixture("hidden-wake-negative").await;
         let current = {
@@ -2924,6 +3142,10 @@ mod tests {
             "type":"message", "id":"root", "parentId":null,
             "message":{"role":"user", "content":"root", "timestamp":0},
         }));
+        push(json!({
+            "type":"message", "id":"sibling", "parentId":"root",
+            "message":{"role":"user", "content":"sibling", "timestamp":1},
+        }));
         let mut parent = Some("root".to_string());
         for index in 0..219 {
             let id = format!("user-{index}");
@@ -2949,10 +3171,7 @@ mod tests {
         let log =
             crate::session_log::SessionLog::open(dir.path(), "window", std::time::Instant::now())
                 .unwrap();
-        let writer = Arc::new(WakeWriter {
-            log: Mutex::new(log),
-            wake: Mutex::new(None),
-        });
+        let writer = Arc::new(WakeWriter::new(log));
         let mut cursor = crate::session_log::ReadCursor::default();
         writer
             .log
@@ -3016,7 +3235,7 @@ mod tests {
             matches!(second, PluginEventReceipt::Accepted { .. }),
             "{second:?}"
         );
-        let (leaf, visible) = {
+        let (mut leaf, visible) = {
             let session = session.lock().await;
             assert!(session.branch_contains("user-220"));
             assert!(session.branch_contains("wake-window"));
@@ -3028,6 +3247,66 @@ mod tests {
         let w1 = visible.find("W1-TEXT").expect("W1 visible");
         let w2 = visible.find("W2-TEXT").expect("W2 visible");
         assert!(w1 < w2, "{visible}");
+        let wakes_before = wakes.0.lock().unwrap().len();
+        {
+            let mut session = session.lock().await;
+            session.ensure_full_history().await.unwrap();
+            assert!(session.is_full_history(), "navigation hydrates the window");
+            session.branch("sibling");
+            assert!(!session.branch_contains("user-220"));
+            assert!(!session.branch_contains(&leaf));
+            let sibling_view = serde_json::to_string(&session.active_context().messages).unwrap();
+            assert!(!sibling_view.contains("W1-TEXT"), "{sibling_view}");
+            assert!(!sibling_view.contains("W2-TEXT"), "{sibling_view}");
+        }
+        let abandoned = events
+            .publish_with_handoff(
+                &handoff.token,
+                PluginEventInput {
+                    event_id: "W3".into(),
+                    mode: Some("react".into()),
+                    text: Some("W3-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&abandoned, PluginEventReceipt::Rejected { reason, .. } if reason == "revoked"),
+            "{abandoned:?}"
+        );
+        assert_eq!(wakes.0.lock().unwrap().len(), wakes_before);
+        {
+            let mut session = session.lock().await;
+            session.branch(&leaf);
+            assert!(session.branch_contains("user-220"));
+        }
+        let restored_event = events
+            .publish_with_handoff(
+                &handoff.token,
+                PluginEventInput {
+                    event_id: "W4".into(),
+                    mode: Some("react".into()),
+                    text: Some("W4-TEXT".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(restored_event, PluginEventReceipt::Accepted { .. }),
+            "{restored_event:?}"
+        );
+        leaf = {
+            let session = session.lock().await;
+            let leaf = session.get_leaf_id().unwrap().to_owned();
+            let visible = serde_json::to_string(&session.active_context().messages).unwrap();
+            assert!(visible.contains("W1-TEXT"), "{visible}");
+            assert!(visible.contains("W2-TEXT"), "{visible}");
+            assert!(visible.contains("W4-TEXT"), "{visible}");
+            assert!(!visible.contains("W3-TEXT"), "{visible}");
+            leaf
+        };
         drop(events);
         drop(session);
         drop(writer);
@@ -3036,6 +3315,7 @@ mod tests {
         assert!(restored.branch_ids().contains("user-220"));
         assert!(restored.branch_ids().contains("wake-window"));
         assert!(restored.branch_ids().contains(&leaf));
+        assert!(!restored.branch_ids().contains("sibling"));
         let reopened = SessionManager::open(dir.path(), dir.path(), &path).unwrap();
         assert_eq!(reopened.get_leaf_id(), Some(leaf.as_str()));
         let visible = serde_json::to_string(&reopened.active_context().messages).unwrap();
@@ -3061,10 +3341,7 @@ mod tests {
             log.append(&header, std::time::Instant::now()),
             crate::session_log::Outcome::Committed { .. }
         ));
-        let writer = Arc::new(WakeWriter {
-            log: Mutex::new(log),
-            wake: Mutex::new(None),
-        });
+        let writer = Arc::new(WakeWriter::new(log));
         let mut cursor = crate::session_log::ReadCursor::default();
         writer
             .log

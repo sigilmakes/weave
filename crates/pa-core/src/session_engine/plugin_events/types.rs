@@ -127,6 +127,7 @@ pub enum PluginEventReceipt {
         event_id: String,
         delivery: PluginEventMode,
         generation: String,
+        /// `best-effort`, `skipped`, or `none`.
         wake: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,

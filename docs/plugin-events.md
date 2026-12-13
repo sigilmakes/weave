@@ -124,7 +124,10 @@ Receipts are `accepted`, `duplicate`, or `rejected` with a `reason`:
 | `timeout`, `unavailable` | retry the same item with a bound |
 
 `accepted` means the row is durable. `wake` is `best-effort` for react/prompt
-(the row survives even if the wake is lost) and `none` for observe.
+(the row survives even if the wake is lost), `skipped` when a post-commit
+revalidation could not deliver the wake (the receipt warning names the cause),
+and `none` for observe. A pre-commit rejection with reason `unavailable` added
+no row; retry the same item. `revoked` still means stop and start again.
 
 ## Delivery and suppression
 
