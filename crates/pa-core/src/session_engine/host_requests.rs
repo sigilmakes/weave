@@ -238,6 +238,9 @@ pub fn handle_rlm_heartbeat_host_request(
             let interval = string_field("interval")?;
             let schedule = string_field("schedule")?;
             let trigger = string_field("trigger")?;
+            if interval.is_some() && schedule.is_some() {
+                anyhow::bail!("rlm_heartbeat.create accepts either interval or schedule, not both");
+            }
             if trigger.is_some() && (interval.is_some() || schedule.is_some()) {
                 anyhow::bail!(
                     "rlm_heartbeat.create accepts either trigger or a time schedule, not both"
@@ -275,6 +278,9 @@ pub fn handle_rlm_heartbeat_host_request(
             let interval = string_field("interval")?;
             let schedule = string_field("schedule")?;
             let trigger = string_field("trigger")?;
+            if interval.is_some() && schedule.is_some() {
+                anyhow::bail!("rlm_heartbeat.update accepts either interval or schedule, not both");
+            }
             if trigger.is_some() && (interval.is_some() || schedule.is_some()) {
                 anyhow::bail!(
                     "rlm_heartbeat.update accepts either trigger or a time schedule, not both"
@@ -618,7 +624,17 @@ mod tests {
             resumed.response["heartbeat"]["next_run_at"].as_str(),
             Some(next)
         );
-        // The two names for the schedule field are mutually exclusive.
+        // The two names for the schedule field are mutually exclusive, on
+        // create and on update alike.
+        let error = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({ "instruction": "check the build", "interval": "every 5m", "schedule": "every 10m" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("either interval or schedule"));
         let error = handle_rlm_heartbeat_host_request(
             "rlm_heartbeat.update",
             &json!({ "id": id, "interval": "every 5m", "schedule": "every 10m" }),
