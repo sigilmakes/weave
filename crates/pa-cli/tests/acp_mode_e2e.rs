@@ -915,6 +915,104 @@ fn acp_mode_daemon_unreachable_exits_1_without_fallback() {
     );
 }
 
+#[cfg(unix)]
+#[pa_test_scratch::pa_test]
+#[test]
+fn acp_resource_flags_refuse_a_compatible_old_daemon_before_create() {
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let peer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept the CLI probe: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let hello = json!({
+            "type": "daemon_hello",
+            "protocol": {
+                "name": pa_types::daemon::DAEMON_PROTOCOL_NAME,
+                "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+            },
+            "schemaId": pa_types::daemon::DAEMON_SCHEMA_ID,
+            "clientId": "compatible-old-peer",
+            "serverCapabilities": [],
+        });
+        writeln!(stream, "{hello}").unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut commands = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => commands.push(line.trim().to_string()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    panic!("the CLI kept the probe connection open after refusing");
+                }
+                Err(error) => panic!("read the CLI probe: {error}"),
+            }
+        }
+        commands
+    });
+    std::fs::write(
+        home.path().join("worker-script.json"),
+        json!({ "engine": "faux", "responses": [] }).to_string(),
+    )
+    .unwrap();
+
+    let output = daemon_attached_command(
+        home.path(),
+        &socket,
+        &["--mode", "acp", "--no-session", "--no-skills"],
+    )
+    .output()
+    .expect("binary present");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "exit 1: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "no ACP frames on stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("too old"), "{stderr}");
+    for flag in ["--no-skills", "--no-prompt-templates", "--no-context-files"] {
+        assert!(stderr.contains(flag), "{stderr}");
+    }
+    assert!(
+        stderr.contains("No shutdown or replacement was attempted"),
+        "{stderr}"
+    );
+    assert!(
+        peer.join().unwrap().is_empty(),
+        "the refusal happens before create"
+    );
+}
+
 #[pa_test_scratch::pa_test]
 #[test]
 fn acp_daemon_attached_cancels_mid_turn() {

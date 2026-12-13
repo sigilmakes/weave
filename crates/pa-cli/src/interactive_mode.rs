@@ -15,7 +15,9 @@ use pa_tui::interactive::{InteractiveOptions, ModelSelection, SessionSelection, 
 
 mod daemon;
 
-pub use daemon::{ensure_daemon_running, ensure_daemon_running_with};
+pub use daemon::{
+    ensure_daemon_running, ensure_daemon_running_for_resource_flags, ensure_daemon_running_with,
+};
 
 mod onboarding;
 
@@ -40,8 +42,15 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
         .enable_all()
         .build()
         .context("build the interactive runtime")?;
+    let resource_flags =
+        tui_options.no_skills || tui_options.no_prompt_templates || tui_options.no_context_files;
     runtime.block_on(async {
-        ensure_daemon_running(&tui_options.socket_path, &tui_options.cwd).await?;
+        if resource_flags {
+            ensure_daemon_running_for_resource_flags(&tui_options.socket_path, &tui_options.cwd)
+                .await?;
+        } else {
+            ensure_daemon_running(&tui_options.socket_path, &tui_options.cwd).await?;
+        }
         // `wv agents` and bare `--resume` open the agents view
         // (TS `agentsViewRequested`); the view then opens sessions, and a
         // session exits back into the view until the user exits it. TS gates

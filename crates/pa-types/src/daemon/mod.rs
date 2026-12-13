@@ -15,6 +15,11 @@ pub const DAEMON_PROTOCOL_VERSION: u64 = 7;
 /// Older peers retain the compacted projection and omit unsupported commands.
 pub const DAEMON_SCHEMA_REVISION: u64 = 32;
 pub const DAEMON_SCHEMA_ID: &str = "protocol-7-schema-32-model-refresh";
+/// The supervisor honors the create-time resource-suppression keys
+/// (`noSkills`, `noPromptTemplates`, `noContextFiles`). A daemon that shares
+/// the protocol and schema but predates this capability ignores those keys,
+/// so a client that sets one must require the capability before create.
+pub const RESOURCE_FLAG_SUPPRESSION_CAPABILITY: &str = "resource_flag_suppression";
 
 pub type DaemonClientId = String;
 pub type DaemonCommandId = String;

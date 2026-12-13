@@ -51,6 +51,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "heartbeat_management",
             "model_catalog",
             "model_refresh",
+            "resource_flag_suppression",
             "plugin_commands",
             "side_question_transcript",
             "transient_bash",

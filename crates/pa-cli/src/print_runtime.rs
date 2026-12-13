@@ -95,9 +95,21 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     // honor it or it would target another install's default socket and
     // treat the schema mismatch as a stale daemon).
     let socket_path = crate::config::resolve_daemon_socket_path(options.daemon_socket.as_deref());
-    crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+    let resource_flags = options.config.no_skills
+        || options.config.no_prompt_templates
+        || options.config.no_context_files;
+    if resource_flags {
+        crate::interactive_mode::ensure_daemon_running_for_resource_flags(
+            &socket_path,
+            &options.config.cwd,
+        )
         .await
         .map_err(|error| format!("{error:#}"))?;
+    } else {
+        crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    }
     let (actual_cwd, create) = daemon_acp_create(options)?;
     pa_daemon::acp::daemon::run_daemon_attached_acp_mode(pa_daemon::acp::daemon::DaemonAcpOptions {
         socket_path,
