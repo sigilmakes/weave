@@ -697,10 +697,6 @@ impl Worker {
                     worker_token,
                 },
                 herdr: std::sync::Arc::clone(&herdr_slot),
-                plugin_events: agent_engine
-                    .as_ref()
-                    .and_then(|engine| engine.plugin_events_now()),
-                agent_engine: agent_engine.clone(),
             };
             tokio::spawn(async move {
                 runner.run().await;

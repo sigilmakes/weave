@@ -309,6 +309,20 @@ impl SessionUi {
             self.plain_row("No active plugin event sources.", view);
             return Ok(());
         }
+        if let Some(counters) = data.get("counters") {
+            let min = counters
+                .get("wakeMinIntervalMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let per_hour = counters
+                .get("wakePerSourcePerHour")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.plain_row(
+                &format!("Wake pacing: {min} ms minimum per source, {per_hour} per source/hour"),
+                view,
+            );
+        }
         for entry in sources {
             let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
             let source = entry.get("source").and_then(Value::as_str).unwrap_or("?");
@@ -339,7 +353,21 @@ impl SessionUi {
                     )
                 },
             );
-            self.plain_row(&format!("{plugin}/{source}: {state}"), view);
+            let pacing = data
+                .get("wakePacing")
+                .and_then(|pacing| pacing.get(format!("{plugin}/{source}")))
+                .map_or_else(String::new, |pacing| {
+                    let wakes = pacing
+                        .get("wakesThisHour")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let reason = pacing
+                        .get("lastSuppressed")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, |reason| format!("; last suppressed: {reason}"));
+                    format!(" ({wakes} wakes/hour{reason})")
+                });
+            self.plain_row(&format!("{plugin}/{source}: {state}{pacing}"), view);
         }
         Ok(())
     }

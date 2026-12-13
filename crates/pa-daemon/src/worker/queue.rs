@@ -696,12 +696,12 @@ fn admit_plugin_event_wake(
     work_notify: &Notify,
     wake: &pa_core::session_engine::plugin_events::PluginEventWake,
     session_is_closed: impl Fn() -> bool,
-) {
+) -> bool {
     let mut core = core
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if session_is_closed() {
-        return;
+        return false;
     }
     let same_branch = wake.branch_id.as_deref().is_none_or(|branch| {
         core.store
@@ -709,20 +709,25 @@ fn admit_plugin_event_wake(
             .is_some_and(|store| store.branch_contains(branch))
     });
     if !same_branch {
-        return;
+        return false;
     }
     let prefix = format!("{}@{}@", wake.plugin, wake.source);
+    let mut coalesced = false;
     core.steering.retain(|item| {
-        !item.queue_key.as_deref().is_some_and(|key| {
+        let hit = item.queue_key.as_deref().is_some_and(|key| {
             key.starts_with(PLUGIN_EVENT_WAKE_PREFIX)
                 && key[PLUGIN_EVENT_WAKE_PREFIX.len()..].starts_with(&prefix)
-        })
+        });
+        coalesced |= hit;
+        !hit
     });
     core.follow_up.retain(|item| {
-        !item.queue_key.as_deref().is_some_and(|key| {
+        let hit = item.queue_key.as_deref().is_some_and(|key| {
             key.starts_with(PLUGIN_EVENT_WAKE_PREFIX)
                 && key[PLUGIN_EVENT_WAKE_PREFIX.len()..].starts_with(&prefix)
-        })
+        });
+        coalesced |= hit;
+        !hit
     });
     let busy = core.busy;
     let queue_key = format!(
@@ -769,16 +774,17 @@ fn admit_plugin_event_wake(
     // The queue row alone does not start anything: an idle worker needs the
     // same notify the user-prompt and bash-completion paths use.
     work_notify.notify_one();
+    coalesced
 }
 
 impl pa_core::session_engine::plugin_events::PluginEventWakeSink for EventWakeSink {
-    fn deliver(&self, wake: pa_core::session_engine::plugin_events::PluginEventWake) {
+    fn deliver(&self, wake: pa_core::session_engine::plugin_events::PluginEventWake) -> bool {
         let Some(engine) = self.engine.upgrade() else {
-            return;
+            return false;
         };
         admit_plugin_event_wake(&self.core, &self.work_notify, &wake, || {
             engine.session_is_closed()
-        });
+        })
     }
 
     fn cancel(&self, plugin: &str, source: &str) {

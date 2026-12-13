@@ -30,8 +30,6 @@ pub(super) struct TurnRunner {
     /// runner reads it at every boundary so a create-time rebind is always
     /// current.
     pub(super) herdr: std::sync::Arc<std::sync::Mutex<crate::herdr::HerdrReporter>>,
-    pub(super) plugin_events: Option<Arc<pa_core::session_engine::plugin_events::PluginEvents>>,
-    pub(super) agent_engine: Option<Arc<crate::agent_engine::AgentSessionEngine>>,
 }
 
 /// The idle-passivation context on the turn runner: the worker token
@@ -73,15 +71,6 @@ impl TurnRunner {
                     core.active_event_source = items
                         .iter()
                         .find_map(super::queue::plugin_event_wake_source);
-                    if core.active_event_source.is_none() {
-                        if let Some(events) = self.plugin_events.clone().or_else(|| {
-                            self.agent_engine
-                                .as_ref()
-                                .and_then(|engine| engine.plugin_event_core_now())
-                        }) {
-                            events.note_human_turn();
-                        }
-                    }
                     core.running_admission_ids = items
                         .iter()
                         .filter_map(|item| item.admission_id.clone())
@@ -96,15 +85,6 @@ impl TurnRunner {
                     core.active_event_source = items
                         .iter()
                         .find_map(super::queue::plugin_event_wake_source);
-                    if core.active_event_source.is_none() {
-                        if let Some(events) = self.plugin_events.clone().or_else(|| {
-                            self.agent_engine
-                                .as_ref()
-                                .and_then(|engine| engine.plugin_event_core_now())
-                        }) {
-                            events.note_human_turn();
-                        }
-                    }
                     core.running_admission_ids = items
                         .iter()
                         .filter_map(|item| item.admission_id.clone())

@@ -38,7 +38,9 @@ Modes form a ceiling: `observe < react < prompt`. A producer may request a
 lower mode per event. An omitted `mode` follows the effective grant: the lower
 of the live subscription and the handoff ceiling. A mode-only `/events` change updates every live handoff for that source on the
 current branch path in place (sibling-branch tokens are untouched), so an
-active watch follows it without a restart.
+active watch follows it without a restart. Lowering either path to `observe`
+cancels a pending wake for that exact source; the event row stays canonical and
+the subscription and live token remain valid for a later raise.
 `/events <mode> <plugin>/<source> --media` is the host way to enable media on an active watch; omitting `--media`
 preserves an enabled media grant. This is a host-owned
 grant update; an external producer holding the token cannot change it, and an
@@ -135,15 +137,21 @@ reads all event rows. This slice has no queue-depth rejection: the coalesced
 wake is the backpressure. `#204`'s 64-item overflow reason is not produced;
 record it as a divergence.
 
-Wakes are suppressed to `observe` with a warning under these conditions:
+Wakes are paced per `(plugin, source)` so one noisy feed cannot consume another
+source's allowance. A 15 second clip cadence is 240 wakes per hour, so the
+allowance is 240 wakes per source per rolling hour; the session-wide publish
+bucket (10 per minute, burst 5) remains the aggregate backstop. Wakes are
+suppressed to `observe` with a warning under these conditions:
 
-- 2 second minimum interval;
-- 6 consecutive event-triggered turns without a human turn;
-- 20 wakes per hour;
+- the same source woke a turn less than 2 seconds ago (`pacing`);
+- the source has used 240 wakes in the rolling hour (`source-hourly`);
 - a publish from the same plugin/source that caused the running event turn
   (`self-delivery-suppressed`).
 
-Suppression never drops the durable row.
+A busy session coalesces a burst into one pending wake; the receipt notes the
+coalesced wake. Suppression never drops the durable row. `/events` reports the
+effective pacing constants and per-source `wakesThisHour` and
+`lastSuppressed` reason under `wakePacing`.
 
 ## Context projection
 

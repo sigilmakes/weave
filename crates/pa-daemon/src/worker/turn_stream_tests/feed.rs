@@ -78,8 +78,6 @@ fn live_feed_runner(engine: Arc<dyn SessionEngine>, socket: std::path::PathBuf) 
         work_notify: Arc::new(Notify::new()),
         idle_notify: Arc::new(Notify::new()),
         events,
-        plugin_events: None,
-        agent_engine: None,
         engine,
         active_session_id: "feed-session".to_string(),
         roster_pushes,

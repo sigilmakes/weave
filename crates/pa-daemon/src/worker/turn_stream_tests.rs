@@ -63,8 +63,6 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         work_notify: Arc::new(Notify::new()),
         idle_notify: Arc::new(Notify::new()),
         events: Arc::new(EventPump::new()),
-        plugin_events: None,
-        agent_engine: None,
         engine,
         recovery: Arc::new(Mutex::new(None)),
         active_session_id: "burst-session".to_string(),

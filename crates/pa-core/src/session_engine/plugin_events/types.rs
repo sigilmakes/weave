@@ -16,9 +16,10 @@ pub const MAX_SUBSCRIPTIONS: usize = 32;
 /// feature-length run of 15 s clips with margin.
 pub const MAX_SESSION_EVENT_STORAGE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_DEDUP_ROWS: usize = 128;
-pub const MAX_EVENT_WAKES_PER_HOUR: usize = 20;
+/// Per-source pacing: a 15 s feed is 240 events/hour. The aggregate publish
+/// token bucket (10/min, burst 5) remains the session-wide backstop.
+pub const MAX_EVENT_WAKES_PER_SOURCE_PER_HOUR: usize = 240;
 pub const MIN_EVENT_WAKE_INTERVAL_MS: i64 = 2_000;
-pub const MAX_CONSECUTIVE_EVENT_WAKES: usize = 6;
 pub const MAX_CONTEXT_EVENT_ROWS: usize = 16;
 pub const MAX_CONTEXT_EVENT_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_CONTEXT_EVENT_MEDIA_ROWS: usize = 4;
