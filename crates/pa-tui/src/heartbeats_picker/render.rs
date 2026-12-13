@@ -78,11 +78,14 @@ fn human_schedule_pair(entry: &HeartbeatEntry) -> String {
 /// The interval-column value: the trigger form for a trigger hook, else
 /// the interpreted time schedule.
 pub(super) fn schedule_label(entry: &HeartbeatEntry) -> String {
-    entry
-        .job
-        .trigger
-        .clone()
-        .unwrap_or_else(|| human_schedule(&entry.job.schedule_expression))
+    let Some(trigger) = entry.job.trigger.as_deref() else {
+        return human_schedule(&entry.job.schedule_expression);
+    };
+    if entry.job.trigger_armed {
+        trigger.to_string()
+    } else {
+        format!("{trigger} (disarmed)")
+    }
 }
 
 /// Render a `(label, value)` detail block: the dim label column padded
