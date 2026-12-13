@@ -327,35 +327,22 @@ impl QueueHooks {
         }
     }
 
-    /// Observe a worker bind: a brand-new session fires `session:start`,
-    /// an opened one `session:resume`. `lastRunAt` makes either fire once
-    /// per session, across worker restarts.
-    pub(crate) fn observe_session(&self, resumed: bool, now: u64) {
+    /// Observe the bind of an existing session. `lastRunAt` keeps the
+    /// resume prompt once per session across worker restarts.
+    pub(crate) fn observe_resume(&self, now: u64) {
         let Some(active_session_id) = self.trigger_session_id() else {
             return;
         };
-        let wanted = if resumed {
-            HookTrigger::SessionResume
-        } else {
-            HookTrigger::SessionStart
-        };
         for job in self.store.list_hook_triggers(&active_session_id) {
-            let Some(trigger) = job
+            let is_resume = job
                 .trigger
                 .as_deref()
                 .and_then(|text| HookTrigger::parse(text).ok())
-            else {
-                continue;
-            };
-            if trigger != wanted || job.last_run_at.is_some() {
+                == Some(HookTrigger::SessionResume);
+            if !is_resume || job.last_run_at.is_some() {
                 continue;
             }
-            let detail = if resumed {
-                "Session resumed."
-            } else {
-                "Session started."
-            };
-            self.fire_trigger_job(&job, detail, now, None);
+            self.fire_trigger_job(&job, "Session resumed.", now, None);
         }
     }
 
@@ -796,9 +783,9 @@ impl ScheduledJobs {
         self.idle_notify.notify_one();
     }
 
-    /// Observe a worker bind (`false` fresh, `true` reopened).
-    pub(crate) fn observe_session(&self, resumed: bool) {
-        self.hooks.observe_session(resumed, crate::util::now_ms());
+    /// Observe the bind of an existing session.
+    pub(crate) fn observe_resume(&self) {
+        self.hooks.observe_resume(crate::util::now_ms());
         self.idle_notify.notify_one();
     }
 

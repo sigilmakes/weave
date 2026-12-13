@@ -15,8 +15,6 @@ pub const CONTEXT_TRIGGER_COOLDOWN_MS: u64 = 60_000;
 /// One session or context event a hook can observe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookTrigger {
-    /// The first worker bind for a brand-new session.
-    SessionStart,
     /// A worker bind that opened an existing session.
     SessionResume,
     /// A settled turn with no attached client for at least this long.
@@ -28,7 +26,7 @@ pub enum HookTrigger {
 }
 
 impl HookTrigger {
-    /// Parse the stored trigger form (`session:start`, `idle:5m`,
+    /// Parse the stored trigger form (`session:resume`, `idle:5m`,
     /// `context:75`, `context:75:10`, `compaction:settled`).
     ///
     /// # Errors
@@ -38,7 +36,6 @@ impl HookTrigger {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let text = text.trim();
         match text {
-            "session:start" => return Ok(Self::SessionStart),
             "session:resume" => return Ok(Self::SessionResume),
             "compaction:settled" => return Ok(Self::CompactionSettled),
             _ => {}
@@ -83,7 +80,7 @@ impl HookTrigger {
             });
         }
         anyhow::bail!(
-            "Unknown hook trigger. Use session:start, session:resume, idle:<duration>, context:<1-100>, or compaction:settled"
+            "Unknown hook trigger. Use session:resume, idle:<duration>, context:<1-100>, or compaction:settled"
         )
     }
 
@@ -91,7 +88,6 @@ impl HookTrigger {
     #[must_use]
     pub fn canonical(&self) -> String {
         match self {
-            Self::SessionStart => "session:start".to_string(),
             Self::SessionResume => "session:resume".to_string(),
             Self::Idle { interval_ms } => format!("idle:{}", format_trigger_duration(*interval_ms)),
             Self::Context {
@@ -112,12 +108,6 @@ impl HookTrigger {
     #[must_use]
     pub fn is_context(&self) -> bool {
         matches!(self, Self::Context { .. } | Self::CompactionSettled)
-    }
-
-    /// Whether this trigger is observed at a worker bind (`start`/`resume`).
-    #[must_use]
-    pub fn is_session(&self) -> bool {
-        matches!(self, Self::SessionStart | Self::SessionResume)
     }
 }
 
@@ -205,7 +195,6 @@ mod tests {
     #[test]
     fn trigger_forms_round_trip() {
         for text in [
-            "session:start",
             "session:resume",
             "idle:10s",
             "idle:5m",

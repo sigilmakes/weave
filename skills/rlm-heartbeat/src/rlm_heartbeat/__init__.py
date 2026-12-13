@@ -46,8 +46,8 @@ async def create(
     one-shot delay ("in 20m"), or a local one-shot time
     ("at 2026-12-12 14:30"). `interval` is the older name for the same
     field; pass one or the other, not both. `trigger` is the alternative to
-    a time schedule: "session:start", "session:resume", "idle:5m",
-    "context:75", or "compaction:settled".
+    a time schedule: "session:resume", "idle:5m", "context:75", or
+    "compaction:settled".
 
     delivery_mode controls how the scheduled prompt is delivered when the
     session is busy: "steer" (default) interrupts the current turn, "follow_up"

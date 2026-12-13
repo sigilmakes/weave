@@ -301,10 +301,7 @@ async fn session_resume_fires_once_even_across_a_worker_restart() {
     let hooks = make_hooks(&core, &store, Some(&engine));
     let job = trigger(&store, "session:resume", 1_700_000_000_000);
 
-    hooks.observe_session(false, 1_700_000_000_000);
-    assert!(drain(&core).is_empty(), "a fresh session is not a resume");
-
-    hooks.observe_session(true, 1_700_000_001_000);
+    hooks.observe_resume(1_700_000_001_000);
     let fired = drain(&core);
     assert_eq!(fired.len(), 1);
     assert!(fired[0].message.contains("Session resumed."));
@@ -318,7 +315,7 @@ async fn session_resume_fires_once_even_across_a_worker_restart() {
     // A replacement/restart rebinds the same row: no second resume.
     let restarted_core = test_core();
     let restarted_hooks = make_hooks(&restarted_core, &store, Some(&engine));
-    restarted_hooks.observe_session(true, 1_700_000_002_000);
+    restarted_hooks.observe_resume(1_700_000_002_000);
     assert!(drain(&restarted_core).is_empty());
     let row = store
         .list()
@@ -330,32 +327,22 @@ async fn session_resume_fires_once_even_across_a_worker_restart() {
 
 #[tokio::test]
 #[pa_test_scratch::pa_test]
-async fn session_start_fires_once_and_not_on_a_restart() {
+async fn session_resume_stays_isolated_to_its_session() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = test_store(dir.path());
-    let core = test_core();
     let engine: Arc<dyn SessionEngine> = Arc::new(UsageEngine {
         percent: Mutex::new(10.0),
     });
-    let hooks = make_hooks(&core, &store, Some(&engine));
-    let job = trigger(&store, "session:start", 1_700_000_000_000);
+    trigger(&store, "session:resume", 1_700_000_000_000);
 
-    hooks.observe_session(false, 1_700_000_000_000);
-    let fired = drain(&core);
-    assert_eq!(fired.len(), 1);
-    assert!(fired[0].message.contains("Session started."));
-    let row = store
-        .list()
-        .into_iter()
-        .find(|candidate| candidate.id == job.id)
-        .unwrap();
-    assert_eq!(row.run_count, 1);
-
-    // A replacement worker on the same session is a resume, not a new start.
-    let restarted_core = test_core();
-    let restarted_hooks = make_hooks(&restarted_core, &store, Some(&engine));
-    restarted_hooks.observe_session(true, 1_700_000_002_000);
-    assert!(drain(&restarted_core).is_empty());
+    let other_core = test_core();
+    other_core.lock().unwrap().active_session_id = "live-2".to_string();
+    let other_hooks = make_hooks(&other_core, &store, Some(&engine));
+    other_hooks.observe_resume(1_700_000_001_000);
+    assert!(
+        drain(&other_core).is_empty(),
+        "another session must not fire it"
+    );
 }
 
 #[tokio::test]

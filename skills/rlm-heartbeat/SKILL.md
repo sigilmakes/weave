@@ -42,8 +42,8 @@ skipped while the daemon was down (the first due occurrence still fires once).
 
 Pass `trigger` instead of a time schedule:
 
-- `session:start` / `session:resume` — once per session at a worker bind;
-  a restart inside the same session does not fire it again.
+- `session:resume` — once per resumed session at a worker bind; a restart
+  inside the same session does not fire it again.
 - `idle:5m` — once per idle interval, where idle means a settled turn with
   no attached client. Activity and attachment re-arm the interval.
 - `context:75` — once when usage crosses 75%; it re-arms only after usage

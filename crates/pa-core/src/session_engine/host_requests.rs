@@ -691,4 +691,26 @@ mod tests {
             .to_string()
             .contains("either trigger or a time schedule"));
     }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn session_resume_registers_through_the_public_create_request() {
+        let store = heartbeat_store();
+        let bind = binding();
+        let created = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({
+                "instruction": "summarize what changed",
+                "trigger": "session:resume"
+            }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        let heartbeat = created.response.get("heartbeat").cloned().unwrap();
+        assert_eq!(heartbeat["trigger"], "session:resume");
+        assert_eq!(heartbeat["trigger_armed"], true);
+        assert_eq!(heartbeat["next_run_at"], Value::Null);
+    }
 }
