@@ -360,13 +360,9 @@ impl PluginEvents {
 
     /// The current leaf's root-to-leaf ids. Event rows are projected only
     /// when their recorded branch anchor is on this path.
-    pub async fn branch_ids(&self) -> std::collections::HashSet<String> {
+    pub async fn branch_ids(&self) -> Option<std::collections::HashSet<String>> {
         let session = self.inner.session.lock().await;
-        session
-            .get_branch(None)
-            .into_iter()
-            .filter_map(|entry| entry.id().map(str::to_owned))
-            .collect()
+        session.branch_ids_if_loaded()
     }
 
     /// Whether one canonical event row is part of the current model view.
@@ -374,7 +370,7 @@ impl PluginEvents {
     pub fn projects(
         &self,
         details: &Value,
-        branch_ids: &std::collections::HashSet<String, impl std::hash::BuildHasher>,
+        branch_ids: Option<&std::collections::HashSet<String, impl std::hash::BuildHasher>>,
     ) -> bool {
         let Some(plugin) = details.get("plugin").and_then(Value::as_str) else {
             return false;
@@ -392,7 +388,7 @@ impl PluginEvents {
         let Some(branch) = details.get("branchId").and_then(Value::as_str) else {
             return false;
         };
-        if !branch_ids.contains(branch) {
+        if branch_ids.is_some_and(|ids| !ids.contains(branch)) {
             return false;
         }
         let state = self
@@ -529,7 +525,7 @@ impl PluginEvents {
                 && handoff
                     .branch_id
                     .as_deref()
-                    .is_none_or(|branch| branch_ids.contains(branch))
+                    .is_none_or(|branch| branch_ids.as_ref().is_none_or(|ids| ids.contains(branch)))
             {
                 handoff.mode = subscription.mode;
                 handoff.allow_media = subscription.allow_media;

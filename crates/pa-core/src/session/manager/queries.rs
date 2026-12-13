@@ -446,6 +446,23 @@ impl SessionManager {
             })
             .flatten()
     }
+    /// The live leaf's root-to-leaf ids when the full history is loaded.
+    ///
+    /// A window-backed manager retains only recent rows; an anchor older than
+    /// the window cannot be classified, so callers filter only on `Some`.
+    #[must_use]
+    pub fn branch_ids_if_loaded(&self) -> Option<std::collections::HashSet<String>> {
+        if self.window.is_some() {
+            return None;
+        }
+        Some(
+            self.get_branch(None)
+                .into_iter()
+                .filter_map(|entry| entry.id().map(str::to_owned))
+                .collect(),
+        )
+    }
+
     /// Look up an entry by id (file position index).
     ///
     /// # Panics
