@@ -118,6 +118,9 @@ fn spawn_daemon(mut launcher: Command, socket: &Path, agent_dir: &Path) -> Daemo
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    /// `roster_update` pushes read while awaiting a response: the supervisor's own
+    /// announcement of a session's passivation, kept rather than dropped.
+    roster_updates: Vec<serde_json::Value>,
 }
 
 impl Client {
@@ -136,6 +139,7 @@ impl Client {
         let mut client = Client {
             reader: BufReader::new(stream),
             writer: write_stream,
+            roster_updates: Vec::new(),
         };
         let hello = client.read_line();
         (client, hello)
@@ -181,8 +185,44 @@ impl Client {
         loop {
             assert!(Instant::now() < deadline, "no response for id {id}");
             let line = self.read_line();
+            if line["type"] == "roster_update" {
+                self.roster_updates.push(line);
+                continue;
+            }
             if line.get("id").and_then(|v| v.as_str()) == Some(id) {
                 return line;
+            }
+        }
+    }
+
+    /// Subscribe this client to the supervisor's roster pushes.
+    fn subscribe_roster(&mut self) {
+        self.send_command("roster", &serde_json::json!({ "type": "roster_subscribe" }));
+        let subscribed = self.read_response("roster");
+        assert_eq!(
+            subscribed["success"], true,
+            "roster_subscribe: {subscribed}"
+        );
+    }
+
+    /// The supervisor's own stop announcement for `session_id`: a `roster_update`
+    /// that passivates the session's row. The kill's reply is a forward ack; this
+    /// push is the observable settle, so no poll decides when the stop happened.
+    fn wait_passivated(&mut self, session_id: &str, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            for line in self.roster_updates.drain(..) {
+                if roster_passivated(&line, session_id) {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no roster passivation for {session_id} within {budget:?}"
+            );
+            let line = self.read_line();
+            if line["type"] == "roster_update" {
+                self.roster_updates.push(line);
             }
         }
     }
@@ -207,6 +247,21 @@ fn worker_pid(agent_dir: &Path, socket_path: &Path, worker_id: &str) -> Option<u
         .map(|p| p as u32)
 }
 
+/// The supervisor's stop announcement: a `roster_update` whose entry for
+/// `session_id` has left the live statuses (`status: "inactive"`), or a
+/// removal keyed by the same id.
+fn roster_passivated(update: &serde_json::Value, session_id: &str) -> bool {
+    update["removed"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(session_id)))
+        || update["changed"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["summary"]["sessionId"].as_str() == Some(session_id)
+                    && entry["status"] == serde_json::json!("inactive")
+            })
+        })
+}
+
 #[track_caller]
 fn wait_until(deadline: Duration, mut probe: impl FnMut() -> bool) {
     let end = Instant::now() + deadline;
@@ -220,6 +275,10 @@ fn wait_until(deadline: Duration, mut probe: impl FnMut() -> bool) {
 }
 
 const CYCLES: usize = 20;
+/// Failure cap for one stop's passivation push. The push is the synchronisation;
+/// this budget only bounds a broken supervisor, so it is far above the observed
+/// settle (tens of milliseconds, even with every core busy).
+const STOP_SETTLE_BUDGET: Duration = Duration::from_secs(10);
 /// fds that may legitimately sit open on top of the steady state.
 const FD_SLACK: usize = 6;
 
@@ -234,6 +293,7 @@ fn supervisor_fd_count_stable_across_session_cycles() {
     let supervisor_pid = daemon.child.id();
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
+    client.subscribe_roster();
 
     let script_path = dir.path().join("script.json");
     std::fs::write(
@@ -264,6 +324,12 @@ fn supervisor_fd_count_stable_across_session_cycles() {
             .as_str()
             .or_else(|| created["data"]["sessionId"].as_str())
             .expect("session id")
+            .to_string();
+        // The roster keys a row by its durable id; `data.id` is the active (worker)
+        // id the wire commands address.
+        let durable_id = created["data"]["sessionId"]
+            .as_str()
+            .unwrap_or(&session_id)
             .to_string();
         let pid = worker_pid(&agent_dir, &socket, &session_id).expect("worker pid from descriptor");
         assert_ne!(pid, supervisor_pid);
@@ -306,18 +372,23 @@ fn supervisor_fd_count_stable_across_session_cycles() {
         let killed = client.read_response(&format!("k{cycle}"));
         assert_eq!(killed["success"], true, "kill failed: {killed}");
 
-        // The kill settles asynchronously: the worker exits and the roster drops the row;
-        // sample only once both are observed, so a slow reap cannot fake stability.
-        wait_until(Duration::from_secs(10), || {
-            fd_snapshot(pid).is_empty() || worker_pid(&agent_dir, &socket, &session_id).is_none()
-        });
-        wait_until(Duration::from_secs(10), || {
-            client.send_command("l", &serde_json::json!({ "type": "list" }));
-            let list = client.read_response("l");
+        // The kill's reply is a forward ack; the supervisor's passivation push is the
+        // settle. `finalize_worker_stop` retires the process and drops the registry row
+        // before it publishes that push, so the fd sample below cannot catch a half-reaped
+        // worker, and no poll loop competes with the supervisor for the settle.
+        client.wait_passivated(&durable_id, STOP_SETTLE_BUDGET);
+        assert!(
+            fd_snapshot(pid).is_empty(),
+            "the passivation push precedes the worker's retirement for pid {pid}"
+        );
+        client.send_command("l", &serde_json::json!({ "type": "list" }));
+        let list = client.read_response("l");
+        assert!(
             list["data"]["sessions"]
                 .as_array()
-                .is_some_and(std::vec::Vec::is_empty)
-        });
+                .is_some_and(std::vec::Vec::is_empty),
+            "the killed session left the live roster: {list}"
+        );
 
         let targets = fd_snapshot(supervisor_pid);
         println!(
