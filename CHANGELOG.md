@@ -3,6 +3,14 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.6.1] - 2026-12-13
+
+- Kernel snapshots no longer rewrite unchanged state. Routine payloads are staged in memory up to 64 MiB and compared with the committed snapshot by payload digest, byte size, saved names, and skipped-name manifest before commit. When the pair matches, the existing snapshot and manifest keep their bytes and timestamps and the result reports `unchanged: true`; larger payloads keep the streaming temporary-file path and commit as before. The snapshot format, restore behavior, and per-variable and aggregate size limits are unchanged.
+
+Known limits remain those of 0.6.0: external `mpv` is not bundled; older daemons without `plugin_events` or `resource_flag_suppression` refuse the affected command before a socket write or session create; and this is a source-only release with no binary archives, installers, catalog or channel assets, or R2 payloads.
+
+Rollback: `v0.6.0` at `1c98462a62e8221e9ac2b83eb20c2ae68f571af9`.
+
 ## [0.6.0] - 2026-12-13
 
 - Session-local plugin events are opt-in per source: an active plugin can publish attributed text, structured data, and opted-in media to its owning session. `observe` records the event without waking, `react` schedules one background wake, and `prompt` queues a visible wake in a busy session. `/events` grants modes and media access, lists per-source pacing and the last suppression reason, and can lower or revoke a grant. Subscriptions are branch-bound, handoffs are server-bound and short-lived, event rows are canonical while wakes are hidden custom rows, and bounds/backpressure apply to text, data, media, and queue delivery.
