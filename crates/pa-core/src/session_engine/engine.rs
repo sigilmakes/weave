@@ -124,6 +124,56 @@ pub struct SessionEngineConfig {
     pub on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
 }
 
+/// Everything the static-prompt builder needs that is not the model: captured
+/// once at assembly so a model switch can re-render only the model-specific
+/// inputs (image input and per-model additions).
+pub(crate) struct PromptInputs {
+    agent_dir: PathBuf,
+    custom_prompt: Option<String>,
+    context_files: Vec<(String, String)>,
+    skills: Vec<crate::skills::Skill>,
+    selected_tools: Vec<String>,
+    allow_recursion: Option<bool>,
+    rlm_depth: Option<u32>,
+    daemonless: bool,
+    can_spawn: bool,
+    generic_mcp_servers: Vec<String>,
+    cwd: String,
+    messages_path: Option<String>,
+    append_system_prompt: Option<String>,
+}
+
+impl PromptInputs {
+    fn options<'a>(
+        &'a self,
+        model_prompt_extras: Option<&'a str>,
+        vision_capable: Option<bool>,
+    ) -> crate::prompts::BuildSystemPromptOptions<'a> {
+        crate::prompts::BuildSystemPromptOptions {
+            custom_prompt: self.custom_prompt.clone(),
+            model_prompt_extras,
+            vision_capable,
+            cwd: self.cwd.clone(),
+            messages_path: self.messages_path.clone(),
+            context_files: self.context_files.clone(),
+            skills: self.skills.clone(),
+            selected_tools: Some(
+                self.selected_tools
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            allow_recursion: self.allow_recursion,
+            rlm_depth: self.rlm_depth,
+            daemonless: self.daemonless,
+            can_spawn: self.can_spawn,
+            generic_mcp_servers: self.generic_mcp_servers.clone(),
+            append_system_prompt: self.append_system_prompt.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 pub struct SessionEngine {
     pub session: AgentSession,
     pub skills: Vec<crate::skills::Skill>,
@@ -133,6 +183,10 @@ pub struct SessionEngine {
     pub prompt_templates: Vec<PromptTemplate>,
     pub agents_files: Vec<crate::resources::ContextFile>,
     pub system_prompt: String,
+    /// Inputs for re-rendering the prompt when the session model changes.
+    pub(crate) prompt_inputs: Option<PromptInputs>,
+    /// The latest re-rendered prompt; `None` uses `system_prompt`.
+    pub(crate) prompt_revision: std::sync::RwLock<Option<String>>,
     /// The same instance the kernel `goal.*` host handlers reach, so `/goal`
     /// and `goal.complete()` observe one state machine.
     pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
@@ -583,35 +637,29 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
                 &model_prompts.errors,
             ));
     }
+    // A spawned child's prompt must read "depth: N (not root)" with the
+    // child-agent reply doctrine, never the root identity.
+    let prompt_inputs = PromptInputs {
+        agent_dir: config.agent_dir.clone(),
+        custom_prompt: resources.system_prompt.clone(),
+        context_files: resources
+            .agents_files
+            .iter()
+            .map(|file| (file.path.display().to_string(), file.content.clone()))
+            .collect(),
+        skills: resources.skills.clone(),
+        selected_tools: active_tool_names.clone(),
+        allow_recursion: config.allow_recursion,
+        rlm_depth: config.rlm_depth,
+        daemonless: config.daemonless,
+        can_spawn: config.rlm_subagent_host.is_some(),
+        generic_mcp_servers: generic_mcp_servers.clone(),
+        cwd: cwd.display().to_string(),
+        messages_path: conversation_log.clone(),
+        append_system_prompt: Some(resources.append_system_prompt.join("\n\n")),
+    };
     let system_prompt = crate::prompts::system_prompt::build_system_prompt(
-        &crate::prompts::system_prompt::BuildSystemPromptOptions {
-            custom_prompt: resources.system_prompt.clone(),
-            model_prompt_extras: model_prompts.extras.as_deref(),
-            vision_capable: prompt_vision_capable,
-            cwd: cwd.display().to_string(),
-            messages_path: conversation_log.clone(),
-            context_files: resources
-                .agents_files
-                .iter()
-                .map(|file| (file.path.display().to_string(), file.content.clone()))
-                .collect(),
-            skills: resources.skills.clone(),
-            selected_tools: Some(
-                active_tool_names
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-            ),
-            allow_recursion: config.allow_recursion,
-            // A spawned child's prompt must read "depth: N (not root)" with
-            // the child-agent reply doctrine, never the root identity.
-            rlm_depth: config.rlm_depth,
-            daemonless: config.daemonless,
-            can_spawn: config.rlm_subagent_host.is_some(),
-            generic_mcp_servers,
-            append_system_prompt: Some(resources.append_system_prompt.join("\n\n")),
-            ..Default::default()
-        },
+        &prompt_inputs.options(model_prompts.extras.as_deref(), prompt_vision_capable),
     );
 
     let (context_snapshot, has_thinking_entry, has_service_tier_entry) = {
@@ -1006,6 +1054,8 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         prompt_templates: resources.prompts,
         agents_files: resources.agents_files,
         system_prompt,
+        prompt_inputs: Some(prompt_inputs),
+        prompt_revision: std::sync::RwLock::new(None),
         goal_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
@@ -1019,7 +1069,7 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
 impl SessionEngine {
     /// After a model switch, the `model.info` handler and the usage
     /// estimate's context window follow the model the session now runs.
-    pub fn update_model_facts(&self, model: &pa_types::ai::Model) {
+    pub async fn update_model_facts(&self, model: &pa_types::ai::Model) {
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
             super::turn_boundary::ModelInfo {
@@ -1030,6 +1080,26 @@ impl SessionEngine {
             },
             (model.context_window > 0).then_some(model.context_window),
         );
+        // The prompt's image-input line and per-model additions describe the
+        // model the session runs now, not the one captured at assembly.
+        if let Some(inputs) = &self.prompt_inputs {
+            let selector = format!("{}/{}", model.provider, model.id);
+            let model_prompts = crate::prompts::model_prompts::load_model_prompts(
+                Some(&selector),
+                &inputs.agent_dir,
+            );
+            let vision_capable = Some(model.input.contains(&pa_types::ai::ModelInput::Image));
+            let prompt = crate::prompts::system_prompt::build_system_prompt(
+                &inputs.options(model_prompts.extras.as_deref(), vision_capable),
+            );
+            // The agent state is what the next model call sends; the
+            // revision only keeps `assembled_system_prompt` in step.
+            self.session.agent().set_system_prompt(prompt.clone()).await;
+            *self
+                .prompt_revision
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prompt);
+        }
     }
 
     /// A weak reference for lock-free kernel liveness probes without

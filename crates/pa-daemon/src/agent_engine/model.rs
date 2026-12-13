@@ -115,7 +115,7 @@ impl AgentSessionEngine {
                     wire,
                     pa_core::session_engine::provider_adapter::map_thinking_level(level),
                 ));
-            core.update_model_facts(&refreshed);
+            self.runtime.block_on(core.update_model_facts(&refreshed));
         }
         // Keep the serving credentials while replacing same-identity metadata.
         let mut target = self.provider_target.write().expect("provider target lock");

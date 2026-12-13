@@ -597,6 +597,52 @@ async fn active_inventory_is_a_live_model_prompt_tail_not_canonical_history() {
     );
 }
 
+/// `/model` and failover refresh the model facts; the prompt's image line is
+/// part of those facts and must follow the model the session now runs.
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn a_model_fact_refresh_rebuilds_the_model_specific_prompt() {
+    let f = Fixture::new(ALPHA).await;
+    let mut model: pa_types::ai::Model = serde_json::from_value(json!({
+        "id":"vision","name":"Vision","api":"openai-completions","provider":"test",
+        "baseUrl":"http://localhost","reasoning":false,
+        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},
+        "contextWindow":10000,"maxTokens":100,"input":["text","image"]
+    }))
+    .unwrap();
+    f.engine.update_model_facts(&model).await;
+    let prompt = f.engine.assembled_system_prompt();
+    assert!(prompt.contains("this model can see images"));
+    assert!(!prompt.contains("Image input: this model cannot see images"));
+    f.provider.push_text_turn("after the vision switch");
+    f.engine
+        .prompt("after the vision switch", PromptOptions::default())
+        .await
+        .unwrap();
+    assert!(f
+        .provider
+        .calls()
+        .last()
+        .and_then(|call| call.system_prompt.as_deref())
+        .is_some_and(|prompt| prompt.contains("this model can see images")));
+
+    model.input = vec![pa_types::ai::ModelInput::Text];
+    f.engine.update_model_facts(&model).await;
+    let prompt = f.engine.assembled_system_prompt();
+    assert!(prompt.contains("Image input: this model cannot see images"));
+    f.provider.push_text_turn("after the text switch");
+    f.engine
+        .prompt("after the text switch", PromptOptions::default())
+        .await
+        .unwrap();
+    assert!(f
+        .provider
+        .calls()
+        .last()
+        .and_then(|call| call.system_prompt.as_deref())
+        .is_some_and(|prompt| prompt.contains("Image input: this model cannot see images")));
+}
+
 #[tokio::test]
 #[pa_test_scratch::pa_test]
 async fn actual_kernel_preimports_refreshes_and_fences_plugin_callables() {
