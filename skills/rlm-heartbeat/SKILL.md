@@ -49,8 +49,9 @@ Pass `trigger` instead of a time schedule:
 - `context:75` — once when usage crosses 75%; it re-arms only after usage
   falls into the 5-point band (70%) and crosses again. `context:75:10` sets
   a 10-point band.
-- `compaction:settled` — once per compaction attempt, with `ran` or
-  `skipped` and the first kept entry id.
+- `compaction:settled` — once per compaction attempt, with `ran`, `skipped`,
+  `failed`, or `aborted`, and the first kept entry id when one exists. A
+  failed attempt carries the error text.
 
 Context and compaction triggers share a one-minute delivery cooldown per
 session, so a session that crosses 90% and then compacts gets at most one
