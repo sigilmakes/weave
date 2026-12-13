@@ -30,7 +30,8 @@ pub use schedule::human_schedule;
 mod render;
 
 use render::{
-    action_row, detail_block_lines, detail_pairs, error_line, hint_line, pane_header_lines, Columns,
+    action_row, detail_block_lines, detail_pairs, error_line, hint_line, last_run_outcome,
+    pane_header_lines, Columns,
 };
 
 const PREFERRED_VISIBLE: usize = 8;
@@ -39,11 +40,6 @@ const PREFERRED_VISIBLE: usize = 8;
 /// header, blank, hint, blank; the scroll-indicator row rides
 /// `menu_list_layout`'s reservation, never counted twice).
 const LIST_FRAME_ROWS: usize = 7;
-
-/// The detail pane's labeled-pair row budget: the eight base pairs all
-/// fit — the last-run outcome and the error row never displace the
-/// schedule fact.
-const MAX_DETAIL_ROWS: usize = 8;
 
 /// The management-action vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,8 +124,13 @@ pub struct HeartbeatsPicker {
     prompt_scroll: usize,
     /// The last render's maximum prompt scroll (clamped on page moves).
     prompt_max_scroll: Cell<usize>,
+    /// The last render's visible prompt rows: the page step, so every
+    /// wrapped line is reachable without a resize.
+    prompt_view_rows: Cell<usize>,
     /// The prompt editor draft while [`Mode::Edit`] is active.
     edit_editor: Option<Editor>,
+    /// The submitted draft held for a retry after a failed write.
+    edit_draft: Option<String>,
 }
 
 /// The editor has no debug form; the pane's own state stays inspectable.
@@ -144,6 +145,8 @@ impl std::fmt::Debug for HeartbeatsPicker {
             .field("viewport_rows", &self.viewport_rows)
             .field("prompt_scroll", &self.prompt_scroll)
             .field("prompt_max_scroll", &self.prompt_max_scroll.get())
+            .field("prompt_view_rows", &self.prompt_view_rows.get())
+            .field("edit_draft", &self.edit_draft)
             .finish_non_exhaustive()
     }
 }
@@ -166,7 +169,9 @@ impl HeartbeatsPicker {
             viewport_rows,
             prompt_scroll: 0,
             prompt_max_scroll: Cell::new(0),
+            prompt_view_rows: Cell::new(0),
             edit_editor: None,
+            edit_draft: None,
         };
         // A carried selection (the dock's chosen row) survives the
         // open; anything else lands on the first row (TS default).
@@ -223,6 +228,7 @@ impl HeartbeatsPicker {
         };
         self.error = None;
         self.edit_editor = None;
+        self.edit_draft = None;
         self.prompt_scroll = 0;
     }
 
@@ -236,6 +242,13 @@ impl HeartbeatsPicker {
     /// editor stays mounted for a retry.
     pub fn set_edit_error(&mut self, error: String) {
         self.error = Some(error);
+        if let (Mode::Edit { .. }, Some(editor), Some(draft)) = (
+            &self.mode,
+            self.edit_editor.as_mut(),
+            self.edit_draft.as_ref(),
+        ) {
+            editor.set_text(draft);
+        }
     }
 
     /// A background-catalog refresh failure: the rows stay
@@ -250,6 +263,7 @@ impl HeartbeatsPicker {
         self.mode = Mode::List;
         self.error = None;
         self.edit_editor = None;
+        self.edit_draft = None;
     }
 
     /// Reset the selection to the first row when the selected job vanished.
@@ -335,12 +349,14 @@ impl HeartbeatsPicker {
                 };
                 self.error = None;
                 self.edit_editor = None;
+                self.edit_draft = None;
                 return HeartbeatsPickerAction::None;
             }
             let Some(mut editor) = self.edit_editor.take() else {
                 self.mode = Mode::List;
                 return HeartbeatsPickerAction::None;
             };
+            let draft = editor.get_text();
             editor.handle_input(key);
             let submitted = editor
                 .take_events()
@@ -355,19 +371,26 @@ impl HeartbeatsPicker {
             };
             if prompt.trim().is_empty() {
                 self.error = Some("Heartbeat instruction cannot be empty".to_string());
+                editor.set_text(&draft);
+                self.edit_draft = Some(draft);
                 self.edit_editor = Some(editor);
                 return HeartbeatsPickerAction::None;
             }
-            let Some(entry) = self.find_entry(&heartbeat_id) else {
+            let Some((active_session_id, job_id)) = self
+                .find_entry(&heartbeat_id)
+                .map(|entry| (entry.job.active_session_id.clone(), entry.job.id.clone()))
+            else {
                 self.mode = Mode::List;
                 self.edit_editor = None;
+                self.edit_draft = None;
                 return HeartbeatsPickerAction::None;
             };
-            // The draft stays mounted until the daemon answers: a failed
-            // write leaves the editor and text in place for a retry.
+            // The submit cleared the editor; hold the draft so a failed
+            // write restores it for a retry.
+            self.edit_draft = Some(draft);
             let action = HeartbeatsPickerAction::EditPrompt {
-                active_session_id: entry.job.active_session_id.clone(),
-                job_id: entry.job.id.clone(),
+                active_session_id,
+                job_id,
                 prompt,
             };
             self.edit_editor = Some(editor);
@@ -388,7 +411,7 @@ impl HeartbeatsPicker {
         // The detail prompt scrolls by page, and Home/End jump its ends.
         if matches!(self.mode, Mode::Detail { .. }) {
             if kb.matches(key, "tui.select.pageUp") || kb.matches(key, "tui.select.pageDown") {
-                let page = (self.viewport_rows / 2).max(1);
+                let page = self.prompt_view_rows.get().max(1);
                 let direction = if kb.matches(key, "tui.select.pageUp") {
                     -1isize
                 } else {
@@ -535,6 +558,7 @@ impl HeartbeatsPicker {
         editor.clear_autocomplete_provider();
         self.mode = Mode::Edit { heartbeat_id };
         self.edit_editor = Some(editor);
+        self.edit_draft = None;
         self.error = None;
         self.prompt_scroll = 0;
     }
@@ -663,9 +687,10 @@ impl HeartbeatsPicker {
             .filter(|label| !label.is_empty())
             .map_or_else(|| default_heartbeat_name(entry).to_string(), str::to_string);
         let subtitle = format!(
-            "{} \u{b7} {}",
+            "{} \u{b7} {} \u{b7} last {}",
             human_schedule(&entry.job.schedule_expression),
-            entry.job.status
+            entry.job.status,
+            last_run_outcome(entry)
         );
         let mut lines = pane_header_lines(theme, width, &name, &[], Some(&subtitle));
         let actions = Self::available_actions(entry);
@@ -679,7 +704,13 @@ impl HeartbeatsPicker {
             (_, true) => 2,
             _ => 0,
         };
-        let fixed = 4 + 1 + actions.len() + 3 + error_rows;
+        let job_error = entry
+            .job
+            .last_error
+            .as_deref()
+            .map(single_line)
+            .filter(|error| !error.is_empty());
+        let fixed = 4 + 1 + actions.len() + 3 + error_rows + usize::from(job_error.is_some());
         // The created-by pairs shrink first (they summarize); the prompt
         // keeps a scroll window and the action rows never yield.
         let prompt_width = width.saturating_sub(4).max(10);
@@ -693,7 +724,7 @@ impl HeartbeatsPicker {
             .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
             .collect::<String>();
         let wrapped = wrap_text(&prompt, prompt_width);
-        let mut pairs_rows = pairs.len().min(MAX_DETAIL_ROWS);
+        let mut pairs_rows = pairs.len();
         let mut prompt_budget = self
             .viewport_rows
             .saturating_sub(fixed + 1 + pairs_rows + 2);
@@ -708,6 +739,7 @@ impl HeartbeatsPicker {
         }
         let max_scroll = wrapped.len().saturating_sub(prompt_budget);
         self.prompt_max_scroll.set(max_scroll);
+        self.prompt_view_rows.set(prompt_budget);
         let scroll = self.prompt_scroll.min(max_scroll);
         if prompt_budget > 0 && has_prompt {
             lines.push(Vec::new());
@@ -729,24 +761,13 @@ impl HeartbeatsPicker {
             }
         }
         if pairs_rows > 0 {
-            let mut visible_pairs: Vec<(&'static str, String)> =
+            let visible_pairs: Vec<(&'static str, String)> =
                 pairs.iter().take(pairs_rows).cloned().collect();
-            // The error is the pair that must survive a short pane: swap it
-            // into the last visible row when the leading-pair truncation
-            // would drop it.
-            let error_visible = visible_pairs
-                .iter()
-                .any(|(label, _)| *label == "last error");
-            if let Some(error) = pairs
-                .iter()
-                .find(|(label, _)| *label == "last error")
-                .filter(|_| !error_visible)
-            {
-                visible_pairs.pop();
-                visible_pairs.push(error.clone());
-            }
             lines.push(Vec::new());
             lines.extend(detail_block_lines(theme, width, &visible_pairs));
+        }
+        if let Some(error) = job_error {
+            lines.push(error_line(theme, width, &format!("Last error: {error}")));
         }
         lines.push(Vec::new());
         for (index, (label, _, description)) in actions.iter().enumerate() {

@@ -29,30 +29,25 @@ fn delivery_label(entry: &HeartbeatEntry) -> &'static str {
 /// The detail drill-in's labeled pairs (the `/model` picker's detail-block
 /// idiom): who created the heartbeat and the structured schedule facts.
 pub(super) fn detail_pairs(entry: &HeartbeatEntry, now_ms: u64) -> Vec<(&'static str, String)> {
-    let mut pairs = vec![
+    // The schedule leads: a short pane must never hide when the hook runs.
+    // The last-run outcome lives in the header subtitle and the last error
+    // gets its own row, so neither competes with these facts for a pair slot.
+    vec![
+        ("schedule", human_schedule_pair(entry)),
         ("created", source_label(entry).to_string()),
         ("session", session_label(entry)),
         ("delivery", delivery_label(entry).to_string()),
-        ("schedule", human_schedule_pair(entry)),
         (
             "next run",
             next_run_label(entry.job.next_run_at.as_deref(), now_ms),
         ),
         ("runs", entry.job.run_count.to_string()),
-        ("last run", last_run_outcome(entry)),
-    ];
-    if let Some(error) = entry.job.last_error.as_deref() {
-        let error = single_line(error);
-        if !error.is_empty() {
-            pairs.push(("last error", error));
-        }
-    }
-    pairs
+    ]
 }
 
 /// The last run's outcome beside its timestamp ("2026-01-02 03:04 (ran)");
 /// a heartbeat that has not fired reads "never".
-fn last_run_outcome(entry: &HeartbeatEntry) -> String {
+pub(super) fn last_run_outcome(entry: &HeartbeatEntry) -> String {
     let Some(last_run_at) = entry.job.last_run_at.as_deref() else {
         return "never".to_string();
     };
