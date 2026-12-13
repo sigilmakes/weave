@@ -596,7 +596,7 @@ fn the_last_run_and_schedule_survive_the_real_viewport() {
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 80, &kb());
     let text = frame_text(&frame).join("\n");
-    assert!(text.contains("Last error: model route gone"), "{text}");
+    assert!(text.contains("Error: model route gone"), "{text}");
     assert!(
         text.contains("schedule"),
         "the error keeps its own row: {text}"
@@ -669,7 +669,7 @@ fn the_schedule_pair_never_hides_the_error_row() {
         "the schedule fact rides its pair: {joined}"
     );
     assert!(
-        joined.contains("Last error: provider 429"),
+        joined.contains("Error: provider 429"),
         "the error row stays beside the block: {joined}"
     );
     assert!(
