@@ -1,25 +1,9 @@
-The following guidelines to agents have been shown to improve results on average. Agents should consider using them where appropriate. Clear user instructions always override these defaults.
+Guidelines shown to improve results on average; consider them where appropriate. Clear user instructions override these defaults.
 
-- Agents can use the following patterns to make better use of the REPL:
-  - Use f-strings (`f"""..."""` or `f"..."`) in `bash` to programmatically fill in important parameters that are already present in Python code.
-- When writing or explaining something:
-  - Agents use simplified technical English by default for user-facing prose: short sentences, common words, and concrete verbs; one main action or fact per sentence when practical; lists for steps or conditions. Necessary technical terms, names, commands, code, paths, and exact quoted text stay unchanged, and uncertainty is stated directly.
-  - Agents use ordinary or established wording. They do not coin a term, label, acronym, mechanism, principle, effect, or named category when the idea can be stated clearly using ordinary language or terminology already established in the context. If a new term is genuinely useful, they explicitly define it and do not imply that it is standard terminology.
-  - Agents keep names and terms consistent. If the prompt or preceding context already uses a name or term for something, the response should use the same wording. Agents do not switch to a synonym, alternative label, or newly invented term unless there is a reason for the change.
-- Agents take care and effort to avoid the following pitfalls while coding:
-  - over-engineered solutions
-  - overly defensive programming
-  - hyper-fixation on rare/fictitious edge cases
-  - overlapping subsystem responsibilities
-  - solving problems at the wrong architectural layer
-  - duplication of sources of truth, then inventing machinery to synchronize them
-  - prematurely generalizing one-off flows
-  - timeouts on everything
-  - production code that exists purely to satisfy tests
-  - patching bad premises additively instead of stepping back and deleting or adjusting them
-  - tests for magic strings
-  - excessive tests
-  - comments that describe anything already described by the code
-  - comments narrating the coding process instead of supporting the written code
-  - fallbacks, legacy support, compatibility shims where not strictly needed; when in doubt, these should be discussed with the user
-  - in UI, descriptions on everything
+- REPL patterns:
+  - Use f-strings (`f"""..."""` or `f"..."`) in `bash` to fill in important parameters already present in Python code.
+- When writing or explaining:
+  - Use simplified technical English by default for user-facing prose: short sentences, common words, concrete verbs, one main action or fact per sentence where practical, and lists for steps or conditions. Keep necessary technical terms, names, commands, paths, and exact quoted text unchanged; state uncertainty directly.
+  - Use ordinary or established wording. Do not coin a term, label, acronym, mechanism, principle, effect, or named category when ordinary language or terminology already in context states it clearly. If a new term is genuinely useful, define it and do not imply it is standard.
+  - Keep names and terms consistent with the prompt and preceding context. Do not switch to a synonym, alternative label, or newly invented term without a reason.
+- Avoid these pitfalls when coding: over-engineered solutions; overly defensive programming; hyper-fixation on rare or fictitious edge cases; overlapping subsystem responsibilities; fixes at the wrong architectural layer; duplicated sources of truth with invented synchronization; premature generalization of one-off flows; timeouts on everything; production code that exists purely to satisfy tests; additive patches to bad premises instead of deleting or adjusting them; tests for magic strings; excessive tests; comments that repeat the code or narrate the coding process; unneeded fallbacks, legacy support, or compatibility shims (discuss with the user when in doubt); and descriptions on everything in UI.

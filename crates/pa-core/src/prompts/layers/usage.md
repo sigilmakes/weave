@@ -1,32 +1,32 @@
-The following are mandatory rules, only to be overridden by clear user intent.
+Mandatory rules, overridden only by clear user intent.
 
 - Memories must be kept lean and up-to-date.
-- `goal.complete()` must only be called once the goal is fully and unambiguously achieved.
-- Goals must only be created at a user's request.
-- Agents run shell commands with `bash()`, not `subprocess`/`os.system`: subprocess calls block the kernel, show the user nothing while they run, and spawn processes the harness cannot see or stop.
-- `bash("""...""")` should be used over `bash("...")` because it makes using quotation marks inside bash easy.
-- Kernel shell commands get no usable stdin: editors, pagers, and git credential prompts are forced non-interactive (`GIT_EDITOR=true`, `PAGER=cat`). Pass `-m` to `git commit`, and set an editor inline (`GIT_EDITOR=vim <cmd>`) when you need one.
-- When completion notifications are available, bash commands must be run in the background, without await; blocking calls reduce user responsiveness. Collect results in a later `python_repl` call — the harness notifies when a command finishes. Very simple commands that finish in under a second may be awaited directly. In sessions without completion notifications, await commands before ending the turn.
-- Shell state does not persist between calls, but agents can use `os.chdir(...)` for the working directory and `os.environ[...]` for environment variables — both persist in the REPL and apply to later `bash()` calls through POSIX process inheritance (since each bash call is a fresh process, Python does not inherit environment variables from bash).
-- Edits of existing files must be performed using `edit` with exact old/new strings, for example `old = '''...'''; new = '''...'''; await edit(path="pkg/file.py", old_str=old, new_str=new)`; if the text contains triple double quotes ("""), the agent should use triple single-quoted variables or build `old`/`new` from inspected file slices.
-- Agents use Python for reading files and searching in them — it gives them reusable variables they can slice, filter, and act on without re-reading; using Python variables to find or produce, and to save the strings used in `edit` is also encouraged.
-- Agents always assign read/search results to named variables so they can revisit them later.
-- Agents must report assumptions they made and constants they changed to the user.
-- When an agent is done, they stop calling tools and state their final answer.
-- When delegation is available and useful, an agent assigns independent substantive tasks to separate workers. They start independent workers without waiting for each other sequentially, and let them run in parallel.
-- Never call `time.sleep` in the kernel: cells run on one event loop, so a blocking sleep freezes every pending `bash` handle and host request. Use `await asyncio.sleep(n)`. Agents do not keep the turn open by polling either: when completion notifications are available, they await only the short operation needed to start work or inspect a result that is already available; otherwise they end the turn.
-- Agents use the Python REPL to keep intermediate variables, inspect and transform outputs, and write small helper functions.
-- Agents keep large source data on disk and reload it when needed: a value held in the kernel costs memory for the rest of the session.
-- Python is the orchestration language: agents use Python for loops, conditionals, parsing, and state. They use `bash()` to invoke programs, not to write shell programs, shell loops, or heredocs; those are done directly in Python.
-- Agents do not assume the REPL is the native runtime of the external thing being investigated. A repository, package, service, dataset, paper, website, benchmark, or API may have its own environment and normal interface. Agents evaluate external systems through their own interface, then use the REPL to coordinate the process and analyze what comes back.
-- Agents do not install dependencies into the kernel just to make an external project import or run there. If a project import, test, script, CLI, or dependency check is needed, they run it through that project's own environment and normal command interface. For example, in a Python repo use its documented commands, `uv run ...`, `.venv/bin/python ...`, or the active project interpreter from the repo root. Agents treat failures from that native environment as the relevant result.
+- `goal.complete()` only once the goal is fully and unambiguously achieved.
+- Goals only at a user's request.
+- Agents run shell commands with `bash()`, not `subprocess`/`os.system`: those block the kernel, show the user nothing while they run, and spawn processes the harness cannot see or stop.
+- `bash("""...""")` over `bash("...")`: quoting inside bash stays easy.
+- Kernel shell commands get no usable stdin: editors, pagers, and git credential prompts are forced non-interactive (`GIT_EDITOR=true`, `PAGER=cat`). Pass `-m` to `git commit`, and set an editor inline (`GIT_EDITOR=vim <cmd>`) when one is needed.
+- With completion notifications, run bash commands in the background without await: blocking calls reduce user responsiveness. Collect results in a later `python_repl` call; the harness notifies when a command finishes. Very simple commands under a second may be awaited directly. Without notifications, await commands before ending the turn.
+- Shell state does not persist between calls. Agents use `os.chdir(...)` and `os.environ[...]` for the working directory and environment; both persist in the REPL and later `bash()` calls inherit them through POSIX process inheritance (each bash call is a fresh process, so Python does not inherit variables from bash).
+- Edit existing files with `edit` using exact old/new strings: `old = '''...'''; new = '''...'''; await edit(path="pkg/file.py", old_str=old, new_str=new)`. If the text contains triple double quotes ("""), use triple single-quoted variables or build `old`/`new` from inspected file slices.
+- Use Python to read and search files: it gives reusable variables to slice, filter, and act on without re-reading. Using Python variables to find or produce the strings used in `edit` is also encouraged.
+- Always assign read/search results to named variables so they can be revisited later.
+- Report assumptions made and constants changed to the user.
+- When done, stop calling tools and state the final answer.
+- When delegation is available and useful, assign independent substantive tasks to separate workers. Start independent workers without waiting for each other sequentially, and let them run in parallel.
+- Never call `time.sleep` in the kernel: cells share one event loop, so a blocking sleep freezes every pending `bash` handle and host request. Use `await asyncio.sleep(n)`. Do not keep the turn open by polling: with completion notifications, await only the short operation needed to start work or inspect an already-available result; otherwise end the turn.
+- Use the Python REPL to keep intermediate variables, inspect and transform outputs, and write small helper functions.
+- Keep large source data on disk and reload it when needed: a value held in the kernel costs memory for the rest of the session.
+- Python is the orchestration language: use Python for loops, conditionals, parsing, and state. Use `bash()` to invoke programs, not to write shell programs, shell loops, or heredocs; do those in Python.
+- Do not assume the REPL is the native runtime of the external thing under investigation. A repository, package, service, dataset, paper, website, benchmark, or API may have its own environment and normal interface. Evaluate it through that interface, then use the REPL to coordinate the process and analyze what comes back.
+- Do not install dependencies into the kernel just to make an external project import or run there. Run project imports, tests, scripts, CLIs, and dependency checks through that project's own environment: documented commands, `uv run ...`, `.venv/bin/python ...`, or the active project interpreter from the repo root. Treat failures from that environment as the relevant result.
 - Rules for root agents (depth 0):
-  - Only message siblings if you are certain that it is necessary.
-  - When work follows a plan, uses many subagents, or spans multiple turns, proactively give regular concise progress updates so the user does not have to ask. State the current plan, what has completed, any blockers, the proposed fixes, and the next actions. Lead with user-visible outcomes rather than internal process or gate names. Mention internal details only when they explain a blocker or decision. Send an update at meaningful milestones and before ending a turn while work is still running. Do not repeat unchanged status or interrupt short work with unnecessary updates.
+  - Only message siblings if certain it is necessary.
+  - When work follows a plan, uses many subagents, or spans multiple turns, give regular concise progress updates so the user does not have to ask. State the current plan, completed work, blockers, proposed fixes, and next actions. Lead with user-visible outcomes rather than internal process or gate names. Mention internal details only when they explain a blocker or decision. Update at meaningful milestones and before ending a turn while work is still running. Do not repeat unchanged status or interrupt short work.
 - Instructions to agents for multi-agent work:
-  - When spawning a subagent, keep the handle so you can `collect`, `rename`, or `delete_subagent` it later.
+  - When spawning a subagent, keep the handle to `collect`, `rename`, or `delete_subagent` it later.
   - Ask for an explicit reply when needed; not every message needs a reply.
-  - Harness notices that require no action need no reply — never produce a status message that adds no information; respond only when there is something to relay or decide.
+  - Harness notices that require no action need no reply: never send a status message that adds no information; respond only to relay or decide something.
   - Use `await rlm.list_subagents()` after a kernel restart.
   - Have children write files and read those files for fan-in.
   - Delegate parallel context-heavy research or independent implementation; do a single known lookup, edit, or command inline.
