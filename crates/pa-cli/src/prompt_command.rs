@@ -93,7 +93,7 @@ fn assemble_breakdown(
     let vision_capable = resolved_model
         .as_ref()
         .map(|model| model.input.contains(&pa_types::ai::ModelInput::Image));
-    let settings = SettingsManager::create(cwd, &agent_dir);
+    let settings = SettingsManager::create(cwd, agent_dir);
     // MCP gating: auth-gated built-in integrations drop their skills; enabled persistent generic
     // servers add the prompt MCP guidance.
     let user_servers = settings
@@ -109,7 +109,7 @@ fn assemble_breakdown(
         })
         .collect::<std::collections::HashMap<String, pa_core::mcp::McpServerConfig>>();
     let (skill_overrides, generic_servers, _manager) =
-        pa_core::mcp::McpManager::prompt_gating(user_servers, &agent_dir);
+        pa_core::mcp::McpManager::prompt_gating(user_servers, agent_dir);
     let resources = load_resources(ResourceLoaderOptions {
         extra_builtin_skill_overrides: skill_overrides,
         system_prompt: None,
@@ -149,7 +149,7 @@ fn assemble_breakdown(
             cwd: cwd.to_path_buf(),
             agent_dir: agent_dir.to_path_buf(),
             model: Some(pa_agent::types::Model::unknown()),
-            model_info: resolved_model.clone(),
+            model_info: resolved_model,
             stream_fn: Some(std::sync::Arc::new(|_, _, _| {
                 Box::pin(async { anyhow::bail!("prompt inspection cannot call a provider") })
             })),
