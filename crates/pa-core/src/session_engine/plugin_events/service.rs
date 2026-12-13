@@ -636,14 +636,15 @@ impl PluginEvents {
         mode: PluginEventMode,
         allow_media: Option<bool>,
     ) -> anyhow::Result<PluginEventSubscription> {
-        if self
+        let was_enabled = self
             .subscription(plugin, source)
-            .is_none_or(|sub| !sub.enabled)
-        {
-            anyhow::bail!("no active subscription for {plugin}/{source}");
-        }
+            .is_some_and(|sub| sub.enabled);
+        // Off disables the row and revokes its tokens. A later /events command
+        // is a fresh host grant, so it subscribes instead of bailing.
         let subscription = self.subscribe(plugin, source, mode, allow_media).await?;
-        self.sync_live_handoffs(&subscription).await;
+        if was_enabled {
+            self.sync_live_handoffs(&subscription).await;
+        }
         Ok(subscription)
     }
 
@@ -2118,6 +2119,28 @@ mod tests {
         events.unsubscribe("evt", "src").await.unwrap();
         assert!(matches!(
             events.publish_with_handoff(&handoff.token, PluginEventInput { event_id: "four".into(), mode: None, text: Some("x".into()), data: None, media: Vec::new() }).await,
+            PluginEventReceipt::Rejected { reason, .. } if reason == "revoked"
+        ));
+        // /events off then /events observe --media is a fresh host grant.
+        let reenabled = events
+            .set_mode("evt", "src", PluginEventMode::Observe, Some(true))
+            .await
+            .unwrap();
+        assert!(reenabled.enabled);
+        assert!(reenabled.allow_media);
+        assert!(matches!(
+            events
+                .publish_with_handoff(
+                    &handoff.token,
+                    PluginEventInput {
+                        event_id: "seven".into(),
+                        mode: None,
+                        text: Some("after".into()),
+                        data: None,
+                        media: Vec::new(),
+                    },
+                )
+                .await,
             PluginEventReceipt::Rejected { reason, .. } if reason == "revoked"
         ));
     }
