@@ -1,6 +1,7 @@
 //! The `/heartbeats` view's unit battery.
 
 use super::*;
+use crate::session_ui::picker_viewport_rows;
 use crate::theme::{ColorMode, Theme};
 
 fn kb() -> KeybindingsManager {
@@ -46,6 +47,15 @@ fn frame_text(frame: &[Line]) -> Vec<String> {
         .iter()
         .map(|line| line.iter().map(|span| span.content.as_str()).collect())
         .collect()
+}
+
+/// The rendered prompt window `first-last/total` from the drill-in label.
+fn prompt_window(text: &str) -> Option<(usize, usize, usize)> {
+    let line = text.lines().find(|line| line.contains("Prompt  "))?;
+    let window = line.split("Prompt  ").nth(1)?.split_whitespace().next()?;
+    let (range, total) = window.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?, total.parse().ok()?))
 }
 
 #[test]
@@ -566,6 +576,35 @@ fn a_long_prompt_scrolls_instead_of_clipping() {
     );
 }
 
+/// #196 acceptance: the last-run outcome and the schedule both survive the
+/// real 19-row picker viewport, with and without a last error.
+#[test]
+fn the_last_run_and_schedule_survive_the_real_viewport() {
+    let mut catalog = entries();
+    catalog[0].job.last_run_at = Some("2026-01-02T03:04:05.000Z".to_string());
+    let viewport = picker_viewport_rows(24);
+    let mut picker = HeartbeatsPicker::new(catalog.clone(), None, None, viewport);
+    picker.handle_key("enter", &kb());
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(text.contains("last 2026-01-02 03:04 (ran)"), "{text}");
+    assert!(text.contains("schedule"), "{text}");
+    assert!(text.contains("every 10m"), "{text}");
+
+    catalog[0].job.last_error = Some("model route gone".to_string());
+    let mut picker = HeartbeatsPicker::new(catalog, None, None, viewport);
+    picker.handle_key("enter", &kb());
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(text.contains("Last error: model route gone"), "{text}");
+    assert!(
+        text.contains("schedule"),
+        "the error keeps its own row: {text}"
+    );
+    assert!(text.contains("every 10m"), "{text}");
+    assert!(text.contains("last 2026-01-02 03:04 (failed)"), "{text}");
+}
+
 #[test]
 fn a_missing_next_run_keeps_the_columns_aligned() {
     let mut catalog = entries();
@@ -630,8 +669,8 @@ fn the_schedule_pair_never_hides_the_error_row() {
         "the schedule fact rides its pair: {joined}"
     );
     assert!(
-        joined.contains("last error"),
-        "the error row stays in the block: {joined}"
+        joined.contains("Last error: provider 429"),
+        "the error row stays beside the block: {joined}"
     );
     assert!(
         joined.contains("provider 429"),
@@ -822,7 +861,11 @@ fn a_long_prompt_scrolls_to_its_last_character_in_80x24() {
     let prompt = format!("{body}TAIL-MARKER");
     assert_eq!(prompt.chars().count(), 4011);
     catalog[0].job.prompt = prompt;
-    let mut picker = HeartbeatsPicker::new(catalog, None, None, 24);
+    // The real 80x24 app geometry: the picker viewport is 19 rows, not the
+    // terminal height.
+    let viewport = picker_viewport_rows(24);
+    assert_eq!(viewport, 19);
+    let mut picker = HeartbeatsPicker::new(catalog, None, None, viewport);
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 80, &kb());
     let text = frame_text(&frame).join("\n");
@@ -830,12 +873,33 @@ fn a_long_prompt_scrolls_to_its_last_character_in_80x24() {
         !text.contains("TAIL-MARKER"),
         "the tail starts below the window"
     );
-    assert!(
-        text.contains("Prompt  1-"),
-        "the overflowed prompt reports its window: {text:?}"
+    let (first, last, _) = prompt_window(&text).expect("the window label");
+    assert_eq!(first, 1);
+    assert_eq!(
+        last - first + 1,
+        picker.prompt_view_rows.get(),
+        "the label reports the rendered window"
     );
-    for _ in 0..12 {
+    // PageDown steps by the rendered window, so consecutive presses visit
+    // every line with no gap.
+    let mut previous = last;
+    for _ in 0..80 {
+        if text.contains("TAIL-MARKER") {
+            break;
+        }
         picker.handle_key("pageDown", &kb());
+        let frame = picker.render(&theme(), 80, &kb());
+        let text = frame_text(&frame).join("\n");
+        let (first, last, total) = prompt_window(&text).expect("the window label");
+        assert_eq!(
+            first,
+            previous + 1,
+            "the next page starts where the last ended"
+        );
+        previous = last;
+        if last == total {
+            break;
+        }
     }
     let frame = picker.render(&theme(), 80, &kb());
     let text = frame_text(&frame).join("\n");
@@ -908,6 +972,48 @@ fn the_prompt_editor_saves_exactly_and_escape_discards_the_draft() {
     assert_eq!(editor.get_text(), "tick user-1");
 }
 
+/// A failed prompt write keeps the submitted draft mounted and retryable;
+/// a trim-empty rejection restores the exact pre-submit text too.
+#[test]
+fn a_failed_or_empty_edit_keeps_the_draft() {
+    let mut picker = HeartbeatsPicker::new(entries(), None, None, 24);
+    picker.handle_key("enter", &kb());
+    picker.handle_key("down", &kb());
+    picker.handle_key("enter", &kb());
+    picker.handle_key("shift+space", &kb());
+    for ch in "edited".chars() {
+        picker.handle_key(&ch.to_string(), &kb());
+    }
+    assert!(matches!(
+        picker.handle_key("enter", &kb()),
+        HeartbeatsPickerAction::EditPrompt { .. }
+    ));
+    picker.set_edit_error("daemon down".to_string());
+    assert!(matches!(picker.mode, Mode::Edit { .. }));
+    assert_eq!(
+        picker.edit_editor.as_ref().map(Editor::get_text).as_deref(),
+        Some("tick user-1 edited")
+    );
+    assert_eq!(picker.error.as_deref(), Some("daemon down"));
+
+    // Trim-empty is rejected before the write and restores the draft.
+    let mut catalog = entries();
+    catalog[0].job.prompt = String::new();
+    let mut picker = HeartbeatsPicker::new(catalog, None, None, 24);
+    picker.handle_key("enter", &kb());
+    picker.handle_key("down", &kb());
+    picker.handle_key("enter", &kb());
+    picker.handle_key("shift+space", &kb());
+    assert!(matches!(
+        picker.handle_key("enter", &kb()),
+        HeartbeatsPickerAction::None
+    ));
+    assert_eq!(
+        picker.edit_editor.as_ref().map(Editor::get_text).as_deref(),
+        Some(" ")
+    );
+}
+
 /// #196 acceptance: a landed edit patches the row and returns to its
 /// detail, where the stored text and last run outcome render.
 #[test]
@@ -928,5 +1034,5 @@ fn a_landed_edit_patches_the_row_and_returns_to_the_detail() {
     let frame = picker.render(&theme(), 80, &kb());
     let text = frame_text(&frame).join("\n");
     assert!(text.contains("the stored edit"));
-    assert!(text.contains("last run") && text.contains("2026-01-02 03:04 (ran)"));
+    assert!(text.contains("last 2026-01-02 03:04 (ran)"));
 }

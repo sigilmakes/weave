@@ -73,7 +73,6 @@ const TS_DAEMON_COMMAND_TYPES: &[&str] = &[
     "cron_list",
     "heartbeats_list",
     "heartbeat_manage",
-    "heartbeat_edit",
     "cron_add",
     "cron_cancel",
     "heartbeat_get",
@@ -553,6 +552,7 @@ fn known_command_types_match_the_ts_list() {
             matches!(
                 *extra,
                 "worker_register"
+                    | "heartbeat_edit"
                     | "worker_roster_delta"
                     | "get_worker_peer_transport"
                     | "commit_update_restart"

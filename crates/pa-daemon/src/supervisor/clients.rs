@@ -1063,19 +1063,6 @@ impl Supervisor {
                 )
                 .await
             }
-            DaemonCommand::HeartbeatEdit { .. } => {
-                // `heartbeat_edit`: the live worker owns the session's prompt write.
-                let client_id = effective_client_id.lock().unwrap().clone();
-                self.route_client_command(
-                    command,
-                    &client_id,
-                    attached,
-                    command_id.clone(),
-                    type_name.clone(),
-                    None,
-                )
-                .await
-            }
             DaemonCommand::CronAdd { .. } => {
                 // `cron_add`: the routed add plus the ownership promotion the command may
                 // ask for.
