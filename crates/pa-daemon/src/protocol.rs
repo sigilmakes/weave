@@ -336,6 +336,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "heartbeat_management",
                 "model_catalog",
                 "model_refresh",
+                pa_types::daemon::RESOURCE_FLAG_SUPPRESSION_CAPABILITY,
                 "plugin_commands",
                 "side_question_transcript",
                 "transient_bash",
@@ -1088,6 +1089,8 @@ mod tests {
             assert!(pa_types::daemon::is_session_plane_daemon_command(kind));
         }
         assert!(default_server_capabilities().contains(&"kernel_bash_activity".to_string()));
+        assert!(default_server_capabilities()
+            .contains(&pa_types::daemon::RESOURCE_FLAG_SUPPRESSION_CAPABILITY.to_string()));
     }
 
     #[pa_test_scratch::pa_test]

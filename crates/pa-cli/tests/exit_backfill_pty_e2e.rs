@@ -373,6 +373,9 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
         model_recent_models: Vec::new(),
         default_thinking_level: None,
         no_session: false,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         // A direct open into an existing session: the attach drives the
         // windowed snapshot.
         session: SessionSelection::Attach("s1".to_string()),

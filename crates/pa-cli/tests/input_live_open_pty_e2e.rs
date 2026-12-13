@@ -613,6 +613,9 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
         model_recent_models: Vec::new(),
         default_thinking_level: None,
         no_session: false,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         // The fresh-launch flow: a NEW session, so the startup chrome
         // mounts before the open (the exact surface the report measured).
         session: SessionSelection::New,
