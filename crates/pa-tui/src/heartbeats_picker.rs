@@ -31,7 +31,7 @@ mod render;
 
 use render::{
     action_row, detail_block_lines, detail_pairs, error_line, hint_line, last_run_outcome,
-    pane_header_lines, Columns,
+    pane_header_lines, schedule_label, Columns,
 };
 
 const PREFERRED_VISIBLE: usize = 8;
@@ -688,7 +688,7 @@ impl HeartbeatsPicker {
             .map_or_else(|| default_heartbeat_name(entry).to_string(), str::to_string);
         let subtitle = format!(
             "{} \u{b7} {} \u{b7} last {}",
-            human_schedule(&entry.job.schedule_expression),
+            schedule_label(entry),
             entry.job.status,
             last_run_outcome(entry)
         );
@@ -812,7 +812,7 @@ impl HeartbeatsPicker {
             .map_or_else(|| default_heartbeat_name(entry).to_string(), str::to_string);
         let subtitle = format!(
             "{} \u{b7} {} \u{b7} editing prompt",
-            human_schedule(&entry.job.schedule_expression),
+            schedule_label(entry),
             entry.job.status
         );
         let mut lines = pane_header_lines(theme, width, &name, &[], Some(&subtitle));

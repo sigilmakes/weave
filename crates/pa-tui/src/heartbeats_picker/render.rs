@@ -63,6 +63,9 @@ pub(super) fn last_run_outcome(entry: &HeartbeatEntry) -> String {
 /// with the raw cron riding beside it whenever the interpretation covers
 /// it (the storage format stays reachable, "every 2 minutes (*/2 * * * *)").
 fn human_schedule_pair(entry: &HeartbeatEntry) -> String {
+    if let Some(trigger) = entry.job.trigger.as_deref() {
+        return trigger.to_string();
+    }
     let expression = entry.job.schedule_expression.trim();
     let human = human_schedule(expression);
     if human == expression {
@@ -70,6 +73,16 @@ fn human_schedule_pair(entry: &HeartbeatEntry) -> String {
     } else {
         format!("{human} ({expression})")
     }
+}
+
+/// The interval-column value: the trigger form for a trigger hook, else
+/// the interpreted time schedule.
+pub(super) fn schedule_label(entry: &HeartbeatEntry) -> String {
+    entry
+        .job
+        .trigger
+        .clone()
+        .unwrap_or_else(|| human_schedule(&entry.job.schedule_expression))
 }
 
 /// Render a `(label, value)` detail block: the dim label column padded
@@ -133,7 +146,7 @@ impl Columns {
     pub(super) fn new(width: usize, entries: &[HeartbeatEntry]) -> Self {
         let interval_content = entries
             .iter()
-            .map(|entry| str_width(&human_schedule(&entry.job.schedule_expression)))
+            .map(|entry| str_width(&schedule_label(entry)))
             .chain([str_width("Interval")])
             .max()
             .unwrap_or(0)
@@ -196,10 +209,7 @@ impl Columns {
         row.push(Span::raw(" "));
         row.push(theme.fg_span(
             ThemeColor::Muted,
-            plain_cell(
-                &human_schedule(&entry.job.schedule_expression),
-                self.interval,
-            ),
+            plain_cell(&schedule_label(entry), self.interval),
         ));
         row.push(Span::raw("  "));
         if selected {

@@ -19,8 +19,12 @@ pub struct HeartbeatJob {
     pub session_id: String,
     pub label: Option<String>,
     pub prompt: String,
-    /// The schedule expression (TS `job.schedule.expression`).
+    /// The schedule expression (TS `job.schedule.expression`). For a
+    /// trigger hook this holds the canonical trigger form.
     pub schedule_expression: String,
+    /// The session/context trigger, when the hook has no time schedule.
+    pub trigger: Option<String>,
+    pub trigger_armed: bool,
     pub created_at: String,
     pub next_run_at: Option<String>,
     pub last_run_at: Option<String>,
@@ -88,6 +92,11 @@ pub fn parse_heartbeat_job(job: &Value) -> Option<HeartbeatJob> {
             .and_then(Value::as_str)
             .map(crate::menu_panel::scrub_controls)
             .unwrap_or_default(),
+        trigger: text("trigger"),
+        trigger_armed: job
+            .get("triggerArmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         created_at: text("createdAt").unwrap_or_default(),
         next_run_at: text("nextRunAt"),
         last_run_at: text("lastRunAt"),
