@@ -283,6 +283,9 @@ fn editor_child_options(socket: PathBuf, session: String) -> InteractiveOptions 
         model_recent_models: Vec::new(),
         default_thinking_level: None,
         no_session: false,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         // A direct open into the parent's live session: the attach path the
         // handoff runs on.
         session: SessionSelection::Attach(session),

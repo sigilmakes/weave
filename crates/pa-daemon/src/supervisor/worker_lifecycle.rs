@@ -296,6 +296,12 @@ impl Supervisor {
             "appendSystemPrompt",
             "skills",
             "promptTemplates",
+            // The resource switches are part of the session's identity: a
+            // respawned worker must keep suppressing what the create asked to
+            // suppress, or it would silently reload context and skills.
+            "noSkills",
+            "noPromptTemplates",
+            "noContextFiles",
             "executionMode",
         ] {
             if let Some(value) = config_object.and_then(|config| config.get(key)) {

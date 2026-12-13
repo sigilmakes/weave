@@ -180,6 +180,15 @@ fn daemon_acp_create(
                 .into();
         }
     }
+    for (key, enabled) in [
+        ("noSkills", config.no_skills),
+        ("noPromptTemplates", config.no_prompt_templates),
+        ("noContextFiles", config.no_context_files),
+    ] {
+        if enabled {
+            create_config[key] = serde_json::json!(true);
+        }
+    }
     // Verification seam (the interactive mode's contract): a scripted daemon
     // session from a script FILE path. The product never sets it.
     if let Some(script) = std::env::var_os("PRIME_AGENT_FAUX_SCRIPT") {
@@ -729,6 +738,9 @@ pub(crate) async fn build_headless_engine_with(
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect(),
+            no_skills: config.no_skills,
+            no_prompt_templates: config.no_prompt_templates,
+            no_context_files: config.no_context_files,
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
             rlm_usage_store: None,
@@ -1735,6 +1747,64 @@ async fn run_prompts_and_emit(
 
 #[cfg(test)]
 mod tests {
+
+    /// The resource-suppression flags reach the daemon's create payload;
+    /// the defaults stay off the wire so an unchanged launch is byte-identical.
+    #[test]
+    fn create_payload_carries_the_resource_flags() {
+        let home = tempfile::TempDir::new().unwrap();
+        let options = |no_flags: bool| crate::mode::RunOptions {
+            app_mode: crate::mode::AppMode::Acp,
+            config: crate::mode::RuntimeConfig {
+                cwd: home.path().to_path_buf(),
+                agent_dir: home.path().join("agent"),
+                no_skills: no_flags,
+                no_prompt_templates: no_flags,
+                no_context_files: no_flags,
+                ..Default::default()
+            },
+            session: crate::mode::SessionOptions {
+                no_session: true,
+                ..Default::default()
+            },
+            messages: Vec::new(),
+            file_args: Vec::new(),
+            daemon_socket: None,
+            list_models: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+            initial_media_paths: Vec::new(),
+            verbose: false,
+            offline: true,
+            agents_view_requested: false,
+            attach_agent: None,
+        };
+        let (_, command) = super::daemon_acp_create(&options(true)).unwrap();
+        let pa_types::daemon::DaemonCommand::Create {
+            config: Some(config),
+            ..
+        } = command
+        else {
+            panic!("the acp create carries a config");
+        };
+        for key in ["noSkills", "noPromptTemplates", "noContextFiles"] {
+            assert_eq!(config[key], serde_json::json!(true), "{key}");
+        }
+        let (_, command) = super::daemon_acp_create(&options(false)).unwrap();
+        let pa_types::daemon::DaemonCommand::Create {
+            config: Some(config),
+            ..
+        } = command
+        else {
+            panic!("the acp create carries a config");
+        };
+        for key in ["noSkills", "noPromptTemplates", "noContextFiles"] {
+            assert!(
+                config.get(key).is_none(),
+                "{key} stays off the default payload"
+            );
+        }
+    }
 
     #[test]
     fn fresh_persistent_lease_admission_fails_before_journal_creation() {

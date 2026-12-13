@@ -174,6 +174,9 @@ pub(crate) fn options(selection: ModelSelection) -> InteractiveOptions {
         model_recent_models: Vec::new(),
         default_thinking_level: None,
         no_session: false,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         session: SessionSelection::New,
         initial_message: None,
         show_images: true,
@@ -210,6 +213,26 @@ fn create_config_carries_the_requested_thinking_level() {
 fn create_config_omits_thinking_when_no_flag_was_given() {
     let config = options(ModelSelection::default()).create_config();
     assert!(config.get("thinking").is_none());
+}
+
+#[test]
+fn create_config_carries_the_resource_switches() {
+    let mut opts = options(ModelSelection::default());
+    opts.no_skills = true;
+    opts.no_prompt_templates = true;
+    opts.no_context_files = true;
+    let config = opts.create_config();
+    assert_eq!(config["noSkills"], true);
+    assert_eq!(config["noPromptTemplates"], true);
+    assert_eq!(config["noContextFiles"], true);
+}
+
+#[test]
+fn create_config_omits_the_resource_switches_by_default() {
+    let config = options(ModelSelection::default()).create_config();
+    for key in ["noSkills", "noPromptTemplates", "noContextFiles"] {
+        assert!(config.get(key).is_none(), "{key} must stay absent");
+    }
 }
 
 #[test]

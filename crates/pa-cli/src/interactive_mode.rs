@@ -391,6 +391,11 @@ fn build_tui_options(
         // owns the resolution).
         models: config.models.clone(),
         no_session: options.session.no_session,
+        // The resource switches are create-time facts: the daemon worker must
+        // load exactly what this run asked for.
+        no_skills: config.no_skills,
+        no_prompt_templates: config.no_prompt_templates,
+        no_context_files: config.no_context_files,
         session,
         initial_message,
         show_images,

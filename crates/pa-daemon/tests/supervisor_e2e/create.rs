@@ -84,6 +84,73 @@ fn create_config_model_flags_reach_the_worker_engine() {
     );
 }
 
+/// The resource-suppression flags ride the create config through the
+/// supervisor's durable payload into the worker's loader: a create that asks
+/// to omit project context and discovered skills produces a prompt without
+/// them, while a second session created without the flags keeps both.
+#[pa_test_scratch::pa_test]
+#[test]
+fn create_config_resource_flags_reach_the_worker_loader() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let socket = dir.path().join("daemon-flags.sock");
+    let agent_dir = dir.path().join("agent");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::write(project.join("AGENTS.md"), "RESOURCE_FLAG_PROJECT_CONTEXT")
+        .expect("project context");
+    let skill = agent_dir.join("skills").join("flag-probe");
+    std::fs::create_dir_all(&skill).expect("skill dir");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: flag-probe\ndescription: Resource flag probe.\n---\nProbe.",
+    )
+    .expect("skill file");
+    let _daemon = spawn_daemon(&socket, &agent_dir);
+    let (mut client, _hello) = Client::connect(&socket);
+    for suppressed in [true, false] {
+        let mut config = serde_json::json!({
+            "cwd": project.to_string_lossy(),
+            "sessionDir": agent_dir.join("sessions").to_string_lossy(),
+        });
+        if suppressed {
+            config["noContextFiles"] = serde_json::json!(true);
+            config["noSkills"] = serde_json::json!(true);
+        }
+        client.send_command(
+            "create",
+            &serde_json::json!({
+                "type": "create",
+                "config": config,
+            }),
+        );
+        let created = client.read_response("create");
+        assert_eq!(created["success"], true, "create failed: {created}");
+        let active = created["data"]["id"].clone();
+        client.send_command(
+            "prompt",
+            &serde_json::json!({
+                "type": "get_system_prompt", "activeSessionId": active,
+            }),
+        );
+        let context = client.read_response("prompt");
+        assert_eq!(context["success"], true, "{context}");
+        let prompt = context["data"]["systemPrompt"]
+            .as_str()
+            .expect("the session prompt");
+        assert_eq!(
+            prompt.contains("RESOURCE_FLAG_PROJECT_CONTEXT"),
+            !suppressed,
+            "suppressed={suppressed}: {context}"
+        );
+        assert_eq!(
+            prompt.contains("flag-probe"),
+            !suppressed,
+            "suppressed={suppressed}: {context}"
+        );
+    }
+}
+
 #[pa_test_scratch::pa_test]
 #[test]
 fn create_path_duplicate_name_fails_with_current_ts_string() {

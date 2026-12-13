@@ -79,6 +79,12 @@ pub(crate) struct CreateSessionResources {
     pub(crate) append_system_prompt: Vec<String>,
     pub(crate) skills: Vec<String>,
     pub(crate) prompt_templates: Vec<String>,
+    /// `--no-skills`: explicit `skills` still load; discovery is suppressed.
+    pub(crate) no_skills: bool,
+    /// `--no-prompt-templates`: explicit `prompt_templates` still load.
+    pub(crate) no_prompt_templates: bool,
+    /// `--no-context-files`: skip project-context discovery.
+    pub(crate) no_context_files: bool,
     /// The creating client's mode (`interactive`, `acp`, ...), accepted for
     /// compatibility with older create payloads.
     pub(crate) execution_mode: Option<String>,
@@ -137,5 +143,28 @@ mod tests {
         let resources =
             CreateSessionResources::deserialize(&serde_json::json!({ "cwd": "/tmp" })).unwrap();
         assert_eq!(resources.execution_mode, None);
+    }
+
+    /// The resource-suppression flags travel on the create's camelCase
+    /// payload and default to off; an old client that omits them keeps
+    /// discovery enabled.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn create_resources_read_the_resource_flags() {
+        let payload = serde_json::json!({
+            "cwd": "/tmp",
+            "noSkills": true,
+            "noPromptTemplates": true,
+            "noContextFiles": true,
+        });
+        let resources = CreateSessionResources::deserialize(&payload).unwrap();
+        assert!(resources.no_skills);
+        assert!(resources.no_prompt_templates);
+        assert!(resources.no_context_files);
+        let resources =
+            CreateSessionResources::deserialize(&serde_json::json!({ "cwd": "/tmp" })).unwrap();
+        assert!(!resources.no_skills);
+        assert!(!resources.no_prompt_templates);
+        assert!(!resources.no_context_files);
     }
 }

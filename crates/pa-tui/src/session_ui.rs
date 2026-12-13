@@ -183,6 +183,11 @@ pub(crate) struct SessionUi {
     /// The `--models` scope patterns carried into every `create` config: the daemon resolves them
     /// per create, so a `/new` session keeps the scope.
     models: Option<Vec<String>>,
+    /// The create-time resource switches: a `/new` session keeps suppressing what
+    /// the run's CLI flags asked to suppress.
+    no_skills: bool,
+    no_prompt_templates: bool,
+    no_context_files: bool,
     /// The `/model` picker's catalog: a startup snapshot (the bundled
     /// fallback), replaced by the daemon's `get_model_catalog` response.
     model_catalog: Vec<pa_types::ai::Model>,

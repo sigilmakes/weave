@@ -37,6 +37,10 @@ pub type InitialContextSelectionCommit = Arc<
 
 /// Everything needed to assemble a session.
 #[derive(Default)]
+// The resource switches (`--no-skills`, `--no-prompt-templates`,
+// `--no-context-files`) are independent client flags, not one state: each
+// suppresses a different discovery source and they compose freely.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionEngineConfig {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
@@ -70,6 +74,15 @@ pub struct SessionEngineConfig {
     pub conversation_log_path: Option<PathBuf>,
     pub additional_skill_paths: Vec<String>,
     pub additional_prompt_paths: Vec<String>,
+    /// `--no-skills`: load no discovered or configured skills. Explicit
+    /// `additional_skill_paths` still load, as the resolver states.
+    pub no_skills: bool,
+    /// `--no-prompt-templates`: load no discovered or configured prompt
+    /// templates. Explicit `additional_prompt_paths` still load.
+    pub no_prompt_templates: bool,
+    /// `--no-context-files`: skip `AGENTS.md`/`CLAUDE.md` project-context
+    /// discovery. An explicit system prompt still applies.
+    pub no_context_files: bool,
     pub extra_builtin_skill_overrides: Vec<String>,
     pub rlm_subagent_host: Option<Arc<dyn super::rlm_host::RlmSubagentHost>>,
     pub rlm_usage_store: Option<Arc<dyn super::rlm_usage::RlmChildUsageStore>>,
@@ -294,9 +307,9 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         extra_builtin_skill_overrides,
         additional_skill_paths: config.additional_skill_paths.clone(),
         additional_prompt_paths: config.additional_prompt_paths.clone(),
-        no_skills: false,
-        no_prompt_templates: false,
-        no_context_files: false,
+        no_skills: config.no_skills,
+        no_prompt_templates: config.no_prompt_templates,
+        no_context_files: config.no_context_files,
         system_prompt: config.custom_system_prompt.clone(),
         append_system_prompt: config.prompt_guidelines.clone(),
         ..Default::default()
