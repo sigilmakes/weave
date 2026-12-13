@@ -637,14 +637,26 @@ impl PluginEvents {
         mode: PluginEventMode,
         allow_media: Option<bool>,
     ) -> anyhow::Result<PluginEventSubscription> {
-        let was_enabled = self
-            .subscription(plugin, source)
-            .is_some_and(|sub| sub.enabled);
+        let previous = self.subscription(plugin, source).filter(|sub| sub.enabled);
+        let was_enabled = previous.is_some();
         // Off disables the row and revokes its tokens. A later /events command
         // is a fresh host grant, so it subscribes instead of bailing.
         let subscription = self.subscribe(plugin, source, mode, allow_media).await?;
         if was_enabled {
             self.sync_live_handoffs(&subscription).await;
+        }
+        // A lower mode cancels a wake admitted under a higher grant. The event
+        // row stays canonical; only the pending best-effort wake is dropped.
+        if previous.is_some_and(|sub| mode < sub.mode) {
+            if let Some(sink) = self
+                .inner
+                .wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                sink.cancel(plugin, source);
+            }
         }
         Ok(subscription)
     }
@@ -1966,6 +1978,14 @@ mod tests {
     async fn host_path_subscribe_handoff_publish_mode_change_and_epoch() {
         use crate::plugins::{HostCapabilities, PluginHost, PluginSource};
         struct Noop;
+        struct Sink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl PluginEventWakeSink for Sink {
+            fn deliver(&self, _: PluginEventWake) {}
+            fn cancel(&self, _: &str, _: &str) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
         impl HostCapabilities for Noop {
             fn call(&self, _: CapabilityRequest, _: CancellationToken) -> CapabilityFuture {
                 Box::pin(async { Err("no capabilities".into()) })
@@ -2144,6 +2164,18 @@ mod tests {
                 .await,
             PluginEventReceipt::Rejected { reason, .. } if reason == "revoked"
         ));
+
+        let cancels = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        events.set_wake_sink(std::sync::Arc::new(Sink(std::sync::Arc::clone(&cancels))));
+        events
+            .set_mode("evt", "src", PluginEventMode::React, None)
+            .await
+            .unwrap();
+        events
+            .set_mode("evt", "src", PluginEventMode::Observe, None)
+            .await
+            .unwrap();
+        assert_eq!(cancels.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
