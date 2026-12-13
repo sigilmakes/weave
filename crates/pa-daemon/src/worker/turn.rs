@@ -67,9 +67,13 @@ impl TurnRunner {
                 // compaction is a busy state the resume sites do NOT clear.
                 if self.input_pauses.paused() || core.queued_input_suspended || core.compacting {
                     core.busy = false;
+                    core.active_event_source = None;
                     None
                 } else if core.steering.front().is_some() {
                     let items = gather_delivery_batch(&mut core, Lane::Steering);
+                    core.active_event_source = items
+                        .iter()
+                        .find_map(super::queue::plugin_event_wake_source);
                     core.running_admission_ids = items
                         .iter()
                         .filter_map(|item| item.admission_id.clone())
@@ -81,6 +85,9 @@ impl TurnRunner {
                     Some(items)
                 } else if core.follow_up.front().is_some() {
                     let items = gather_delivery_batch(&mut core, Lane::FollowUp);
+                    core.active_event_source = items
+                        .iter()
+                        .find_map(super::queue::plugin_event_wake_source);
                     core.running_admission_ids = items
                         .iter()
                         .filter_map(|item| item.admission_id.clone())
@@ -92,6 +99,7 @@ impl TurnRunner {
                     Some(items)
                 } else {
                     core.busy = false;
+                    core.active_event_source = None;
                     None
                 }
             };
@@ -1142,6 +1150,7 @@ impl TurnRunner {
                 settle_engine.clear_progress_note();
             }
             core.busy = false;
+            core.active_event_source = None;
             core.active_action = None;
             core.running_admission_ids.clear();
             more_queued

@@ -114,6 +114,14 @@ pub struct InteractiveOptions {
     pub models: Option<Vec<String>>,
     /// Create without a session file (`--no-session`).
     pub no_session: bool,
+    /// `--no-skills`: the create config asks the daemon to suppress
+    /// discovered and configured skills.
+    pub no_skills: bool,
+    /// `--no-prompt-templates`: suppress discovered and configured prompt
+    /// templates.
+    pub no_prompt_templates: bool,
+    /// `--no-context-files`: suppress `AGENTS.md`/`CLAUDE.md` discovery.
+    pub no_context_files: bool,
     pub session: SessionSelection,
     /// Prompt sent immediately after attach (CLI message arguments).
     pub initial_message: Option<String>,
@@ -223,6 +231,15 @@ impl InteractiveOptions {
         // create.
         if let Some(models) = &self.models {
             config["models"] = json!(models);
+        }
+        for (key, enabled) in [
+            ("noSkills", self.no_skills),
+            ("noPromptTemplates", self.no_prompt_templates),
+            ("noContextFiles", self.no_context_files),
+        ] {
+            if enabled {
+                config[key] = json!(true);
+            }
         }
         if let SessionSelection::NewChild {
             parent_session_file,

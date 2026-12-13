@@ -687,8 +687,17 @@ async fn invoke(
             }
             InvocationEvent::Finished(Ok(
                 InvocationOutcome::Unary(value) | InvocationOutcome::Streamed(value),
-            )) => return Ok(value),
-            InvocationEvent::Finished(Err(error)) => return Err(error.into()),
+            )) => {
+                // Handoff tokens must never reach model-facing output, even
+                // when a plugin echoes its own grant back to the caller.
+                return Ok(crate::session_engine::plugin_events::redact_value(value));
+            }
+            InvocationEvent::Finished(Err(error)) => {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    crate::session_engine::plugin_events::redact_tokens(&error.to_string())
+                ));
+            }
         }
     }
     Err(anyhow!("plugin invocation ended without an outcome"))
@@ -768,9 +777,15 @@ impl AgentSession {
 
 impl SessionEngine {
     /// Current assembled prompt, including the active inventory tail used by model
-    /// calls. `system_prompt` remains the cache-stable base captured at assembly.
+    /// calls. `system_prompt` remains the cache-stable base captured at assembly;
+    /// a model switch re-renders that base for the new model's facts and additions.
     pub fn assembled_system_prompt(&self) -> String {
-        let mut prompt = self.system_prompt.clone();
+        let mut prompt = self
+            .prompt_revision
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.system_prompt.clone());
         if let Some(plugins) = &self.session.plugins {
             prompt.push_str(&plugins.prompt_tail());
         }
@@ -793,12 +808,28 @@ impl SessionEngine {
     /// Returns settings, source, activation, or reconciliation errors without retiring
     /// the previous activation.
     pub async fn reload_plugins(&self) -> anyhow::Result<Arc<ContributionSnapshot>> {
-        self.session
+        let plugins = self
+            .session
             .plugins
             .as_ref()
-            .context("session plugin host is unavailable")?
-            .reload()
-            .await
+            .context("session plugin host is unavailable")?;
+        let snapshot = plugins.reload().await?;
+        if let Some(events) = self.session.plugin_events() {
+            let active: std::collections::HashSet<(String, String)> = snapshot
+                .contributions
+                .iter()
+                .filter(|contribution| contribution.kind == ContributionKind::EventSource)
+                .map(|contribution| (contribution.plugin.clone(), contribution.name.clone()))
+                .collect();
+            for subscription in events.enabled_subscriptions() {
+                if !active.contains(&(subscription.plugin.clone(), subscription.source.clone())) {
+                    events
+                        .revoke_source_consent(&subscription.plugin, &subscription.source)
+                        .await?;
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Latest activation/reload failure. Ordinary agent startup remains available.
@@ -949,6 +980,7 @@ mod context_selection_tests {
         );
         let request = CapabilityRequest {
             invocation: uuid::Uuid::new_v4(),
+            origin: crate::plugins::ContributionKind::Export,
             operation: String::new(),
             input: json!({"retained":true}),
         };

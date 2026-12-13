@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
-"""Copy and validate the bundled catalog assets for Weave releases.
+"""Copy and validate the bundled model catalog asset for Weave releases.
 
-Port of the TS catalog asset tool (packages/coding-agent/scripts/catalog-assets.mjs
-on the TS client's `feat/catalog-client` line) for the Rust release pipeline.
-The two assets are the client's no-cold-start layer 2 (spec §3.2):
+The asset is the client's no-cold-start layer 2 (spec §3.2):
 
-  models.bundled.json        the committed model catalog snapshot
-                             (catalog/models.bundled.json)
-  mcp-services.bundled.json  the committed MCP service catalog snapshot
-                             (catalog/mcp-services.bundled.json)
+  models.bundled.json  the committed model catalog snapshot
+                       (catalog/models.bundled.json)
 
-The snapshots are repo data: `generate` copies them verbatim from `catalog/`
-into the payload directory, and `verify` gates a directory that already holds
-them. `--fixture` emits a synthetic snapshot that still passes the full
+The snapshot is repo data: `generate` copies it verbatim from `catalog/`
+into the payload directory, and `verify` gates a directory that already
+holds it. `--fixture` emits a synthetic snapshot that still passes the full
 validation gates so offline builds work end to end.
 
-Validation (the release packer runs the same functions before packing):
-  models   schemaVersion == 1, models is an array, and at least
-           MIN_MODEL_TRANSPORT_TUPLES distinct (provider, api, baseUrl) tuples
-  plugins  version == 2, entries is an array, at least MIN_MCP_SERVICES entries
+Validation (the release packer runs the same function before packing):
+  models  schemaVersion == 1, models is an array, and at least
+          MIN_MODEL_TRANSPORT_TUPLES distinct (provider, api, baseUrl) tuples
 
 Usage:
     python3 scripts/release/bundle_catalog.py generate \
@@ -31,39 +26,20 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 import shutil
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
-# The two bundled asset names (spec §3.2; TS bundledCatalogFiles).
-BUNDLED_CATALOG_FILES = ("models.bundled.json", "mcp-services.bundled.json")
+# The bundled asset name (spec §3.2; TS bundledCatalogFile).
+BUNDLED_CATALOG_FILE = "models.bundled.json"
 
-# Release-gate minimums (spec §3.2/§3.9). The shipped TS tool still carries
-# MIN_BUNDLED_MCP_SERVICES = 20 from before the service count grew; this port
-# uses the verified current contract: >= 42 transport tuples, >= 68 services.
+# Release-gate minimum (spec §3.2/§3.9): >= 42 distinct transport tuples.
 MIN_MODEL_TRANSPORT_TUPLES = 42
-MIN_MCP_SERVICES = 68
 
-# The committed snapshots `generate` copies and `verify` gates.
+# The committed snapshot `generate` copies and `verify` gates.
 SOURCE_DIR = ROOT / "catalog"
-
-# The 14 derived count keys of the plugins v2 envelope (spec §1.2).
-COUNTS_KEYS = (
-    "total", "http", "httpTemplate", "sse", "stdio",
-    "ready", "requiresSetup", "metadataReviewed",
-    "oauthStrategy", "apiKeyStrategy",
-    "readinessOauthReady", "readinessUserSetup",
-    "readinessPrimeRestricted", "readinessUnknown",
-)
-READINESS_TO_COUNTS_KEY = {
-    "oauth-ready": "readinessOauthReady",
-    "user-setup": "readinessUserSetup",
-    "prime-restricted": "readinessPrimeRestricted",
-    "unknown": "readinessUnknown",
-}
 
 
 def fail(message: str) -> None:
@@ -161,215 +137,13 @@ def validate_bundled_model_catalog(path: Path, allow_small_fixture: bool = False
         )
     return {"models": len(catalog["models"]), "transportTuples": len(tuples)}
 
-
-# The runtime parse_plugins_catalog mirror (catalog_schema.rs): the entry,
-# transport, and sub-struct key sets (deny_unknown_fields) and the enum
-# values the runtime accepts. A shape the runtime rejects must never pass the
-# packaging gate: fail-closed there drops the WHOLE asset.
-_PLUGIN_SERVER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-_PLUGIN_ENTRY_KEYS = {
-    "server", "service", "label", "url", "description", "category", "publisher",
-    "homepage", "docsUrl", "privacyUrl", "supportUrl", "aliases", "transport",
-    "auth", "setup", "verification", "legacyBuiltin", "provenance", "oauth",
-}
-_PLUGIN_TRANSPORT_KEYS = {
-    "http": {"type", "url"},
-    "http-template": {"type", "template", "variables"},
-    "sse": {"type", "url"},
-    "stdio": {"type", "servers"},
-}
-_PLUGIN_AUTH_KEYS = {"strategy", "clientRegistration", "reviewedScopes"}
-_PLUGIN_AUTH_STRATEGIES = {"oauth", "api_key", "none", "unknown"}
-_PLUGIN_CLIENT_REGISTRATIONS = {"dynamic", "pre-registered", "unknown"}
-_PLUGIN_SETUP_KEYS = {"status", "reason", "fields", "readiness", "requirement"}
-_PLUGIN_SETUP_STATUSES = {"ready", "requires-setup"}
-_PLUGIN_READINESS = {"oauth-ready", "user-setup", "prime-restricted", "unknown"}
-_PLUGIN_SETUP_REQUIREMENTS = {
-    "api-key", "bearer-token", "registered-client", "tenant",
-    "unsupported-transport", "local-runtime",
-}
-_PLUGIN_FIELD_KEYS = {"id", "label", "description", "required", "kind", "credentialSet"}
-_PLUGIN_FIELD_KINDS = {
-    "env-var", "url", "client-id", "client-secret", "bearer-token", "api-key",
-}
-_PLUGIN_VERIFICATION_STATUSES = {"metadata-reviewed", "unverified"}
-_PLUGIN_PROVENANCE_KEYS = {
-    "source", "repository", "commit", "path", "url", "license", "note",
-}
-_PLUGIN_PROVENANCE_SOURCES = {
-    "openai-plugins", "claude-plugins-official", "prime", "user",
-}
-
-
-def validate_bundled_mcp_catalog(path: Path, allow_small_fixture: bool = False) -> dict:
-    """Gate the bundled MCP service catalog: envelope, per-entry schema, and
-    the entry minimum.
-
-    The per-entry checks mirror the runtime's parse_plugins_catalog +
-    McpServiceEntry::validate: unknown keys are rejected (the runtime's
-    deny_unknown_fields), transport/url consistency is enforced per
-    transport kind, template variables must be {name, description} objects,
-    requires-setup entries need a reason, and server ids must be unique.
-    """
-    try:
-        catalog = json.loads(Path(path).read_text())
-    except (OSError, ValueError) as error:
-        fail(f"Invalid bundled MCP service catalog {path}: {error}")
-    if not isinstance(catalog, dict) or catalog.get("version") != 2 \
-            or not isinstance(catalog.get("entries"), list):
-        fail(f"Invalid bundled MCP service catalog: {path}")
-    counts = catalog.get("counts")
-    if not isinstance(counts, dict) or set(counts) - set(COUNTS_KEYS):
-        fail(f"Invalid bundled MCP service catalog: {path} (counts must carry "
-             "only the derived count keys)")
-    seen = set()
-    for index, raw in enumerate(catalog["entries"]):
-        entry = f"MCP catalog entry [{index}]"
-        if not isinstance(raw, dict):
-            fail(f"Invalid bundled {entry}: entries must be objects")
-        if set(raw) - _PLUGIN_ENTRY_KEYS:
-            fail(f"Invalid bundled {entry}: unknown keys "
-                 f"{sorted(set(raw) - _PLUGIN_ENTRY_KEYS)}")
-        for key in ("server", "service", "label"):
-            if not isinstance(raw.get(key), str) or not raw[key]:
-                fail(f"Invalid bundled {entry}: {key} must be a non-empty string")
-        if not _PLUGIN_SERVER_ID.match(raw["server"]):
-            fail(f"Invalid bundled {entry}: server id must match "
-                 "^[a-z0-9][a-z0-9-]{0,63}$")
-        if raw["server"] in seen:
-            fail(f"Invalid bundled {entry}: duplicate server id {raw['server']}")
-        seen.add(raw["server"])
-        if not isinstance(raw.get("url"), str):
-            fail(f"Invalid bundled {entry}: url must be a string")
-        aliases = raw.get("aliases")
-        if not isinstance(aliases, list) \
-                or not all(isinstance(alias, str) and alias == alias.lower()
-                           for alias in aliases):
-            fail(f"Invalid bundled {entry}: aliases must be lowercase strings")
-        transport = raw.get("transport")
-        if not isinstance(transport, dict):
-            fail(f"Invalid bundled {entry}: transport must be an object")
-        kind = transport.get("type")
-        if kind not in _PLUGIN_TRANSPORT_KEYS:
-            fail(f"Invalid bundled {entry}: transport.type must be one of "
-                 f"{sorted(_PLUGIN_TRANSPORT_KEYS)}")
-        if set(transport) != _PLUGIN_TRANSPORT_KEYS[kind]:
-            fail(f"Invalid bundled {entry}: {kind} transports carry exactly "
-                 f"{sorted(_PLUGIN_TRANSPORT_KEYS[kind])}")
-        if kind in ("http", "sse"):
-            if not isinstance(transport.get("url"), str) \
-                    or not transport["url"].startswith("https://"):
-                fail(f"Invalid bundled {entry}: transport.url must be an https URL")
-            if raw["url"] != transport["url"]:
-                fail(f"Invalid bundled {entry}: url must equal transport.url")
-        elif kind == "http-template":
-            if not isinstance(transport.get("template"), str) or not transport["template"]:
-                fail(f"Invalid bundled {entry}: transport.template must be a "
-                     "non-empty string")
-            variables = transport.get("variables")
-            if not isinstance(variables, list) or not variables:
-                fail(f"Invalid bundled {entry}: http-template transports need at "
-                     "least one variable")
-            for variable in variables:
-                if not isinstance(variable, dict) or set(variable) != {"name", "description"} \
-                        or not all(isinstance(variable[key], str) and variable[key]
-                                   for key in ("name", "description")):
-                    fail(f"Invalid bundled {entry}: transport.variables[] must be "
-                         "{name, description} objects with non-empty strings")
-            if raw["url"]:
-                fail(f"Invalid bundled {entry}: url must be empty for "
-                     "http-template transports")
-        else:
-            servers = transport.get("servers")
-            if not isinstance(servers, list) or not servers:
-                fail(f"Invalid bundled {entry}: stdio transports need at least "
-                     "one server")
-            for server in servers:
-                if not isinstance(server, dict) \
-                        or not set(server) <= {"name", "command", "args", "env"} \
-                        or not all(isinstance(server.get(key), str) and server[key]
-                                   for key in ("name", "command")):
-                    fail(f"Invalid bundled {entry}: transport.servers[] must carry "
-                         "name and command strings")
-            if raw["url"]:
-                fail(f"Invalid bundled {entry}: url must be empty for stdio "
-                     "transports")
-        auth = raw.get("auth")
-        if not isinstance(auth, dict) or set(auth) - _PLUGIN_AUTH_KEYS \
-                or auth.get("strategy") not in _PLUGIN_AUTH_STRATEGIES \
-                or auth.get("clientRegistration") not in _PLUGIN_CLIENT_REGISTRATIONS:
-            fail(f"Invalid bundled {entry}: auth must carry strategy and "
-                 "clientRegistration with known values")
-        setup = raw.get("setup")
-        if not isinstance(setup, dict) or set(setup) - _PLUGIN_SETUP_KEYS \
-                or setup.get("status") not in _PLUGIN_SETUP_STATUSES:
-            fail(f"Invalid bundled {entry}: setup.status must be ready or "
-                 "requires-setup")
-        if setup["status"] == "requires-setup" \
-                and not (isinstance(setup.get("reason"), str) and setup["reason"]):
-            fail(f"Invalid bundled {entry}: requires-setup entries need a reason")
-        if "readiness" in setup and setup["readiness"] not in _PLUGIN_READINESS:
-            fail(f"Invalid bundled {entry}: unknown setup.readiness")
-        if "requirement" in setup \
-                and setup["requirement"] not in _PLUGIN_SETUP_REQUIREMENTS:
-            fail(f"Invalid bundled {entry}: unknown setup.requirement")
-        fields = setup.get("fields")
-        if fields is not None:
-            if not isinstance(fields, list):
-                fail(f"Invalid bundled {entry}: setup.fields must be a list")
-            for field in fields:
-                if not isinstance(field, dict) or set(field) - _PLUGIN_FIELD_KEYS \
-                        or not all(isinstance(field.get(key), str) and field[key]
-                                   for key in ("id", "label")) \
-                        or not isinstance(field.get("required"), bool):
-                    fail(f"Invalid bundled {entry}: setup.fields[] must carry "
-                         "id/label strings and a boolean required")
-                if "kind" in field and field["kind"] not in _PLUGIN_FIELD_KINDS:
-                    fail(f"Invalid bundled {entry}: unknown setup.fields[].kind")
-        verification = raw.get("verification")
-        if not isinstance(verification, dict) or set(verification) != {"status"} \
-                or verification.get("status") not in _PLUGIN_VERIFICATION_STATUSES:
-            fail(f"Invalid bundled {entry}: verification must be a "
-                 "{status: metadata-reviewed | unverified} object")
-        if not isinstance(raw.get("legacyBuiltin"), bool):
-            fail(f"Invalid bundled {entry}: legacyBuiltin must be a boolean")
-        provenance = raw.get("provenance")
-        if not isinstance(provenance, list) or not provenance:
-            fail(f"Invalid bundled {entry}: provenance must be a non-empty list")
-        for item in provenance:
-            if not isinstance(item, dict) or set(item) - _PLUGIN_PROVENANCE_KEYS \
-                    or item.get("source") not in _PLUGIN_PROVENANCE_SOURCES:
-                fail(f"Invalid bundled {entry}: provenance[] must carry a known "
-                     "source")
-        oauth = raw.get("oauth")
-        if oauth is not None:
-            if not isinstance(oauth, dict) or set(oauth) - {"kind", "scopes"} \
-                    or oauth.get("kind") != "oauth":
-                fail(f"Invalid bundled {entry}: oauth must carry "
-                     '{kind: "oauth"}')
-            if auth["strategy"] != "oauth":
-                fail(f"Invalid bundled {entry}: oauth is only allowed on "
-                     "oauth-strategy entries")
-    if not allow_small_fixture and len(catalog["entries"]) < MIN_MCP_SERVICES:
-        fail(
-            f"Bundled MCP service catalog has {len(catalog['entries'])} entries; "
-            f"expected at least {MIN_MCP_SERVICES}"
-        )
-    return {"services": len(catalog["entries"])}
-
-
 def validate_bundled_catalog_dir(directory, allow_small_fixture: bool = False) -> dict:
-    """Validate both bundled assets in a directory (the release packer gate)."""
+    """Validate the bundled model catalog in a directory (the release packer gate)."""
     directory = Path(directory)
-    for name in BUNDLED_CATALOG_FILES:
-        if not (directory / name).is_file():
-            fail(f"Missing bundled catalog asset: {directory / name}")
-    return {
-        "models": validate_bundled_model_catalog(
-            directory / "models.bundled.json", allow_small_fixture),
-        "mcpServices": validate_bundled_mcp_catalog(
-            directory / "mcp-services.bundled.json", allow_small_fixture),
-    }
+    path = directory / BUNDLED_CATALOG_FILE
+    if not path.is_file():
+        fail(f"Missing bundled catalog asset: {path}")
+    return {"models": validate_bundled_model_catalog(path, allow_small_fixture)}
 
 
 # --------------------------------------------------------------------------
@@ -479,232 +253,38 @@ def fixture_models() -> list:
     return models
 
 
-def fixture_service(index: int, transport_kind: str, auth_strategy: str,
-                     setup_status: str, readiness: str, verified: bool) -> dict:
-    server = f"fixture-svc-{index:02d}"
-    url = f"https://mcp-{server}.example.com/mcp"
-    auth = {
-        "oauth": {"strategy": "oauth", "clientRegistration": "dynamic"},
-        "api_key": {"strategy": "api_key", "clientRegistration": "unknown"},
-        "none": {"strategy": "none", "clientRegistration": "unknown"},
-        "unknown": {"strategy": "unknown", "clientRegistration": "unknown"},
-    }[auth_strategy]
-    if auth_strategy == "oauth" and index % 8 == 0:
-        auth["reviewedScopes"] = ["mcp:fixture"]
-    transport = {
-        "http": {"type": "http", "url": url},
-        "http-template": {
-            "type": "http-template",
-            "template": f"https://mcp-{server}.example.com/{{region}}/mcp",
-            "variables": [{
-                "name": "region",
-                "description": f"Fixture region segment for service {index:02d}.",
-            }],
-        },
-        "sse": {"type": "sse", "url": url},
-        "stdio": {
-            "type": "stdio",
-            "servers": [{"name": server, "command": f"{server}-mcp"}],
-        },
-    }[transport_kind]
-    setup = {"status": setup_status, "readiness": readiness}
-    if setup_status == "requires-setup":
-        setup["reason"] = f"Fixture service {index} needs its fixture credential."
-        if auth_strategy == "api_key":
-            setup["requirement"] = "bearer-token"
-            setup["fields"] = [{
-                "id": f"FIXTURE_SVC_{index:02d}_TOKEN",
-                "label": f"Fixture service {index} token",
-                "required": True,
-                "kind": "bearer-token",
-                "credentialSet": f"fixture-svc-{index:02d}",
-            }]
-        elif transport_kind == "stdio":
-            setup["requirement"] = "local-runtime"
-    return {
-        "server": server,
-        "service": "fixture",
-        "label": f"Fixture Service {index:02d}",
-        "url": "" if transport_kind in ("stdio", "http-template") else url,
-        "description": f"Synthetic fixture MCP service {index:02d} for offline builds.",
-        "category": "Fixture",
-        "aliases": [] if index % 5 else [f"fixture service {index:02d}"],
-        "publisher": "Prime Intellect",
-        "transport": transport,
-        "auth": auth,
-        "setup": setup,
-        "verification": {"status": "metadata-reviewed" if verified else "unverified"},
-        "legacyBuiltin": False,
-        "provenance": [{"source": "prime"}],
-        **({"oauth": {"kind": "oauth"}} if auth_strategy == "oauth" else {}),
-    }
-
-
-def fixture_special_services() -> list:
-    """Hand-shaped entries exercising the paste-flow and builtin-shadow
-    semantics (spec §1.2/§3.6) that the runtime lane's tests consume:
-
-    - a pasteable bearer-token service whose two alternative credential
-      field ids share one credentialSet (alias names, one credential);
-    - a bearer-token service with TWO distinct credential sets (fail-closed:
-      NOT pasteable — no single credential resolves);
-    - a requires-setup api-key service (kind "api-key" field);
-    - the legacy builtin ids (linear, notion) with legacyBuiltin: true.
-    """
-    def entry(server, label, auth, setup, **extra):
-        service = fixture_service(
-            99, "http", auth, setup, "user-setup", False)
-        service.update({
-            "server": server,
-            "label": label,
-            "url": f"https://mcp-{server}.example.com/mcp",
-            "description": f"Synthetic fixture MCP service for offline builds.",
-            "setup": setup,
-        })
-        service["transport"] = {"type": "http", "url": service["url"]}
-        service.update(extra)
-        return service
-
-    def field(field_id, label, kind, credential_set):
-        return {
-            "id": field_id,
-            "label": label,
-            "required": True,
-            "kind": kind,
-            "credentialSet": credential_set,
-        }
-
-    paste_setup = {
-        "status": "requires-setup",
-        "readiness": "user-setup",
-        "reason": "Paste a fixture personal access token.",
-        "requirement": "bearer-token",
-        "fields": [
-            field("FIXTURE_PAT_TOKEN", "Fixture personal access token",
-                  "bearer-token", "fixture-pat"),
-            field("FIXTURE_PERSONAL_ACCESS_TOKEN", "Fixture personal access token (alias)",
-                  "bearer-token", "fixture-pat"),
-        ],
-    }
-    two_cred_setup = {
-        "status": "requires-setup",
-        "readiness": "user-setup",
-        "reason": "Requires two distinct credentials (never pasteable).",
-        "requirement": "bearer-token",
-        "fields": [
-            field("FIXTURE_CLIENT_ID", "Fixture client id", "client-id", "fixture-cred-a"),
-            field("FIXTURE_CLIENT_SECRET", "Fixture client secret",
-                  "client-secret", "fixture-cred-b"),
-        ],
-    }
-    api_key_setup = {
-        "status": "requires-setup",
-        "readiness": "user-setup",
-        "reason": "Requires a fixture API key.",
-        "requirement": "api-key",
-        "fields": [
-            field("FIXTURE_API_KEY", "Fixture API key", "api-key", "fixture-api-key"),
-        ],
-    }
-    return [
-        entry("fixture-paste-single", "Fixture Pasteable (single credential)",
-              "api_key", paste_setup),
-        entry("fixture-paste-multi-cred", "Fixture Two-Credential (not pasteable)",
-              "api_key", two_cred_setup),
-        entry("fixture-api-key", "Fixture API Key (requires-setup)", "api_key", api_key_setup),
-        entry("linear", "Linear", "oauth", {"status": "ready", "readiness": "oauth-ready"},
-              legacyBuiltin=True, service="linear", category="Developer tools"),
-        entry("notion", "Notion", "oauth", {"status": "ready", "readiness": "oauth-ready"},
-              legacyBuiltin=True, service="notion", category="Developer tools"),
-    ]
-
-
-def fixture_mcp_services() -> list:
-    """68 services covering every transport kind, auth strategy, setup
-    status, readiness value, and verification status, plus the special
-    paste-flow/builtin-shadow entries the runtime lane consumes."""
-    entries = []
-    # (transport, auth, setup status, readiness, verified) round-robin so the
-    # full shape matrix is exercised deterministically.
-    matrix = [
-        ("http", "oauth", "ready", "oauth-ready", True),
-        ("http-template", "api_key", "requires-setup", "user-setup", False),
-        ("sse", "none", "requires-setup", "unknown", False),
-        ("stdio", "unknown", "requires-setup", "prime-restricted", False),
-    ]
-    for index in range(MIN_MCP_SERVICES):
-        transport_kind, auth_strategy, setup_status, readiness, verified = \
-            matrix[index % len(matrix)]
-        entries.append(fixture_service(
-            index, transport_kind, auth_strategy, setup_status, readiness, verified))
-    return entries + fixture_special_services()
-
-
-def fixture_counts(entries: list) -> dict:
-    counts = dict.fromkeys(COUNTS_KEYS, 0)
-    counts["total"] = len(entries)
-    for entry in entries:
-        transport_key = {"http": "http", "http-template": "httpTemplate",
-                           "sse": "sse", "stdio": "stdio"}[entry["transport"]["type"]]
-        counts[transport_key] += 1
-        counts["ready" if entry["setup"]["status"] == "ready" else "requiresSetup"] += 1
-        if entry["verification"]["status"] == "metadata-reviewed":
-            counts["metadataReviewed"] += 1
-        auth_strategy = entry["auth"]["strategy"]
-        strategy_key = {"oauth": "oauthStrategy",
-                        "api_key": "apiKeyStrategy"}.get(auth_strategy)
-        if strategy_key is not None:
-            counts[strategy_key] += 1
-        readiness_key = READINESS_TO_COUNTS_KEY[entry["setup"]["readiness"]]
-        counts[readiness_key] += 1
-    return counts
-
-
 def fixture_catalog_bodies() -> dict:
-    """The two synthetic asset bodies (2-space JSON, trailing newline — the
-    TS fixture formatting)."""
-    services = fixture_mcp_services()
+    """The synthetic asset body (2-space JSON, trailing newline — the TS
+    fixture formatting)."""
     models = {"schemaVersion": 1, "models": fixture_models()}
-    plugins = {
-        "version": 2,
-        "counts": fixture_counts(services),
-        "entries": services,
-    }
-    return {
-        "models.bundled.json": json.dumps(models, indent=2) + "\n",
-        "mcp-services.bundled.json": json.dumps(plugins, indent=2) + "\n",
-    }
+    return {BUNDLED_CATALOG_FILE: json.dumps(models, indent=2) + "\n"}
 
 
 # --------------------------------------------------------------------------
 # Sources
 # --------------------------------------------------------------------------
 
-def bundled_sources(catalog_dir: Path) -> dict:
-    return {name: catalog_dir / name for name in BUNDLED_CATALOG_FILES}
+def bundled_source(catalog_dir: Path) -> Path:
+    return catalog_dir / BUNDLED_CATALOG_FILE
 
 
-def bundled_targets(out_dir: Path) -> dict:
-    return {name: out_dir / name for name in BUNDLED_CATALOG_FILES}
+def bundled_target(out_dir: Path) -> Path:
+    return out_dir / BUNDLED_CATALOG_FILE
 
 
 def generate_bundled_catalog_assets(options) -> dict:
     out_dir = Path(options.out_dir).resolve() if options.out_dir \
         else (ROOT / "target" / "catalog-assets")
     out_dir.mkdir(parents=True, exist_ok=True)
-    targets = bundled_targets(out_dir)
+    target = bundled_target(out_dir)
     if options.fixture:
-        for name, body in fixture_catalog_bodies().items():
-            targets[name].write_text(body)
+        target.write_text(fixture_catalog_bodies()[BUNDLED_CATALOG_FILE])
     else:
-        # The committed snapshots are the only source: both are copied before
-        # the gate runs, so a missing file fails the whole generation instead
-        # of leaving a mixed payload (a fresh models file beside the previous
-        # services file would pack together).
-        for name, source in bundled_sources(SOURCE_DIR).items():
-            if not source.is_file():
-                fail(f"missing committed catalog asset {source}")
-            shutil.copyfile(source, targets[name])
+        # The committed snapshot is the only source.
+        source = bundled_source(SOURCE_DIR)
+        if not source.is_file():
+            fail(f"missing committed catalog asset {source}")
+        shutil.copyfile(source, target)
     allow_small = options.allow_small_fixture or options.fixture
     result = validate_bundled_catalog_dir(out_dir, allow_small_fixture=allow_small)
     result["outDir"] = str(out_dir)

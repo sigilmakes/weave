@@ -446,6 +446,22 @@ impl SessionManager {
             })
             .flatten()
     }
+    /// Every id on the live leaf's root-to-leaf path.
+    ///
+    /// A window-backed manager records the same set during its backward walk,
+    /// so an anchor older than the retained suffix still classifies exactly
+    /// without hydrating the full history.
+    #[must_use]
+    pub fn branch_ids(&self) -> std::collections::HashSet<String> {
+        if let Some(window) = &self.window {
+            return window.branch_ids().clone();
+        }
+        self.get_branch(None)
+            .into_iter()
+            .filter_map(|entry| entry.id().map(str::to_owned))
+            .collect()
+    }
+
     /// Look up an entry by id (file position index).
     ///
     /// # Panics

@@ -13,9 +13,6 @@ use crate::Model;
 
 pub const PACKAGED_MODEL_CATALOG_FILE: &str = "models.bundled.json";
 
-/// The packaged MCP services asset file name (parsed by the plugins lane).
-pub const PACKAGED_MCP_CATALOG_FILE: &str = "mcp-services.bundled.json";
-
 #[derive(Debug, Clone)]
 pub struct BundledAssets {
     dir: PathBuf,
@@ -61,13 +58,6 @@ impl BundledAssets {
     #[must_use]
     pub fn read_models(&self) -> Option<String> {
         std::fs::read_to_string(self.dir.join(PACKAGED_MODEL_CATALOG_FILE)).ok()
-    }
-
-    /// Raw bytes of the bundled MCP services snapshot (the plugins lane owns
-    /// parsing it).
-    #[must_use]
-    pub fn read_mcp_services(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join(PACKAGED_MCP_CATALOG_FILE)).ok()
     }
 }
 
@@ -191,12 +181,11 @@ mod tests {
     }
 
     #[test]
-    fn from_dir_reads_assets() {
+    fn from_dir_reads_models() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(PACKAGED_MCP_CATALOG_FILE), "{}").unwrap();
+        std::fs::write(dir.path().join(PACKAGED_MODEL_CATALOG_FILE), "{}").unwrap();
         let assets = BundledAssets::from_dir(dir.path());
-        assert!(assets.read_mcp_services().is_some());
-        assert!(assets.read_models().is_none());
+        assert!(assets.read_models().is_some());
         assert_eq!(assets.dir(), dir.path());
     }
 }

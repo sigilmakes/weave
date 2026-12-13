@@ -85,6 +85,9 @@ async fn engine_runs_tool_loop_and_persists() {
         conversation_log_path: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -193,6 +196,9 @@ async fn spawned_child_prompt_stamps_its_depth() {
         conversation_log_path: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -269,6 +275,9 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             conversation_log_path: None,
             additional_skill_paths: vec![],
             additional_prompt_paths: vec![],
+            no_skills: false,
+            no_prompt_templates: false,
+            no_context_files: false,
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host: None,
             rlm_usage_store: None,
@@ -463,6 +472,9 @@ async fn create_session_appends_missing_resume_settings_rows() {
         conversation_log_path: Some(tmp.path().join("session.jsonl")),
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -546,6 +558,9 @@ async fn history_status_matches_the_request_the_engine_sends() {
         conversation_log_path: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -638,6 +653,9 @@ async fn the_live_view_tracks_the_session_and_the_send_path() {
         conversation_log_path: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -846,6 +864,9 @@ async fn an_in_flight_tool_exchange_is_adopted_by_reference() {
         conversation_log_path: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -1014,6 +1035,9 @@ async fn an_edit_lands_in_a_later_request_and_status_reports_the_post_edit_usage
         conversation_log_path: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
         rlm_usage_store: None,
@@ -1131,6 +1155,108 @@ async fn an_edit_lands_in_a_later_request_and_status_reports_the_post_edit_usage
         sent_standard, calls[2].messages,
         "the request that was sent is the transcript status measures"
     );
+}
+
+/// `--no-skills`, `--no-prompt-templates`, and `--no-context-files` reach the
+/// loader: each flag empties the matching discovery result, and explicit
+/// paths still load under the flag that suppresses discovery.
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn resource_flags_reach_the_loader() {
+    let model = pa_agent::types::Model {
+        id: "m".into(),
+        name: "m".into(),
+        api: "test".into(),
+        provider: "test".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        cost: pa_agent::types::UsageCost::default(),
+        context_window: 1_000,
+        max_tokens: 100,
+        input: Vec::new(),
+        max_tokens_explicit: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let agent_dir = tmp.path().join("agent");
+    let skill_dir = agent_dir.join("skills").join("discovered");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: discovered\ndescription: discovered skill\n---\nbody",
+    )
+    .unwrap();
+    std::fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+    std::fs::write(
+        agent_dir.join("prompts").join("discovered.md"),
+        "---\ndescription: discovered template\n---\ntemplate body",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "PROJECT-CONTEXT-MARKER\n").unwrap();
+    let explicit_dir = tmp.path().join("explicit-skill");
+    std::fs::create_dir_all(&explicit_dir).unwrap();
+    std::fs::write(
+        explicit_dir.join("SKILL.md"),
+        "---\nname: explicit\ndescription: explicit skill\n---\nbody",
+    )
+    .unwrap();
+
+    let build = |provider: Arc<ScriptedProvider>, suppressed: bool, additional: Vec<String>| {
+        create_session(SessionEngineConfig {
+            cwd: cwd.clone(),
+            agent_dir: agent_dir.clone(),
+            model: Some(model.clone()),
+            stream_fn: Some(provider.stream_fn()),
+            additional_skill_paths: additional,
+            no_skills: suppressed,
+            no_prompt_templates: suppressed,
+            no_context_files: suppressed,
+            prewarm_ipython_kernel: Some(false),
+            ..Default::default()
+        })
+    };
+
+    let engine = build(
+        Arc::new(ScriptedProvider::new(model.clone())),
+        true,
+        vec![explicit_dir.display().to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        engine
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["explicit"],
+        "explicit paths still load; discovery is suppressed"
+    );
+    assert!(engine.prompt_templates.is_empty(), "no_prompt_templates");
+    assert!(engine.agents_files.is_empty(), "no_context_files");
+    assert!(!engine.system_prompt.contains("PROJECT-CONTEXT-MARKER"));
+    assert!(!engine.system_prompt.contains("discovered skill"));
+
+    let engine = build(
+        Arc::new(ScriptedProvider::new(model.clone())),
+        false,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let discovered = engine
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        discovered.contains(&"discovered"),
+        "the same fixture loads without the flag: {discovered:?}"
+    );
+    assert_eq!(engine.prompt_templates.len(), 1);
+    assert_eq!(engine.agents_files.len(), 1);
+    assert!(engine.system_prompt.contains("PROJECT-CONTEXT-MARKER"));
 }
 
 fn user_texts_sent(messages: &[pa_agent::types::Message]) -> Vec<String> {

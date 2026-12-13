@@ -8,6 +8,7 @@ pub fn command_compatibility(command: &str) -> Option<(u64, &'static str)> {
             Some((32, "model_refresh"))
         }
         "plugin_command" => Some((32, "plugin_commands")),
+        "plugin_events" => Some((32, "plugin_events")),
         _ => None,
     }
 }
@@ -68,6 +69,16 @@ mod tests {
         super::super::rt::<super::super::DaemonCommand>(
             r#"{"type":"plugin_command","activeSessionId":"s","text":"/hello"}"#,
         );
+        for (revision, capabilities, expected) in [
+            (None, vec!["plugin_events".into()], false),
+            (Some(32), vec![], false),
+            (Some(32), vec!["plugin_events".into()], true),
+        ] {
+            assert_eq!(
+                supports_optional_command("plugin_events", revision, &capabilities),
+                expected
+            );
+        }
         assert_eq!(command_compatibility("get_available_models"), None);
         super::super::rt::<super::super::DaemonCommand>(
             r#"{"type":"get_available_models","activeSessionId":"s"}"#,

@@ -27,7 +27,13 @@ mod tests;
 
 enum DaemonProbe {
     Absent,
-    Current,
+    Current { server_capabilities: Vec<String> },
+}
+
+#[derive(Clone, Copy)]
+enum CapabilityRequirement {
+    None,
+    ResourceFlags,
 }
 
 /// Probe without sending commands. The TUI client rejects unknown protocol
@@ -85,7 +91,20 @@ async fn probe_daemon(socket_path: &Path) -> Result<DaemonProbe> {
             ))
         && hello.get("schemaId") == Some(&serde_json::json!(pa_types::daemon::DAEMON_SCHEMA_ID));
     if current {
-        Ok(DaemonProbe::Current)
+        let server_capabilities = hello
+            .get("serverCapabilities")
+            .and_then(serde_json::Value::as_array)
+            .map(|capabilities| {
+                capabilities
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(DaemonProbe::Current {
+            server_capabilities,
+        })
     } else {
         Err(refuse_peer(socket_path, "incompatible protocol or schema"))
     }
@@ -107,11 +126,49 @@ fn refuse_peer(socket_path: &Path, reason: &str) -> anyhow::Error {
 /// socket has an incompatible or unverified peer, the supervisor cannot be
 /// spawned, or no current daemon starts before the startup timeout.
 pub async fn ensure_daemon_running(socket_path: &Path, spawn_cwd: &Path) -> Result<()> {
-    if matches!(probe_daemon(socket_path).await?, DaemonProbe::Current) {
+    if matches!(
+        probe_daemon(socket_path).await?,
+        DaemonProbe::Current { .. }
+    ) {
         return Ok(());
     }
     let exe = std::env::current_exe().context("resolve the wv executable")?;
     ensure_daemon_running_with(&exe, socket_path, spawn_cwd).await
+}
+
+/// Ensure a current native daemon that honors the resource-suppression flags
+/// (`--no-skills`, `--no-prompt-templates`, `--no-context-files`).
+///
+/// A daemon that shares protocol 7 and schema 32 but predates the capability
+/// would accept the create command and silently load the resources the caller
+/// asked to suppress. Refuse that peer before create instead.
+///
+/// # Errors
+/// Returns an error for a peer without [`pa_types::daemon::RESOURCE_FLAG_SUPPRESSION_CAPABILITY`],
+/// an incompatible or unverified peer, an unresolvable executable, a failed
+/// spawn, or a startup timeout.
+pub async fn ensure_daemon_running_for_resource_flags(
+    socket_path: &Path,
+    spawn_cwd: &Path,
+) -> Result<()> {
+    if let DaemonProbe::Current {
+        server_capabilities,
+    } = probe_daemon(socket_path).await?
+    {
+        return require_capability(
+            socket_path,
+            &server_capabilities,
+            CapabilityRequirement::ResourceFlags,
+        );
+    }
+    let exe = std::env::current_exe().context("resolve the wv executable")?;
+    ensure_daemon_running_with_requirements(
+        &exe,
+        socket_path,
+        spawn_cwd,
+        CapabilityRequirement::ResourceFlags,
+    )
+    .await
 }
 
 /// [`ensure_daemon_running`] with an explicit supervisor executable (the
@@ -125,14 +182,41 @@ pub async fn ensure_daemon_running_with(
     socket_path: &Path,
     spawn_cwd: &Path,
 ) -> Result<()> {
-    if matches!(probe_daemon(socket_path).await?, DaemonProbe::Current) {
-        return Ok(());
+    ensure_daemon_running_with_requirements(
+        exe,
+        socket_path,
+        spawn_cwd,
+        CapabilityRequirement::None,
+    )
+    .await
+}
+
+async fn ensure_daemon_running_with_requirements(
+    exe: &Path,
+    socket_path: &Path,
+    spawn_cwd: &Path,
+    requirement: CapabilityRequirement,
+) -> Result<()> {
+    match probe_daemon(socket_path).await? {
+        DaemonProbe::Current {
+            server_capabilities,
+        } => {
+            require_capability(socket_path, &server_capabilities, requirement)?;
+            return Ok(());
+        }
+        DaemonProbe::Absent => {}
     }
     spawn_supervisor_detached(socket_path, spawn_cwd, exe)?;
     let deadline = Instant::now() + Duration::from_millis(DAEMON_STARTUP_TIMEOUT_MS);
     loop {
-        if matches!(probe_daemon(socket_path).await?, DaemonProbe::Current) {
-            return Ok(());
+        match probe_daemon(socket_path).await? {
+            DaemonProbe::Current {
+                server_capabilities,
+            } => {
+                require_capability(socket_path, &server_capabilities, requirement)?;
+                return Ok(());
+            }
+            DaemonProbe::Absent => {}
         }
         if Instant::now() > deadline {
             return Err(anyhow!(
@@ -141,6 +225,27 @@ pub async fn ensure_daemon_running_with(
             ));
         }
         tokio::time::sleep(Duration::from_millis(DAEMON_PROBE_INTERVAL_MS)).await;
+    }
+}
+
+fn require_capability(
+    socket_path: &Path,
+    server_capabilities: &[String],
+    requirement: CapabilityRequirement,
+) -> Result<()> {
+    match requirement {
+        CapabilityRequirement::None => Ok(()),
+        CapabilityRequirement::ResourceFlags => {
+            if server_capabilities.iter().any(|capability| {
+                capability == pa_types::daemon::RESOURCE_FLAG_SUPPRESSION_CAPABILITY
+            }) {
+                return Ok(());
+            }
+            Err(anyhow!(
+                "The daemon on selected socket {} is too old to honor --no-skills, --no-prompt-templates, or --no-context-files; it would silently load the resources you asked to suppress. Restart the daemon with this Weave version, or omit those flags. No shutdown or replacement was attempted.",
+                socket_path.display()
+            ))
+        }
     }
 }
 

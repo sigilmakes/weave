@@ -17,152 +17,12 @@
 #![cfg(unix)]
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
-use pa_test_scratch::{Command, OwnedChild as Child};
-use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
-
 use pa_tui::agents_view::{AgentsHeadlessPlan, AgentsStep, AgentsViewOptions, AgentsViewUiMode};
 use pa_tui::interactive::SessionSelection;
 
-struct Supervisor {
-    child: Child,
-    #[allow(dead_code)]
-    socket: PathBuf,
-}
-
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        // Stop by protocol so the supervisor shuts its workers down; kill the
-        // child when it fails (a failing test must not leak workers).
-        graceful_shutdown(&self.socket);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
-fn graceful_shutdown(socket: &Path) {
-    let Ok(stream) = UnixStream::connect(socket) else {
-        return;
-    };
-    let Ok(write_half) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut writer = write_half;
-    let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
-    let command = serde_json::json!({
-        "type": "command",
-        "id": "test-shutdown",
-        "protocol": { "name": "prime-agent.daemon", "version": 7 },
-        "command": { "type": "shutdown" },
-    });
-    let Ok(mut line) = serde_json::to_string(&command) else {
-        return;
-    };
-    line.push('\n');
-    if writer.write_all(line.as_bytes()).is_err() {
-        return;
-    }
-    let _ = writer.flush();
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)));
-    let mut response = String::new();
-    let _ = reader.read_line(&mut response);
-}
-
-#[allow(clippy::zombie_processes)]
-fn spawn_supervisor(dir: &Path) -> Supervisor {
-    let socket = dir.join("daemon.sock");
-    let agent_dir = dir.join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wv"));
-    command
-        .args(["--mode", "daemon", "--daemon-socket"])
-        .arg(&socket)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for var in [
-        pa_daemon::worker::WORKER_ROLE_ENV,
-        pa_daemon::worker::WORKER_TOKEN_ENV,
-        pa_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
-        pa_daemon::worker::WORKER_RECOVERY_JOURNAL_ENV,
-        pa_daemon::worker::WORKER_SUPERVISOR_SOCKET_ENV,
-        pa_daemon::worker::WORKER_SOCKET_ENV,
-        pa_daemon::worker::WORKER_INSTANCE_ID_ENV,
-        pa_daemon::worker::WORKER_SCRIPT_ENV,
-    ] {
-        command.env_remove(var);
-    }
-    command.env(
-        pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-        "15000",
-    );
-    let child = command.spawn().expect("spawn wv --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
-}
-
-fn append_session_rows(path: &Path, content: &str) {
-    let directory = path.parent().expect("session directory");
-    std::fs::create_dir_all(directory).expect("create session directory");
-    let id = path
-        .file_stem()
-        .and_then(|id| id.to_str())
-        .expect("session id");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut log = pa_core::session_log::SessionLog::open(directory, id, deadline)
-        .expect("open fixture session log");
-    for line in content.lines().filter(|line| !line.is_empty()) {
-        let row: serde_json::Value = serde_json::from_str(line).expect("fixture row");
-        assert!(
-            matches!(
-                log.append(&row, deadline),
-                pa_core::session_log::Outcome::Committed { .. }
-            ),
-            "fixture row must be durable"
-        );
-    }
-}
-
-/// One saved-session fixture: header, display name, and a user/assistant
-/// exchange whose texts feed the name/first-message/transcript search.
-fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> PathBuf {
-    let path = dir.join(format!("{id}.jsonl"));
-    let mut content = format!(
-        "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}}\n"
-    );
-    let _ = writeln!(content,
-        "{{\"type\":\"session_info\",\"id\":\"{id}-info\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"name\":\"{name}\"}}"
-    );
-    for (index, (user, assistant)) in turns.iter().enumerate() {
-        let _ = writeln!(content,
-            "{{\"type\":\"message\",\"id\":\"{id}-m{index}u\",\"timestamp\":\"2024-01-01T00:00:0{index}.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"{user}\",\"timestamp\":{}}}}}",
-            index * 1000
-        );
-        let _ = writeln!(content,
-            "{{\"type\":\"message\",\"id\":\"{id}-m{index}a\",\"timestamp\":\"2024-01-01T00:00:0{index}.000Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{assistant}\"}}],\"timestamp\":{}}}}}",
-            index * 1000 + 1
-        );
-    }
-    append_session_rows(&path, &content);
-    path
-}
+#[path = "support/agents_view_fixture.rs"]
+mod agents_view_fixture;
+use agents_view_fixture::{sessions_dir, spawn_supervisor, write_fixture};
 
 fn frame_of(frames: &[String], marker: &str) -> String {
     frames
@@ -201,9 +61,7 @@ fn dump_frames(label: &str, frames: &[String]) {
 #[pa_test_scratch::pa_test]
 async fn search_matches_names_ids_and_cwd_never_transcripts() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let agent_dir = dir.path().join("agent");
-    let session_dir = pa_daemon::paths::sessions_dir(&agent_dir).expect("native session directory");
-    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let session_dir = sessions_dir(dir.path());
     let supervisor = spawn_supervisor(dir.path());
 
     // The fixture roster: a named session whose transcript ALSO mentions the query word,
@@ -240,7 +98,7 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
     );
 
     let options = AgentsViewOptions {
-        socket_path: supervisor.socket.clone(),
+        socket_path: supervisor.socket().to_path_buf(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
         theme: "prime".to_string(),
@@ -361,9 +219,7 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
 #[pa_test_scratch::pa_test]
 async fn ranked_hits_sort_by_relevance_then_recency() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let agent_dir = dir.path().join("agent");
-    let session_dir = pa_daemon::paths::sessions_dir(&agent_dir).expect("native session directory");
-    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let session_dir = sessions_dir(dir.path());
     let supervisor = spawn_supervisor(dir.path());
 
     // Three name-prefix hits for "run": two same-length prefixes (tie on tier
@@ -388,7 +244,7 @@ async fn ranked_hits_sort_by_relevance_then_recency() {
     );
 
     let options = AgentsViewOptions {
-        socket_path: supervisor.socket.clone(),
+        socket_path: supervisor.socket().to_path_buf(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
         theme: "prime".to_string(),

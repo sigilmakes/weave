@@ -397,6 +397,7 @@ async fn cancellation_retirement_and_drop_release_capability_futures_without_blo
             request,
             CapabilityRequest {
                 invocation: request.invocation,
+                origin: ContributionKind::Export,
                 operation: "wait".into(),
                 input: json!({"action": action}),
             }

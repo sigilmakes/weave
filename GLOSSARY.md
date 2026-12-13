@@ -82,6 +82,18 @@ _Avoid_: Plugin, mandatory policy
 A collection used to distribute discoverable agent resources. Distributing a resource does not itself activate a plugin or define an execution protocol.
 _Avoid_: Plugin host, extension runtime
 
+**Plugin event**:
+A durable, attributed event row a plugin publishes to its owning session through
+an enabled subscription. It is canonical history; a delivery wake is a
+best-effort hidden turn, never a user message.
+_Avoid_: Notification, user prompt
+
+**Event subscription**:
+A session-local grant binding one plugin source to `observe`, `react`, or
+`prompt` delivery. The mode is a ceiling; disabling rotates consent and hides
+older rows from model context.
+_Avoid_: Webhook, broadcast
+
 ## Hooks and invocation
 
 **Hook stage**:

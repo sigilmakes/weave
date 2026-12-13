@@ -602,6 +602,29 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Session-local plugin event control and publisher ingress. The optional
+    /// `handoff` is the only identity a producer may present; `plugin_events`
+    /// itself never accepts a caller-supplied plugin or generation.
+    PluginEvents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_media: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event: Option<Value>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Optional native plugin invocation, never an inference prompt.
     PluginCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]

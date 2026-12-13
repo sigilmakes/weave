@@ -204,6 +204,9 @@ pub(crate) struct ResidentWorker {
     model_refresh_capability: std::sync::Mutex<Option<(u64, bool)>>,
     /// Native plugin command support is authenticated per worker connection.
     plugin_command_capability: std::sync::Mutex<Option<(u64, bool)>>,
+    /// Plugin event control is a separate optional capability on the same
+    /// authenticated worker connection.
+    plugin_event_capability: std::sync::Mutex<Option<(u64, bool)>>,
     /// The last-good heartbeats catalog answer, tagged with its generation: served when the worker
     /// is too busy for a fresh list (fresh only while current).
     pub(crate) heartbeat_snapshot: Mutex<Option<WorkerHeartbeatSnapshot>>,
@@ -280,6 +283,7 @@ impl ResidentWorker {
             peer_transport_capable: AtomicBool::new(false),
             model_refresh_capability: std::sync::Mutex::new(None),
             plugin_command_capability: std::sync::Mutex::new(None),
+            plugin_event_capability: std::sync::Mutex::new(None),
             heartbeat_snapshot: Mutex::new(None),
             cron_snapshot: Mutex::new(None),
             heartbeat_snapshot_generation: AtomicU64::new(0),
@@ -393,6 +397,23 @@ impl ResidentWorker {
         self.plugin_command_capability
             .lock()
             .expect("plugin capability lock")
+            .is_some_and(|(epoch, capable)| capable && self.connection_is_current(epoch))
+    }
+
+    pub(crate) fn set_plugin_event_capability(&self, epoch: u64, capable: bool) {
+        let mut capability = self
+            .plugin_event_capability
+            .lock()
+            .expect("plugin event capability lock");
+        if self.connection_is_current(epoch) {
+            *capability = Some((epoch, capable));
+        }
+    }
+
+    pub(crate) fn supports_plugin_events(&self) -> bool {
+        self.plugin_event_capability
+            .lock()
+            .expect("plugin event capability lock")
             .is_some_and(|(epoch, capable)| capable && self.connection_is_current(epoch))
     }
 

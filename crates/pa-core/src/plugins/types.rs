@@ -23,6 +23,9 @@ pub enum ContributionKind {
     ContextStrategy,
     Compactor,
     Provider,
+    /// A declared source a plugin may publish events under. It is not a
+    /// callable callback and never appears in the model-facing inventory.
+    EventSource,
 }
 
 /// A unary callback cannot emit updates. Streaming callbacks have bounded backpressure.
@@ -58,6 +61,9 @@ pub struct Contribution {
     /// Explicit context integration contract. Non-context contributions use `Json`;
     /// the Lua host does not rewrite inputs or resolve references itself.
     pub context_data: ContextDataMode,
+    /// An event source's declared media allowance. Always false for every other
+    /// contribution kind, and never a substitute for the session's own consent.
+    pub event_media: bool,
 }
 
 /// An owned snapshot cannot mutate the host registry. Old descriptors never retarget a reload.
@@ -96,6 +102,10 @@ pub enum PluginError {
 pub struct CapabilityRequest {
     /// Stable across capability calls in one callback, distinct per invocation.
     pub invocation: Uuid,
+    /// The callback kind that issued this call. Authorization decisions must not
+    /// infer it from the operation name: a model-facing export can call any
+    /// operation a hook can.
+    pub origin: ContributionKind,
     pub operation: String,
     pub input: Value,
 }

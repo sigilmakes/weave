@@ -50,6 +50,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_context_tree"
         | "get_commands"
         | "plugin_command"
+        | "plugin_events"
         | "get_resource_snapshot"
         | "get_mcp_connections"
         | "replace_acp_mcp_servers"

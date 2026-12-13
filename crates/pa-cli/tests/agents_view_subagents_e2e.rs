@@ -17,129 +17,16 @@
 #![cfg(unix)]
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
-use pa_test_scratch::{Command, OwnedChild as Child};
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
 
 use pa_tui::agents_view::{AgentsHeadlessPlan, AgentsStep, AgentsViewOptions, AgentsViewUiMode};
 use pa_tui::interactive::SessionSelection;
-use pa_tui::interactive::UiMode;
 
-struct Supervisor {
-    child: Child,
-    socket: PathBuf,
-}
+#[path = "support/agents_view_fixture.rs"]
+mod agents_view_fixture;
+use agents_view_fixture::{append_session_rows, sessions_dir, spawn_supervisor};
 
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        graceful_shutdown(&self.socket);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
-fn graceful_shutdown(socket: &Path) {
-    let Ok(stream) = UnixStream::connect(socket) else {
-        return;
-    };
-    let Ok(write_half) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut writer = write_half;
-    let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
-    let command = serde_json::json!({
-        "type": "command",
-        "id": "test-shutdown",
-        "protocol": { "name": "prime-agent.daemon", "version": 7 },
-        "command": { "type": "shutdown" },
-    });
-    let Ok(mut line) = serde_json::to_string(&command) else {
-        return;
-    };
-    line.push('\n');
-    if writer.write_all(line.as_bytes()).is_err() {
-        return;
-    }
-    let _ = writer.flush();
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)));
-    let mut response = String::new();
-    let _ = reader.read_line(&mut response);
-}
-
-#[allow(clippy::zombie_processes)]
-fn spawn_supervisor(dir: &Path) -> Supervisor {
-    let socket = dir.join("daemon.sock");
-    let agent_dir = dir.join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wv"));
-    command
-        .args(["--mode", "daemon", "--daemon-socket"])
-        .arg(&socket)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for var in [
-        pa_daemon::worker::WORKER_ROLE_ENV,
-        pa_daemon::worker::WORKER_TOKEN_ENV,
-        pa_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
-        pa_daemon::worker::WORKER_RECOVERY_JOURNAL_ENV,
-        pa_daemon::worker::WORKER_SUPERVISOR_SOCKET_ENV,
-        pa_daemon::worker::WORKER_SOCKET_ENV,
-        pa_daemon::worker::WORKER_INSTANCE_ID_ENV,
-        pa_daemon::worker::WORKER_SCRIPT_ENV,
-    ] {
-        command.env_remove(var);
-    }
-    command.env(
-        pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-        "15000",
-    );
-    let child = command.spawn().expect("spawn wv --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
-}
-
-fn append_session_rows(path: &Path, content: &str) {
-    let directory = path.parent().expect("session directory");
-    std::fs::create_dir_all(directory).expect("create session directory");
-    let id = path
-        .file_stem()
-        .and_then(|id| id.to_str())
-        .expect("session id");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut log = pa_core::session_log::SessionLog::open(directory, id, deadline)
-        .expect("open fixture session log");
-    for line in content.lines().filter(|line| !line.is_empty()) {
-        let row: serde_json::Value = serde_json::from_str(line).expect("fixture row");
-        assert!(
-            matches!(
-                log.append(&row, deadline),
-                pa_core::session_log::Outcome::Committed { .. }
-            ),
-            "fixture row must be durable"
-        );
-    }
-}
-
-/// One saved-session fixture: a session header whose `parentSession`/`rlmDepth`
-/// give the catalog the subagent linkage, a display name, and an exchange.
 fn write_fixture(
     dir: &Path,
     id: &str,
@@ -173,7 +60,9 @@ fn write_fixture(
     append_session_rows(&path, &content);
     path
 }
+use pa_tui::interactive::UiMode;
 
+/// give the catalog the subagent linkage, a display name, and an exchange.
 /// The first frame showing `marker` (the state before the plan's later keystrokes mutate it).
 fn first_frame_of(frames: &[String], marker: &str) -> String {
     frames
@@ -233,9 +122,7 @@ fn view_options(
 #[pa_test_scratch::pa_test]
 async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let agent_dir = dir.path().join("agent");
-    let session_dir = pa_daemon::paths::sessions_dir(&agent_dir).expect("native session directory");
-    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let session_dir = sessions_dir(dir.path());
     let supervisor = spawn_supervisor(dir.path());
 
     // The fixture roster: a parent orchestrator, one child under it, and a
@@ -278,7 +165,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         width: 120,
         height: 36,
     };
-    let options = view_options(&supervisor.socket, &session_dir, Vec::new(), None, None);
+    let options = view_options(supervisor.socket(), &session_dir, Vec::new(), None, None);
     let view =
         pa_tui::agents_view::run_agents_view(options, AgentsViewUiMode::Headless(plan), None)
             .await
@@ -331,7 +218,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     // (TS `getTrayLocationLabel`).
     let child_options = pa_tui::interactive::InteractiveOptions {
         models: None,
-        socket_path: supervisor.socket.clone(),
+        socket_path: supervisor.socket().to_path_buf(),
         cwd: PathBuf::from("/tmp"),
         model_catalog: Vec::new(),
         model_configured_providers: std::collections::HashSet::default(),
@@ -341,6 +228,9 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         script_path: None,
         model_selection: pa_tui::interactive::ModelSelection::default(),
         no_session: false,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         session: SessionSelection::Resume(child_path.clone()),
         initial_message: None,
         show_images: true,
@@ -406,7 +296,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         height: 36,
     };
     let options = view_options(
-        &supervisor.socket,
+        supervisor.socket(),
         &session_dir,
         view.expanded_ancestors.clone(),
         view.selected_row_identity.clone(),
@@ -470,9 +360,9 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
 #[pa_test_scratch::pa_test]
 async fn agents_view_fires_user_keybindings_from_settings() {
     let dir = tempfile::TempDir::new().expect("temp dir");
+    let session_dir = sessions_dir(dir.path());
     let agent_dir = dir.path().join("agent");
-    let session_dir = pa_daemon::paths::sessions_dir(&agent_dir).expect("native session directory");
-    std::fs::create_dir_all(&session_dir).expect("session dir");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
     // The settings fixture: one agents-view binding overridden like a user's
     // `~/.weave/agent/keybindings.json`, loaded through the CLI's manager path.
     std::fs::write(
@@ -500,7 +390,7 @@ async fn agents_view_fires_user_keybindings_from_settings() {
         width: 120,
         height: 36,
     };
-    let mut options = view_options(&supervisor.socket, &session_dir, Vec::new(), None, None);
+    let mut options = view_options(supervisor.socket(), &session_dir, Vec::new(), None, None);
     options.keybindings = pa_tui::keybindings::KeybindingsManager::create(&agent_dir);
     let view =
         pa_tui::agents_view::run_agents_view(options, AgentsViewUiMode::Headless(plan), None)
@@ -531,7 +421,7 @@ async fn agents_view_fires_user_keybindings_from_settings() {
         width: 120,
         height: 36,
     };
-    let mut options = view_options(&supervisor.socket, &session_dir, Vec::new(), None, None);
+    let mut options = view_options(supervisor.socket(), &session_dir, Vec::new(), None, None);
     options.keybindings = pa_tui::keybindings::KeybindingsManager::create(&agent_dir);
     let view =
         pa_tui::agents_view::run_agents_view(options, AgentsViewUiMode::Headless(plan), None)

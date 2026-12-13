@@ -85,10 +85,9 @@ impl AgentSessionEngine {
                 } else {
                     let docs = pa_core::packages::docs_path();
                     format!(
-                        "No API key found for {}.\n\nUse /login to log into a provider via OAuth or API key. See:\n  {}\n  {}",
+                        "No API key found for {}.\n\nUse /login to log into a provider via OAuth or API key. See:\n  {}",
                         preflight_model.provider,
-                        docs.join("providers.md").display(),
-                        docs.join("models.md").display()
+                        docs.join("configuration-as-data.md").display()
                     )
                 };
                 return TurnResult::Error {
@@ -238,7 +237,7 @@ impl AgentSessionEngine {
                         .set_model_and_thinking_level(model, primary.thinking_level)
                         .await;
                     if let Some(core) = core {
-                        core.update_model_facts(&primary.model);
+                        core.update_model_facts(&primary.model).await;
                     }
                     pending_model_changes
                         .lock()
@@ -353,7 +352,7 @@ impl AgentSessionEngine {
                 agent.set_thinking_level(thinking_level).await;
                 agent.set_model_override(episode_model_override);
                 if let Some(core) = &core {
-                    core.update_model_facts(&primary_model);
+                    core.update_model_facts(&primary_model).await;
                 }
                 if !session_restored
                     && !(emit_cell.borrow_mut())(EngineEvent::ModelChange(
@@ -617,7 +616,7 @@ impl AgentSessionEngine {
                         agent.set_model(agent_model).await;
                         agent.set_thinking_level(map_thinking_level(clamped)).await;
                         if let Some(core) = &core {
-                            core.update_model_facts(&next);
+                            core.update_model_facts(&next).await;
                         }
                         if !(emit_cell.borrow_mut())(EngineEvent::ModelChange(
                             pa_types::session::ModelChangeEntry {

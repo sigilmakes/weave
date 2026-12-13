@@ -118,6 +118,11 @@ pub(crate) type TestStreamDecorator =
 
 pub(crate) type SessionBuildError = std::sync::Arc<dyn std::error::Error + Send + Sync>;
 
+pub(crate) type PluginEventSink =
+    std::sync::Arc<dyn pa_core::session_engine::plugin_events::PluginEventWakeSink>;
+pub(crate) type PluginOriginProbe =
+    std::sync::Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>;
+
 /// A [`SessionEngine`] running real agent turns.
 pub struct AgentSessionEngine {
     /// Whether the current SDK writes exact rows through the serving log sink.
@@ -216,6 +221,14 @@ pub struct AgentSessionEngine {
     /// arms clone the Arc and release this mutex before their awaits, so
     /// every read seam answers while a turn streams.
     pub(crate) session: Arc<tokio::sync::Mutex<Option<Arc<CoreSessionEngine>>>>,
+    /// Installed by the worker before the lazy session build: the first build
+    /// applies the wake sink and origin probe, so no first publish misses them.
+    pub(crate) plugin_event_sink: std::sync::Mutex<Option<PluginEventSink>>,
+    pub(crate) plugin_event_origin: std::sync::Mutex<Option<PluginOriginProbe>>,
+    /// Cached at build so close/reopen never depends on the session lock an
+    /// active turn may hold.
+    pub(crate) plugin_event_core:
+        std::sync::Mutex<Option<Arc<pa_core::session_engine::plugin_events::PluginEvents>>>,
     threshold_yielded: Arc<std::sync::atomic::AtomicBool>,
     threshold_checks_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// The build gate: at most one `build_session` in flight; the eager build

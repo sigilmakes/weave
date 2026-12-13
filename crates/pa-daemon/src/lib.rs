@@ -73,6 +73,7 @@ pub(crate) mod peer_client;
 pub(crate) mod peer_tickets;
 pub mod platform;
 pub(crate) mod plugin_commands;
+pub(crate) mod plugin_events;
 mod plugin_job_events;
 pub mod prompt_admission;
 pub mod protocol;

@@ -95,9 +95,21 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     // honor it or it would target another install's default socket and
     // treat the schema mismatch as a stale daemon).
     let socket_path = crate::config::resolve_daemon_socket_path(options.daemon_socket.as_deref());
-    crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+    let resource_flags = options.config.no_skills
+        || options.config.no_prompt_templates
+        || options.config.no_context_files;
+    if resource_flags {
+        crate::interactive_mode::ensure_daemon_running_for_resource_flags(
+            &socket_path,
+            &options.config.cwd,
+        )
         .await
         .map_err(|error| format!("{error:#}"))?;
+    } else {
+        crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    }
     let (actual_cwd, create) = daemon_acp_create(options)?;
     pa_daemon::acp::daemon::run_daemon_attached_acp_mode(pa_daemon::acp::daemon::DaemonAcpOptions {
         socket_path,
@@ -178,6 +190,15 @@ fn daemon_acp_create(
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
                 .into();
+        }
+    }
+    for (key, enabled) in [
+        ("noSkills", config.no_skills),
+        ("noPromptTemplates", config.no_prompt_templates),
+        ("noContextFiles", config.no_context_files),
+    ] {
+        if enabled {
+            create_config[key] = serde_json::json!(true);
         }
     }
     // Verification seam (the interactive mode's contract): a scripted daemon
@@ -729,6 +750,9 @@ pub(crate) async fn build_headless_engine_with(
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect(),
+            no_skills: config.no_skills,
+            no_prompt_templates: config.no_prompt_templates,
+            no_context_files: config.no_context_files,
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
             rlm_usage_store: None,
@@ -1735,6 +1759,64 @@ async fn run_prompts_and_emit(
 
 #[cfg(test)]
 mod tests {
+
+    /// The resource-suppression flags reach the daemon's create payload;
+    /// the defaults stay off the wire so an unchanged launch is byte-identical.
+    #[test]
+    fn create_payload_carries_the_resource_flags() {
+        let home = tempfile::TempDir::new().unwrap();
+        let options = |no_flags: bool| crate::mode::RunOptions {
+            app_mode: crate::mode::AppMode::Acp,
+            config: crate::mode::RuntimeConfig {
+                cwd: home.path().to_path_buf(),
+                agent_dir: home.path().join("agent"),
+                no_skills: no_flags,
+                no_prompt_templates: no_flags,
+                no_context_files: no_flags,
+                ..Default::default()
+            },
+            session: crate::mode::SessionOptions {
+                no_session: true,
+                ..Default::default()
+            },
+            messages: Vec::new(),
+            file_args: Vec::new(),
+            daemon_socket: None,
+            list_models: None,
+            initial_message: None,
+            initial_images: Vec::new(),
+            initial_media_paths: Vec::new(),
+            verbose: false,
+            offline: true,
+            agents_view_requested: false,
+            attach_agent: None,
+        };
+        let (_, command) = super::daemon_acp_create(&options(true)).unwrap();
+        let pa_types::daemon::DaemonCommand::Create {
+            config: Some(config),
+            ..
+        } = command
+        else {
+            panic!("the acp create carries a config");
+        };
+        for key in ["noSkills", "noPromptTemplates", "noContextFiles"] {
+            assert_eq!(config[key], serde_json::json!(true), "{key}");
+        }
+        let (_, command) = super::daemon_acp_create(&options(false)).unwrap();
+        let pa_types::daemon::DaemonCommand::Create {
+            config: Some(config),
+            ..
+        } = command
+        else {
+            panic!("the acp create carries a config");
+        };
+        for key in ["noSkills", "noPromptTemplates", "noContextFiles"] {
+            assert!(
+                config.get(key).is_none(),
+                "{key} stays off the default payload"
+            );
+        }
+    }
 
     #[test]
     fn fresh_persistent_lease_admission_fails_before_journal_creation() {

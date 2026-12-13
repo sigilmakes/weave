@@ -11,7 +11,10 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::{ensure_daemon_running, ensure_daemon_running_with};
+use super::{
+    ensure_daemon_running, ensure_daemon_running_for_resource_flags, ensure_daemon_running_with,
+    ensure_daemon_running_with_requirements,
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -194,6 +197,87 @@ async fn current_native_peer_keeps_both_ensure_entrypoints_and_client_reconnect_
     })
     .await
     .expect("current reconnect is bounded");
+}
+
+#[tokio::test]
+async fn compatible_old_peer_refuses_resource_flags_only_when_requested() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::TempDir::new().expect("private fixture");
+        let socket = dir.path().join("explicit.sock");
+        let (stop, task) = start_peer(&socket, native_hello().to_string()).await;
+
+        // Unflagged operation on the same compatible peer is unchanged.
+        ensure_daemon_running(&socket, dir.path())
+            .await
+            .expect("unflagged run keeps using the compatible peer");
+
+        for explicit_exe in [false, true] {
+            let error = if explicit_exe {
+                ensure_daemon_running_with_requirements(
+                    &dir.path().join("must-not-spawn"),
+                    &socket,
+                    dir.path(),
+                    super::CapabilityRequirement::ResourceFlags,
+                )
+                .await
+            } else {
+                ensure_daemon_running_for_resource_flags(&socket, dir.path()).await
+            }
+            .expect_err("flagged run refuses a peer without the capability");
+            let message = error.to_string();
+            assert!(message.contains("too old"), "{message}");
+            for flag in ["--no-skills", "--no-prompt-templates", "--no-context-files"] {
+                assert!(message.contains(flag), "{message}");
+            }
+            assert!(
+                message.contains("No shutdown or replacement was attempted"),
+                "{message}"
+            );
+            assert!(
+                !dir.path().join("must-not-spawn").exists(),
+                "a missing capability must not spawn a replacement"
+            );
+        }
+        assert!(socket.exists(), "leave the selected peer socket intact");
+
+        stop.send(()).expect("stop fixture");
+        assert_eq!(
+            task.await.expect("peer task"),
+            Vec::<Value>::new(),
+            "the capability probe sends no commands"
+        );
+    })
+    .await
+    .expect("capability refusal is bounded");
+}
+
+#[tokio::test]
+async fn resource_flags_capability_accepts_flagged_ensure() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::TempDir::new().expect("private fixture");
+        let socket = dir.path().join("explicit.sock");
+        let mut hello = native_hello();
+        hello["serverCapabilities"] =
+            json!([pa_types::daemon::RESOURCE_FLAG_SUPPRESSION_CAPABILITY]);
+        let (stop, task) = start_peer(&socket, hello.to_string()).await;
+
+        ensure_daemon_running_for_resource_flags(&socket, dir.path())
+            .await
+            .expect("current peer advertises the capability");
+        ensure_daemon_running(&socket, dir.path())
+            .await
+            .expect("ordinary ensure remains usable");
+
+        stop.send(()).expect("stop fixture");
+        assert_eq!(
+            task.await.expect("peer task"),
+            Vec::<Value>::new(),
+            "ensure probes send no commands"
+        );
+        assert!(socket.exists(), "leave the selected peer socket intact");
+    })
+    .await
+    .expect("capability acceptance is bounded");
 }
 
 fn shell_quote(value: &str) -> String {

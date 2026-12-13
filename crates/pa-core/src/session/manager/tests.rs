@@ -559,6 +559,95 @@ fn open_treats_a_path_shaped_header_id_as_corrupted() {
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
 
+/// A window keeps the active branch's full ancestry even though only the
+/// recent suffix stays resident, so an old anchor classifies exactly without
+/// hydrating history. A sibling branch id is rejected.
+#[pa_test_scratch::pa_test]
+#[test]
+fn windowed_branch_ids_keep_old_ancestors_and_reject_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut rows = vec![serde_json::json!({
+        "type":"session", "id":"session", "version":4, "cwd":"/tmp",
+        "timestamp":"2026-01-01T00:00:00Z",
+    })];
+    rows.push(serde_json::json!({
+        "type":"message", "id":"root", "parentId":null,
+        "message":{"role":"user", "content":"root", "timestamp":0},
+    }));
+    let mut parent = Some("root".to_string());
+    for index in 0..219 {
+        let id = format!("user-{index}");
+        rows.push(serde_json::json!({
+            "type":"message", "id":id, "parentId":parent,
+            "message":{"role":"user", "content":"row", "timestamp":index + 2},
+        }));
+        parent = Some(id);
+    }
+    rows.push(serde_json::json!({
+        "type":"custom_message", "id":"active-event", "parentId":"user-218",
+        "customType":"plugin_event", "content":"ACTIVE-EVENT", "display":true,
+        "details":{"plugin":"evt","source":"src","branchId":"root"},
+        "timestamp":"2026-01-01T00:00:01Z",
+    }));
+    rows.push(serde_json::json!({
+        "type":"custom_message", "id":"sibling-event", "parentId":"user-217",
+        "customType":"plugin_event", "content":"SIBLING-EVENT", "display":true,
+        "details":{"plugin":"evt","source":"src","branchId":"sibling"},
+        "timestamp":"2026-01-01T00:00:02Z",
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"user-219", "parentId":"active-event",
+        "message":{"role":"user", "content":"last", "timestamp":222},
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"sibling", "parentId":"user-217",
+        "message":{"role":"user", "content":"sibling", "timestamp":221},
+    }));
+    rows.push(serde_json::json!({
+        "type":"compaction", "id":"compacted", "parentId":"user-219",
+        "summary":"earlier turns", "firstKeptEntryId":"user-215", "tokensBefore":9000,
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"user-220", "parentId":"compacted",
+        "message":{"role":"user", "content":"after", "timestamp":223},
+    }));
+    let bytes = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_log_fixture(&path, &bytes).unwrap();
+    let window = super::super::window::WindowedSessionStore::open(&path)
+        .unwrap()
+        .expect("windowed transcript");
+    let mut manager = SessionManager::in_memory(dir.path());
+    manager.adopt_window(window);
+    assert!(manager.window.is_some(), "no full-history hydration");
+    assert!(manager.branch_contains("root"));
+    assert!(manager.branch_contains("user-220"));
+    assert!(manager.branch_ids().contains("root"));
+    assert!(!manager.branch_contains("sibling"));
+    assert!(!manager.branch_ids().contains("sibling"));
+    let visible = serde_json::to_string(&manager.active_context().messages).unwrap();
+    assert!(visible.contains("ACTIVE-EVENT"));
+    assert!(!visible.contains("SIBLING-EVENT"));
+
+    // A row appended after adoption advances the leaf along the same branch;
+    // the membership set must follow it, or a fresh event anchor looks stale.
+    let fresh = manager
+        .append_message(user_message("after adoption"))
+        .unwrap();
+    assert_eq!(manager.get_leaf_id(), Some(fresh.as_str()));
+    assert!(manager.branch_contains(&fresh));
+    assert!(manager.branch_ids().contains(&fresh));
+    let later = manager.append_message(user_message("later")).unwrap();
+    assert!(manager.branch_contains(&later));
+    assert!(manager.branch_contains(&fresh));
+    assert!(!manager.branch_contains("sibling"));
+}
+
 /// Replay validation must stay on the retained index: the full-history query
 /// panics after window adoption. Replaying a registered row once does not
 /// suppress a later legitimate submission of the same text.
@@ -581,7 +670,7 @@ fn replay_admitted_user_rows_stays_windowed_and_reuses_only_registered_ids() {
         parent = Some(id);
     }
     rows.push(serde_json::json!({
-        "type":"compaction", "id":"compacted", "parentId":parent,
+        "type":"compaction", "id":"compacted", "parentId":"user-219",
         "summary":"earlier turns", "firstKeptEntryId":"user-215", "tokensBefore":9000,
     }));
     rows.push(serde_json::json!({
@@ -654,6 +743,56 @@ fn host_writer_receives_exact_entry_before_publication() {
         .find(|entry| entry.id() == Some(id.as_str()))
         .unwrap();
     assert_eq!(*rows.lock().unwrap(), vec![entry.clone()]);
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn leaf_appends_reparent_to_the_writers_committed_leaf() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Writer {
+        leaf: Mutex<Option<String>>,
+        rows: Mutex<Vec<FileEntry>>,
+    }
+    impl super::SessionEntryWriter for Writer {
+        fn read_tail(
+            &self,
+            _: &mut crate::session_log::ReadCursor,
+        ) -> std::io::Result<Vec<FileEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn append(&self, entry: &mut FileEntry) -> std::io::Result<()> {
+            self.rows.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+
+        fn append_leaf(&self, entry: &mut FileEntry) -> std::io::Result<()> {
+            let mut leaf = self.leaf.lock().unwrap();
+            if let Some(parent) = leaf.as_deref() {
+                let mut value = serde_json::to_value(&*entry)?;
+                value["parentId"] = parent.into();
+                *entry = serde_json::from_value(value)?;
+            }
+            *leaf = entry.id().map(str::to_owned);
+            self.rows.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+    }
+    let writer = Arc::new(Writer::default());
+    let mut manager = SessionManager::in_memory(Path::new("/tmp"));
+    manager.set_entry_writer(writer.clone());
+    let root = manager
+        .append_custom_entry("root", None)
+        .expect("root row commits");
+    assert_eq!(writer.leaf.lock().unwrap().as_deref(), Some(root.as_str()));
+    *writer.leaf.lock().unwrap() = Some("wake".to_owned());
+    let event = manager
+        .append_custom_entry("event", Some(serde_json::json!({"source": "burst"})))
+        .expect("event row commits");
+    let entry = manager.get_entry_by_id(&event).expect("event row");
+    assert_eq!(entry.parent_id(), Some("wake"));
+    assert_eq!(writer.leaf.lock().unwrap().as_deref(), Some(event.as_str()));
 }
 
 #[pa_test_scratch::pa_test]
@@ -1299,4 +1438,21 @@ fn a_v3_session_keeps_appending_ordinary_rows_but_refuses_v4_rows() {
     assert!(rows
         .iter()
         .any(|entry| matches!(entry, FileEntry::ContextEdit { .. })));
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn branch_contains_accepts_descendants_and_rejects_siblings() {
+    let mut manager = SessionManager::in_memory(Path::new("/tmp"));
+    let root = manager.append_custom_entry("anchor", None).unwrap();
+    let first = manager.append_custom_entry("first", None).unwrap();
+    assert!(manager.branch_contains(&root));
+    let sibling = manager.append_custom_entry("sibling", None).unwrap();
+    manager.branch(&first);
+    let descendant = manager.append_custom_entry("descendant", None).unwrap();
+    assert!(manager.branch_contains(&root));
+    assert!(manager.branch_contains(&first));
+    assert!(manager.branch_contains(&descendant));
+    assert!(!manager.branch_contains(&sibling));
+    assert_eq!(manager.get_leaf_id(), Some(descendant.as_str()));
 }

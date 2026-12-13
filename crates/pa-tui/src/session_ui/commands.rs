@@ -148,6 +148,237 @@ impl SessionUi {
         }
     }
 
+    /// `/events`: operator consent and delivery-mode control for plugin events.
+    /// The source may be omitted only when the plugin declares exactly one active
+    /// source; the worker's subscription row binds the branch.
+    async fn handle_events_command(
+        &mut self,
+        resolved: &pa_types::slash_commands::ResolvedSlashCommand,
+        view: &mut AgentView,
+    ) -> Result<()> {
+        if !self.client.supports_plugin_events() {
+            self.error_row(
+                "Plugin events are not supported by this daemon. Restart or update it.",
+                view,
+            );
+            return Ok(());
+        }
+        let mut words: Vec<&str> = resolved.args.split_whitespace().collect();
+        let allow_media = words.contains(&"--media");
+        words.retain(|word| *word != "--media");
+        if words.is_empty() || words[0] == "list" {
+            return self.render_events_list(view).await;
+        }
+        let (mode, off) = match words[0] {
+            "observe" => ("observe", false),
+            "react" => ("react", false),
+            "prompt" => ("prompt", false),
+            "off" | "unsubscribe" => ("observe", true),
+            other => {
+                view.editor.set_text(&format!("/events {}", resolved.args));
+                self.error_row(
+                    &format!(
+                        "Unknown event mode '{other}'. Use observe, react, prompt, off, or list."
+                    ),
+                    view,
+                );
+                return Ok(());
+            }
+        };
+        let Some(target) = words.get(1) else {
+            self.error_row(
+                "Usage: /events <observe|react|prompt|off> <plugin>[/<source>] [--media]",
+                view,
+            );
+            return Ok(());
+        };
+        let (plugin, source) = match target.split_once('/') {
+            Some((plugin, source)) => (plugin.to_string(), Some(source.to_string())),
+            None => ((*target).to_string(), None),
+        };
+        let Some(source) = (match source {
+            Some(source) => Some(source),
+            None => self.resolve_event_source(&plugin).await?,
+        }) else {
+            self.error_row(
+                &format!(
+                    "Plugin '{plugin}' has no single active event source; use {plugin}/<source>."
+                ),
+                view,
+            );
+            return Ok(());
+        };
+        let data = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::PluginEvents {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    op: if off { "unsubscribe" } else { "set_mode" }.into(),
+                    handoff: None,
+                    source: Some(source.clone()),
+                    plugin: Some(plugin.clone()),
+                    mode: Some(mode.into()),
+                    allow_media: if allow_media { Some(true) } else { None },
+                    event: None,
+                    rest: Map::default(),
+                },
+            )
+            .await;
+        match data {
+            Ok(data) => {
+                let enabled = data
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mode = data.get("mode").and_then(Value::as_str).unwrap_or(mode);
+                let media = data
+                    .get("allowMedia")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.plain_row(
+                    &if enabled {
+                        format!(
+                            "Events {plugin}/{source}: {mode}{}.",
+                            if media { " with media" } else { "" }
+                        )
+                    } else {
+                        format!("Events {plugin}/{source}: off.")
+                    },
+                    view,
+                );
+            }
+            Err(error) => self.error_row(&format!("Events: {error:#}"), view),
+        }
+        Ok(())
+    }
+
+    async fn resolve_event_source(&mut self, plugin: &str) -> Result<Option<String>> {
+        let Ok(data) = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::PluginEvents {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    op: "list".into(),
+                    handoff: None,
+                    source: None,
+                    plugin: None,
+                    mode: None,
+                    allow_media: None,
+                    event: None,
+                    rest: Map::default(),
+                },
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let sources: Vec<&str> = data
+            .get("sources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.get("plugin").and_then(Value::as_str) == Some(plugin))
+            .filter_map(|entry| entry.get("source").and_then(Value::as_str))
+            .collect();
+        Ok((sources.len() == 1).then(|| sources[0].to_string()))
+    }
+
+    async fn render_events_list(&mut self, view: &mut AgentView) -> Result<()> {
+        let data = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::PluginEvents {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    op: "list".into(),
+                    handoff: None,
+                    source: None,
+                    plugin: None,
+                    mode: None,
+                    allow_media: None,
+                    event: None,
+                    rest: Map::default(),
+                },
+            )
+            .await;
+        let Ok(data) = data else {
+            self.error_row("Plugin events are not supported by this worker.", view);
+            return Ok(());
+        };
+        let sources = data
+            .get("sources")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if sources.is_empty() {
+            self.plain_row("No active plugin event sources.", view);
+            return Ok(());
+        }
+        if let Some(counters) = data.get("counters") {
+            let min = counters
+                .get("wakeMinIntervalMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let per_hour = counters
+                .get("wakePerSourcePerHour")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.plain_row(
+                &format!("Wake pacing: {min} ms minimum per source, {per_hour} per source/hour"),
+                view,
+            );
+        }
+        for entry in sources {
+            let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
+            let source = entry.get("source").and_then(Value::as_str).unwrap_or("?");
+            let subscription = entry.get("subscription").filter(|value| {
+                value
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            });
+            let state = subscription.map_or_else(
+                || "off".to_string(),
+                |subscription| {
+                    format!(
+                        "{}{}",
+                        subscription
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("observe"),
+                        if subscription
+                            .get("allowMedia")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            " +media"
+                        } else {
+                            ""
+                        }
+                    )
+                },
+            );
+            let pacing = data
+                .get("wakePacing")
+                .and_then(|pacing| pacing.get(format!("{plugin}/{source}")))
+                .map_or_else(String::new, |pacing| {
+                    let wakes = pacing
+                        .get("wakesThisHour")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let reason = pacing
+                        .get("lastSuppressed")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, |reason| format!("; last suppressed: {reason}"));
+                    format!(" ({wakes} wakes/hour{reason})")
+                });
+            self.plain_row(&format!("{plugin}/{source}: {state}{pacing}"), view);
+        }
+        Ok(())
+    }
+
     /// Dispatch user plugin input without crossing the model-prompt seam. Metadata from the
     /// offered command binds invocation to its generation; a reload cannot silently retarget it.
     async fn handle_plugin_command(&mut self, text: &str, view: &mut AgentView) -> Result<()> {
@@ -507,6 +738,7 @@ impl SessionUi {
             "mcp" => self.handle_mcp_command(resolved, view).await?,
             // Native Lua lifecycle management is worker-owned. MCP connections live at /mcp.
             "plugins" => self.handle_plugin_command(text, view).await?,
+            "events" => self.handle_events_command(resolved, view).await?,
             // An explicit `.jsonl` path exports the current branch; anything else
             // exports HTML.
             "export" => {

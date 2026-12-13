@@ -18,12 +18,14 @@
 #![cfg(unix)]
 
 use pa_test_scratch as _; // a private TMPDIR for this test binary, deleted on exit
-use pa_test_scratch::{Command, OwnedChild as Child};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pa_types::daemon::DaemonCommand;
+
+#[path = "support/agents_view_fixture.rs"]
+mod agents_view_fixture;
+use agents_view_fixture::{append_session_rows, sessions_dir, spawn_supervisor};
 
 /// A healthy attach is tens of milliseconds; one full second is the regression ceiling.
 const VIEW_SWITCH_CEILING: Duration = Duration::from_millis(1_000);
@@ -37,94 +39,7 @@ const SEEDED_MESSAGES_PER_CHILD: usize = 50;
 /// session file (the snapshot ships the whole history).
 const SEEDED_TRANSCRIPT_MESSAGES: usize = 400;
 
-struct Supervisor {
-    child: Child,
-    socket: PathBuf,
-}
-
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        graceful_shutdown(&self.socket);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
 /// Stop the daemon on `socket` by protocol; kill the child when it fails.
-fn graceful_shutdown(socket: &Path) {
-    use std::io::{BufRead, BufReader, Write};
-    let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) else {
-        return;
-    };
-    let Ok(write_half) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut writer = write_half;
-    let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
-    let command = serde_json::json!({
-        "type": "command",
-        "id": "test-shutdown",
-        "protocol": { "name": "prime-agent.daemon", "version": 7 },
-        "command": { "type": "shutdown" },
-    });
-    let Ok(mut line) = serde_json::to_string(&command) else {
-        return;
-    };
-    line.push('\n');
-    if writer.write_all(line.as_bytes()).is_err() {
-        return;
-    }
-    let _ = writer.flush();
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)));
-    let mut response = String::new();
-    let _ = reader.read_line(&mut response);
-}
-
-#[allow(clippy::zombie_processes)]
-fn spawn_supervisor(dir: &Path) -> Supervisor {
-    let socket = dir.join("daemon.sock");
-    let agent_dir = dir.join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wv"));
-    command
-        .args(["--mode", "daemon", "--daemon-socket"])
-        .arg(&socket)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for var in [
-        pa_daemon::worker::WORKER_ROLE_ENV,
-        pa_daemon::worker::WORKER_TOKEN_ENV,
-        pa_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
-        pa_daemon::worker::WORKER_RECOVERY_JOURNAL_ENV,
-        pa_daemon::worker::WORKER_SUPERVISOR_SOCKET_ENV,
-        pa_daemon::worker::WORKER_SOCKET_ENV,
-        pa_daemon::worker::WORKER_INSTANCE_ID_ENV,
-        pa_daemon::worker::WORKER_SCRIPT_ENV,
-    ] {
-        command.env_remove(var);
-    }
-    command.env(
-        pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-        "15000",
-    );
-    let child = command.spawn().expect("spawn wv --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
-}
-
 /// Create a live session FROM a pre-written session file (the
 /// operator-scale attach snapshot): the worker opens the file's history.
 async fn create_session_from_file_via_daemon(
@@ -165,26 +80,6 @@ async fn create_session_from_file_via_daemon(
         .and_then(serde_json::Value::as_str)
         .expect("session id")
         .to_string()
-}
-
-fn append_session_rows(path: &Path, content: &str) {
-    let directory = path.parent().expect("session directory");
-    std::fs::create_dir_all(directory).expect("create session directory");
-    let id = path
-        .file_stem()
-        .and_then(|id| id.to_str())
-        .expect("session id");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut log = pa_core::session_log::SessionLog::open(directory, id, deadline)
-        .expect("open fixture session log");
-    for line in content.lines().filter(|line| !line.is_empty()) {
-        let row: serde_json::Value = serde_json::from_str(line).expect("fixture row");
-        let outcome = log.append(&row, deadline);
-        assert!(
-            matches!(outcome, pa_core::session_log::Outcome::Committed { .. }),
-            "fixture row must be durable: {outcome:?}"
-        );
-    }
 }
 
 /// Seed one persisted child session file (a version-3 header plus a parent-chained message run).
@@ -248,6 +143,9 @@ fn chat_options(
         model_recent_models: Vec::new(),
         default_thinking_level: None,
         no_session: false,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_context_files: false,
         session,
         show_images: true,
         fullscreen_mouse: true,
@@ -274,9 +172,8 @@ fn chat_options(
 #[pa_test_scratch::pa_test]
 async fn agents_view_round_trip_reattaches_under_the_ceiling() {
     let dir = tempfile::TempDir::new().expect("temp dir");
+    let session_dir = sessions_dir(dir.path());
     let agent_dir = dir.path().join("agent");
-    let session_dir = pa_daemon::paths::sessions_dir(&agent_dir).expect("native session directory");
-    std::fs::create_dir_all(&session_dir).expect("session dir");
 
     // The multi-hundred-message transcript, written directly (the
     // operator-scale attach snapshot ships the whole history).
@@ -330,7 +227,7 @@ async fn agents_view_round_trip_reattaches_under_the_ceiling() {
     ] });
     let script_path = dir.path().join("script.json");
     let active = create_session_from_file_via_daemon(
-        &supervisor.socket,
+        supervisor.socket(),
         &script_path,
         &script,
         dir.path(),
@@ -356,7 +253,7 @@ async fn agents_view_round_trip_reattaches_under_the_ceiling() {
         height: 30,
     };
     let first = chat_options(
-        &supervisor.socket,
+        supervisor.socket(),
         dir.path(),
         &session_dir,
         &script_path,
@@ -374,7 +271,7 @@ async fn agents_view_round_trip_reattaches_under_the_ceiling() {
         height: 30,
     };
     let second = chat_options(
-        &supervisor.socket,
+        supervisor.socket(),
         dir.path(),
         &session_dir,
         &script_path,

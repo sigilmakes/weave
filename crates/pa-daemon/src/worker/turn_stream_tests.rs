@@ -52,6 +52,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         queued_input_suspended: false,
         pending_next_turn: Vec::new(),
         active_action: None,
+        active_event_source: None,
         running_tool_calls: std::collections::HashSet::new(),
         running_admission_ids: std::collections::HashSet::new(),
     }));
