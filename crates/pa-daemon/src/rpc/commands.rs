@@ -338,7 +338,13 @@ fn queue_mode_wire_name(mode: pa_agent::agent::QueueMode) -> &'static str {
 /// `compact`: run the compaction, emit its session events, and answer
 /// with the `CompactionResult`; a skip answers the skip message.
 async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
-    eprintln!("[diag] handler-enter {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    eprintln!(
+        "[diag] handler-enter {}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
     let instructions = payload
         .get("customInstructions")
         .and_then(Value::as_str)
@@ -371,12 +377,24 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
     // span: it runs without an executor yield, so the client would see
     // the start only late; the wait is budgeted.
     state.writer.drain_within(COMPACT_FRAME_FLUSH_BUDGET).await;
-    eprintln!("[diag] flush-returned {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    eprintln!(
+        "[diag] flush-returned {}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
     let outcome = engine
         .session
         .compact(instructions.as_deref(), &model, api_key, None)
         .await;
-    eprintln!("[diag] compact-returned {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    eprintln!(
+        "[diag] compact-returned {}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
     state.compacting.fetch_sub(1, Ordering::SeqCst);
     // The parked rows deliver after the rebuild settles, never into its
     // window (the pump's compacting gate holds them out mid-rebuild).

@@ -1413,7 +1413,11 @@ fn case_rpc_compact_flush_is_bounded_against_a_stalled_reader(size_mib: usize) {
         let line = format!(
             "[diag] row-visible={compacted_behind_the_stall} row_ms={} verdict_4s={}\n",
             diag_sent.elapsed().as_millis(),
-            if compacted_behind_the_stall { "within" } else { "late" }
+            if compacted_behind_the_stall {
+                "within"
+            } else {
+                "late"
+            }
         );
         let _ = std::fs::OpenOptions::new()
             .write(true)
