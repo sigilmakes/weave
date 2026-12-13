@@ -873,6 +873,12 @@ fn format_agent_cron_job(job: &Value) -> String {
         .get("lastSkippedAt")
         .map(|value| format!(" skipped={}", cron_datetime(Some(value))))
         .unwrap_or_default();
+    let missed = job
+        .get("missedRuns")
+        .and_then(Value::as_u64)
+        .filter(|missed| *missed > 0)
+        .map(|missed| format!(" missed={missed}"))
+        .unwrap_or_default();
     let run_count = job
         .get("runCount")
         .and_then(Value::as_f64)
@@ -896,7 +902,7 @@ fn format_agent_cron_job(job: &Value) -> String {
         .map(|error| format!(" error={error}"))
         .unwrap_or_default();
     format!(
-        "{id} {status}{label} next={next} last={last}{skipped} runs={run_count} schedule=\"{expression}\" prompt=\"{preview}\"{error}"
+        "{id} {status}{label} next={next} last={last}{skipped}{missed} runs={run_count} schedule=\"{expression}\" prompt=\"{preview}\"{error}"
     )
 }
 
@@ -1062,5 +1068,14 @@ mod tests {
             format_agent_cron_job(&job),
             "0451e5a9-951c-457b-ae76-ea3142ea5d25 active next=9/16/2026, 6:36:59 PM last=- runs=0 schedule=\"every 5 minutes\" prompt=\"do the thing\""
         );
+        let missed = json!({
+            "id": "job-2",
+            "status": "active",
+            "runCount": 7,
+            "missedRuns": 4,
+            "schedule": { "expression": "every 30s" },
+            "prompt": "tick",
+        });
+        assert!(format_agent_cron_job(&missed).contains(" missed=4 runs=7 "));
     }
 }

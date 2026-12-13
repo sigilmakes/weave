@@ -12,7 +12,8 @@ use super::{
     CronJobsState,
 };
 use crate::cron::{
-    is_due_job, next_run_at_for_schedule, parse_iso_millis, JobStatus, ScheduleKind,
+    is_due_job, missed_schedule_occurrences, next_claimed_run_at, parse_iso_millis, JobStatus,
+    ScheduleKind,
 };
 
 const LOCK_STALE_MS: u64 = 30_000;
@@ -182,16 +183,22 @@ pub(crate) fn claim_due_in_state(
             continue;
         }
         let scheduled_for = job.next_run_at.clone().unwrap_or_default();
-        let next_run_at = next_run_at_for_schedule(&job.schedule, claimed_at)
-            .ok()
-            .flatten()
-            .map(iso_from_millis);
+        let scheduled_millis = parse_iso_millis(&scheduled_for);
+        let next_run_at =
+            next_claimed_run_at(&job.schedule, scheduled_millis, claimed_at).map(iso_from_millis);
         job.next_run_at = next_run_at;
         job.updated_at.clone_from(&claimed_iso);
         if claimed_job_ids.contains(&job.id) {
             job.last_skipped_at = Some(claimed_iso.clone());
             new_jobs.push(job);
             continue;
+        }
+        if let Some(scheduled_millis) = scheduled_millis {
+            job.missed_runs = job.missed_runs.saturating_add(missed_schedule_occurrences(
+                &job.schedule,
+                scheduled_millis,
+                claimed_at,
+            ));
         }
         let dispatch = AgentCronDispatchRecord {
             id: Uuid::new_v4().to_string(),

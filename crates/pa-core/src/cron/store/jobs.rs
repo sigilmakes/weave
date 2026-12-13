@@ -14,7 +14,7 @@ use super::{
 };
 use crate::cron::{
     is_due_job, next_run_at_for_schedule, parse_agent_cron_schedule, parse_iso_millis,
-    AgentCronJob, JobStatus, ScheduleKind,
+    AgentCronJob, JobStatus, ScheduleKind, ONE_SHOT_DEFER_RETRY_MS,
 };
 
 impl AgentCronJobStore {
@@ -59,6 +59,7 @@ impl AgentCronJobStore {
             last_skipped_at: None,
             last_error: None,
             run_count: 0,
+            missed_runs: 0,
         };
         let mut jobs = self.read_jobs();
         jobs.push(job.clone());
@@ -345,8 +346,10 @@ impl AgentCronJobStore {
         None
     }
 
-    /// Record the outcome of a claimed dispatch: release the claim, roll the job's next run, and
-    /// complete one-shots. Returns the updated job.
+    /// Record the outcome of a claimed dispatch: release the claim, mark a deferral or record
+    /// the fire, and complete a one-shot only when it actually ran. A skipped one-shot stays
+    /// active and retries after [`ONE_SHOT_DEFER_RETRY_MS`]; a recurring job's claim already
+    /// rolled its next slot. Returns the updated job.
     ///
     /// # Errors
     ///
@@ -380,19 +383,19 @@ impl AgentCronJobStore {
                         return job;
                     }
                     if result.outcome == "skipped" && result.error.is_none() {
-                        job.status = if job.schedule.kind == ScheduleKind::Once {
-                            JobStatus::Completed
-                        } else {
-                            job.status
-                        };
-                        job.next_run_at = next_run_at_for_schedule(&job.schedule, now)
-                            .ok()
-                            .flatten()
-                            .map(iso_from_millis);
+                        // A deferral is not a fire. A one-shot stays active
+                        // with a bounded retry so a busy session cannot spin
+                        // the scheduler on a past target; a recurring job's
+                        // claim already rolled its slot.
+                        if job.schedule.kind == ScheduleKind::Once {
+                            job.next_run_at =
+                                Some(iso_from_millis(now.saturating_add(ONE_SHOT_DEFER_RETRY_MS)));
+                        }
                         job.last_skipped_at = Some(now_iso.clone());
                         job.updated_at.clone_from(&now_iso);
                     } else {
                         job.status = if job.schedule.kind == ScheduleKind::Once {
+                            job.next_run_at = None;
                             JobStatus::Completed
                         } else {
                             job.status
@@ -498,6 +501,57 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         drop(held);
         assert_eq!(store.list(), vec![job]);
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_deferred_one_shot_retries_without_spinning_and_still_fires_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000;
+        let target = now + 600_000;
+        let mut once_input = input("one and done", "in 10m", now);
+        once_input.session_id = "session-once".to_string();
+        let _job = store.create(&once_input).unwrap();
+
+        let dispatches = store.claim_due(target, target).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        let deferred = store
+            .record_dispatch_result(
+                &dispatches[0].id,
+                &DispatchResultOptions {
+                    now: Some(target),
+                    outcome: "skipped",
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(deferred.status, JobStatus::Active);
+        assert_eq!(deferred.run_count, 0);
+        let retry_at = target + ONE_SHOT_DEFER_RETRY_MS;
+        assert_eq!(
+            deferred.next_run_at.as_deref(),
+            Some(iso_from_millis(retry_at).as_str())
+        );
+        assert!(store.due(target + 1).is_empty(), "the retry is bounded");
+
+        let retry = store.claim_due(retry_at, retry_at).unwrap();
+        assert_eq!(retry.len(), 1);
+        let fired = store
+            .record_dispatch_result(
+                &retry[0].id,
+                &DispatchResultOptions {
+                    now: Some(retry_at),
+                    outcome: "ran",
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fired.status, JobStatus::Completed);
+        assert_eq!(fired.run_count, 1);
+        assert_eq!(fired.next_run_at, None);
     }
 
     #[pa_test_scratch::pa_test]
@@ -646,5 +700,152 @@ mod tests {
             .defer_next_run(&job.id, now + 2_000_000)
             .unwrap()
             .is_none());
+    }
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn interval_claims_never_drift_and_record_missed_downtime() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000;
+        let job = store.create(&input("tick", "every 30s", now)).unwrap();
+        let job_id = job.id;
+        for step in 1..=10u64 {
+            let at = now + 30_000 * step;
+            let dispatches = store.claim_due(at, at).unwrap();
+            assert_eq!(dispatches.len(), 1, "fire {step}");
+            assert_eq!(
+                dispatches[0].job.next_run_at.as_deref(),
+                Some(iso_from_millis(at + 30_000).as_str()),
+                "the cadence stays anchored at fire {step}"
+            );
+            assert_eq!(dispatches[0].job.missed_runs, 0);
+            store
+                .record_dispatch_result(
+                    &dispatches[0].id,
+                    &DispatchResultOptions {
+                        now: Some(at),
+                        outcome: "ran",
+                        error: None,
+                    },
+                )
+                .unwrap();
+        }
+        let job = store
+            .list()
+            .into_iter()
+            .find(|candidate| candidate.id == job_id)
+            .unwrap();
+        assert_eq!(job.run_count, 10);
+        assert_eq!(
+            job.next_run_at.as_deref(),
+            Some(iso_from_millis(now + 330_000).as_str())
+        );
+        // Three slots were skipped while the daemon was down; one fire
+        // collapses them and the next slot is the first in the future.
+        let at = now + 420_000;
+        let dispatches = store.claim_due(at, at).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].job.missed_runs, 3);
+        assert_eq!(
+            dispatches[0].job.next_run_at.as_deref(),
+            Some(iso_from_millis(now + 450_000).as_str())
+        );
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_one_shot_fires_once_then_completes_across_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("jobs.json");
+        let store = AgentCronJobStore::new(path.clone());
+        let now = 1_700_000_000_000;
+        let target = now + 45_000;
+        let job = store
+            .create(&input(
+                "tick",
+                &format!("at {}", iso_from_millis(target)),
+                now,
+            ))
+            .unwrap();
+        let job_id = job.id;
+        // The claim lands after the target: the restart spans it.
+        let at = target + 1_000;
+        let dispatches = store.claim_due(at, at).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(
+            dispatches[0].job.next_run_at.as_deref(),
+            Some(iso_from_millis(target).as_str())
+        );
+        store
+            .record_dispatch_result(
+                &dispatches[0].id,
+                &DispatchResultOptions {
+                    now: Some(at),
+                    outcome: "ran",
+                    error: None,
+                },
+            )
+            .unwrap();
+        let completed = store
+            .list()
+            .into_iter()
+            .find(|candidate| candidate.id == job_id)
+            .unwrap();
+        assert_eq!(completed.status, JobStatus::Completed);
+        // A fresh store over the same file (the restart) never refires it.
+        let restarted = AgentCronJobStore::new(path);
+        assert!(restarted
+            .claim_due(at + 600_000, at + 600_000)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_cron_downtime_fires_once_with_the_missed_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000; // 22:13:20Z
+        store.create(&input("tick", "*/1 * * * *", now)).unwrap();
+        let at = now + 180_000; // 22:16:20Z
+        let dispatches = store.claim_due(at, at).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].job.missed_runs, 2);
+        assert!(
+            parse_iso_millis(dispatches[0].job.next_run_at.as_deref().unwrap()).unwrap() > at,
+            "the next cron slot is in the future"
+        );
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn a_backwards_clock_does_not_burst_an_interval() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let now = 1_700_000_000_000;
+        store.create(&input("tick", "every 30s", now)).unwrap();
+        let first = store.claim_due(now + 30_000, now + 30_000).unwrap();
+        assert_eq!(first.len(), 1);
+        store
+            .record_dispatch_result(
+                &first[0].id,
+                &DispatchResultOptions {
+                    now: Some(now + 30_000),
+                    outcome: "ran",
+                    error: None,
+                },
+            )
+            .unwrap();
+        // The wall clock jumps back: the persisted next slot is still ahead.
+        assert!(store
+            .claim_due(now + 5_000, now + 5_000)
+            .unwrap()
+            .is_empty());
+        let second = store.claim_due(now + 60_000, now + 60_000).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].job.next_run_at.as_deref(),
+            Some(iso_from_millis(now + 90_000).as_str())
+        );
     }
 }
