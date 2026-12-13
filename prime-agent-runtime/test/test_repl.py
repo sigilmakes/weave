@@ -684,6 +684,25 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "42")
             self.assertEqual(fresh.shutdown(), 0)
 
+    def test_repeated_snapshot_of_an_unchanged_namespace_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kernel-state.dill")
+            manifest_path = os.path.join(tmp, "kernel-state.json")
+            self.assertEqual(one(self.repl.execute("u1", "kept = [1, 2]"), "done")["status"], "ok")
+            self.repl.send({"type": "snapshot", "id": "u2", "path": path, "manifest_path": manifest_path})
+            first = one(self.repl.until_done("u2"), "done")
+            self.assertNotIn("unchanged", first)
+            with open(path, "rb") as fh:
+                payload = fh.read()
+            before = os.stat(path)
+            self.repl.send({"type": "snapshot", "id": "u3", "path": path, "manifest_path": manifest_path})
+            second = one(self.repl.until_done("u3"), "done")
+            self.assertTrue(second.get("unchanged"), "an unchanged namespace is not rewritten")
+            self.assertEqual(second["bytes"], first["bytes"])
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertEqual(os.stat(path).st_ino, before.st_ino)
+
     def test_snapshot_skips_off_cell_bash_handles(self):
         # A handle created outside any cell (here: a plain thread) carries no
         # unpicklable cell-task reference, so dill would happily persist its
@@ -3011,6 +3030,174 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
             self.assertEqual(fh.read(len(_SNAPSHOT_MAGIC)), _SNAPSHOT_MAGIC)
             with self.assertRaises(Exception):
                 dill.load(fh)
+
+
+class SnapshotIdempotenceTest(unittest.TestCase):
+    """A commit describing an unchanged namespace must not rewrite the pair."""
+
+    def setUp(self):
+        sys.path.insert(0, SRC)
+        self.addCleanup(sys.path.remove, SRC)
+        from rlm.repl import _restore_state, _snapshot_state
+
+        self.snapshot = _snapshot_state
+        self.restore = _restore_state
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.path = os.path.join(self.dir, "kernel-state.dill")
+        self.manifest_path = os.path.join(self.dir, "kernel-state.json")
+
+    def _snap(self, ns, **kw):
+        args = dict(max_bytes=1 << 24, max_variable_bytes=1 << 24)
+        args.update(kw)
+        return self.snapshot(ns, self.path, self.manifest_path, **args)
+
+    def _pair(self):
+        with open(self.path, "rb") as fh:
+            payload = fh.read()
+        with open(self.manifest_path, "rb") as fh:
+            manifest = fh.read()
+        return payload, manifest
+
+    def test_unchanged_namespace_rewrites_nothing(self):
+        ns = {"kept": [1, 2, 3]}
+        first = self._snap(ns)
+        self.assertNotIn("unchanged", first)
+        payload, manifest = self._pair()
+        before = os.stat(self.path)
+        committed: list[dict] = []
+        second = self._snap(ns, committed=committed)
+        self.assertTrue(second.get("unchanged"))
+        self.assertEqual(second["saved"], first["saved"])
+        self.assertEqual(second["bytes"], first["bytes"])
+        self.assertEqual(committed, [second])
+        self.assertEqual(self._pair(), (payload, manifest))
+        after = os.stat(self.path)
+        self.assertEqual(after.st_ino, before.st_ino, "the payload was not replaced")
+        self.assertEqual(after.st_mtime_ns, before.st_mtime_ns, "the payload was not rewritten")
+
+    def test_changed_mutable_state_is_committed_and_restorable(self):
+        ns = {"kept": [1]}
+        self._snap(ns)
+        before, _ = self._pair()
+        ns["kept"].append(2)  # in place: one object, different bytes
+        changed = self._snap(ns)
+        self.assertNotIn("unchanged", changed)
+        after, _ = self._pair()
+        self.assertNotEqual(after, before)
+        restored: dict = {}
+        self.restore(restored, self.path, manifest_path=self.manifest_path)
+        self.assertEqual(restored["kept"], [1, 2])
+
+    def test_same_payload_with_a_different_skip_set_commits(self):
+        # The manifest is the only record of what was left out, so an identical
+        # payload under a tighter per-variable cap is still a new commit.
+        ns = {"small": 1, "big": b"x" * 4096}
+        self._snap(ns)
+        _, before = self._pair()
+        stricter = self._snap(ns, max_variable_bytes=64)
+        self.assertNotIn("unchanged", stricter)
+        self.assertEqual(
+            stricter["skipped"],
+            [{"name": "big", "reason": "exceeds per-variable snapshot size cap"}],
+        )
+        _, after = self._pair()
+        self.assertNotEqual(after, before)
+
+    def test_missing_manifest_rewrites_the_pair(self):
+        ns = {"kept": 1}
+        self._snap(ns)
+        payload, _ = self._pair()
+        os.remove(self.manifest_path)
+        result = self._snap(ns)
+        self.assertNotIn("unchanged", result)
+        self.assertEqual(self._pair()[0], payload)
+
+    def test_missing_payload_rewrites_the_pair(self):
+        ns = {"kept": 1}
+        self._snap(ns)
+        os.remove(self.path)
+        result = self._snap(ns)
+        self.assertNotIn("unchanged", result)
+        restored: dict = {}
+        self.restore(restored, self.path, manifest_path=self.manifest_path)
+        self.assertEqual(restored, {"kept": 1})
+
+    def test_manifest_without_a_digest_is_rewritten(self):
+        # Pre-digest manifests carry no identity, so the commit is unconditional.
+        ns = {"kept": 1}
+        self._snap(ns)
+        with open(self.manifest_path) as fh:
+            manifest = json.load(fh)
+        manifest.pop("payloadSha256")
+        with open(self.manifest_path, "w") as fh:
+            json.dump(manifest, fh)
+        result = self._snap(ns)
+        self.assertNotIn("unchanged", result)
+        with open(self.manifest_path) as fh:
+            self.assertIn("payloadSha256", json.load(fh))
+
+    def test_payload_past_the_memory_bound_always_commits(self):
+        from rlm import repl as repl_module
+
+        ns = {"kept": b"x" * 200_000}
+        with mock.patch.object(repl_module, "_SNAPSHOT_MEMORY_LIMIT", 1024):
+            self._snap(ns)
+            before, _ = self._pair()
+            result = self._snap(ns)
+        self.assertNotIn("unchanged", result, "the streaming path commits unconditionally")
+        self.assertEqual(self._pair()[0], before)
+
+    def test_truncated_payload_is_rewritten_and_restores(self):
+        # The manifest can outlive its payload: a short file must fail the size bound
+        # even though digest, savedNames and skipped all still match.
+        ns = {"kept": b"x" * 50_000}
+        self._snap(ns)
+        with open(self.path, "rb") as fh:
+            payload = fh.read()
+        with open(self.manifest_path) as fh:
+            manifest = json.load(fh)
+        with open(self.path, "r+b") as fh:
+            fh.truncate(len(payload) // 2)
+
+        repaired = self._snap(ns)
+        self.assertNotIn("unchanged", repaired)
+        self.assertEqual(os.path.getsize(self.path), len(payload))
+        self.assertEqual(os.path.getsize(self.path), manifest["bytes"])
+        restored: dict = {}
+        self.restore(restored, self.path, manifest_path=self.manifest_path)
+        self.assertEqual(restored, {"kept": b"x" * 50_000})
+        self.assertTrue(self._snap(ns).get("unchanged"), "the repaired pair skips again")
+
+    def test_unchanged_snapshot_adopts_the_committed_manifest(self):
+        # A process that never committed in-process must still list what the pair
+        # saved and skipped.
+        from rlm import repl as repl_module
+
+        ns = {"kept": 1, "big": b"x" * 8192}
+        self._snap(ns, max_variable_bytes=1024)
+        with open(self.manifest_path) as fh:
+            committed = json.load(fh)
+        self.assertEqual([entry["name"] for entry in committed["skipped"]], ["big"])
+        original = repl_module._last_manifest
+        self.addCleanup(setattr, repl_module, "_last_manifest", original)
+        repl_module._last_manifest = None
+
+        result = self._snap(ns, max_variable_bytes=1024)
+        self.assertTrue(result.get("unchanged"))
+        self.assertEqual(repl_module._last_manifest, committed)
+        listing = repl_module._namespace_listing(ns)
+        self.assertIn("saved", listing)
+        self.assertIn("over save limit", listing)
+
+    def test_restore_after_an_unchanged_commit_still_revives(self):
+        ns = {"kept": [1, 2], "text": "ok"}
+        self._snap(ns)
+        self.assertTrue(self._snap(ns).get("unchanged"))
+        restored: dict = {}
+        self.restore(restored, self.path, manifest_path=self.manifest_path)
+        self.assertEqual(restored, {"kept": [1, 2], "text": "ok"})
 
 
 class ErrorEventCapTest(unittest.TestCase):

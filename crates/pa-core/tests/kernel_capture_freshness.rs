@@ -642,3 +642,110 @@ async fn concurrent_settles_keep_the_boundary_invariant() {
     );
     revived.kill();
 }
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
+async fn an_unchanged_capture_is_not_rewritten_and_a_later_in_place_mutation_is_captured() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let manifest_path = manifest_path_in(dir.path());
+    let payload_path = snapshot_path_in(dir.path());
+    let Some(mut options) = test_options(Some(dir.path())) else {
+        return;
+    };
+    // Exercise this tree's runtime rather than whatever copy the persistent kernel
+    // venv happens to hold: the capture identity under test lives in the workspace.
+    let runtime_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../prime-agent-runtime/src");
+    if let Ok(runtime_src) = runtime_src.canonicalize() {
+        options
+            .env
+            .insert("PYTHONPATH".to_string(), runtime_src.display().to_string());
+    }
+
+    let manager = ReplKernelManager::new(options);
+    manager
+        .start(KernelStartOptions::default())
+        .await
+        .expect("kernel must start");
+    let defined = execute(&manager, "growing = [1, 2]").await;
+    assert_eq!(
+        defined.status,
+        ExecuteStatus::Ok,
+        "cell: {:?}",
+        defined.stderr
+    );
+
+    let committed = manager.snapshot_state().await.expect("first capture");
+    assert!(committed.saved.iter().any(|name| name == "growing"));
+    let committed_manifest = file_bytes(&manifest_path);
+    let committed_payload = file_bytes(&payload_path);
+
+    // A settled cell that leaves the persistable namespace untouched. The settle
+    // clears the memo, so this capture does reach the kernel; the kernel's content
+    // identity is what keeps it from writing.
+    let noop = execute(&manager, "print('noop')").await;
+    assert_eq!(noop.status, ExecuteStatus::Ok, "cell: {:?}", noop.stderr);
+    let unchanged = manager.snapshot_state().await.expect("unchanged capture");
+    assert_eq!(unchanged.saved, committed.saved);
+    assert_eq!(unchanged.bytes, committed.bytes);
+    assert_eq!(
+        file_bytes(&manifest_path),
+        committed_manifest,
+        "an unchanged capture must not rewrite the manifest"
+    );
+    assert_eq!(
+        file_bytes(&payload_path),
+        committed_payload,
+        "an unchanged capture must not rewrite the payload"
+    );
+
+    // A further capture with nothing settled since reports the same commit and still
+    // writes nothing. Whether the host serves it from its capture memo or from another
+    // kernel round trip is not observable through this API, so this asserts the
+    // contract only: no spurious write, no change in the reported commit.
+    let repeated = manager.snapshot_state().await.expect("repeated capture");
+    assert_eq!(
+        repeated, unchanged,
+        "a repeated capture reports the same commit"
+    );
+    assert_eq!(file_bytes(&payload_path), committed_payload);
+
+    // An in-place mutation of the same object changes the serialized bytes: the
+    // capture that wrote nothing must not stand in for it.
+    let mutated = execute(&manager, "growing.append(3)").await;
+    assert_eq!(
+        mutated.status,
+        ExecuteStatus::Ok,
+        "cell: {:?}",
+        mutated.stderr
+    );
+    let recaptured = manager
+        .snapshot_state()
+        .await
+        .expect("capture after the mutation");
+    assert!(recaptured.saved.iter().any(|name| name == "growing"));
+    assert_ne!(
+        file_bytes(&payload_path),
+        committed_payload,
+        "the mutation after an unchanged capture must be rewritten"
+    );
+
+    manager.kill();
+    let Some(reader_options) = test_options(Some(dir.path())) else {
+        return;
+    };
+    let reader = ReplKernelManager::new(reader_options);
+    reader
+        .start(KernelStartOptions::default())
+        .await
+        .expect("kernel must start");
+    let restore = reader.restore_state().await.expect("restore");
+    assert!(restore.restored.iter().any(|name| name == "growing"));
+    let live = execute(&reader, "growing").await;
+    assert_eq!(live.status, ExecuteStatus::Ok, "cell: {:?}", live.stderr);
+    assert_eq!(
+        live.result.as_deref(),
+        Some("[1, 2, 3]"),
+        "the in-place mutation must survive into the restored payload"
+    );
+    reader.kill();
+}

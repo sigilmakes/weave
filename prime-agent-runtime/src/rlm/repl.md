@@ -169,9 +169,18 @@ push the total over `max_bytes` is skipped and reported. A skipped name stays
 in the kernel namespace: the byte limits bound the write, never the session,
 so only a restart can leave such a value behind. The payload is written
 atomically (tmp file + `os.replace`) and a JSON manifest (`version`,
-`savedNames`, `skipped`, `pruned`, `bytes`, `pythonVersion`, `timestamp`) is
-written to `manifest_path`; `pruned` keeps its place in the schema and is
-always empty. A manifest write failure fails the snapshot.
+`savedNames`, `skipped`, `pruned`, `bytes`, `payloadSha256`, `pythonVersion`,
+`timestamp`) is written to `manifest_path`; `pruned` keeps its place in the
+schema and is always empty. A manifest write failure fails the snapshot.
+
+A payload up to 64 MiB is assembled in memory first. When those exact bytes,
+`payloadSha256`, `savedNames`/`skipped` and the payload's on-disk size all match
+the committed pair, nothing is written at all and the `done` event carries
+`unchanged: true`; the reply still reports `saved`, `skipped`, `bytes` and
+`pruned` for the commit it describes, and the runtime adopts that manifest so
+`vars()` lists the same saved and skipped names. The size comparison is a cheap
+bound, not an integrity check: anything missing or mismatched is rewritten. A larger payload spills to the streaming temp file and is always
+committed, so the memory bound never changes what a commit means.
 
 `restore` loads the payload and revives each name independently; a missing
 file yields an ok empty restore with `reason:"snapshot not found"`, a corrupt
