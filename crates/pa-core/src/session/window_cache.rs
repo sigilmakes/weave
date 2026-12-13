@@ -225,6 +225,9 @@ pub(super) fn committed(
         return;
     };
     id.clone_into(&mut snapshot.leaf);
+    if !snapshot.branch_ids.iter().any(|known| known == id) {
+        snapshot.branch_ids.push(id.to_owned());
+    }
     super::window::update_snapshot(snapshot, entry);
     snapshot.generation = Generation::of(&metadata);
 }

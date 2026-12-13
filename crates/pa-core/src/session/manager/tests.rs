@@ -633,6 +633,19 @@ fn windowed_branch_ids_keep_old_ancestors_and_reject_siblings() {
     let visible = serde_json::to_string(&manager.active_context().messages).unwrap();
     assert!(visible.contains("ACTIVE-EVENT"));
     assert!(!visible.contains("SIBLING-EVENT"));
+
+    // A row appended after adoption advances the leaf along the same branch;
+    // the membership set must follow it, or a fresh event anchor looks stale.
+    let fresh = manager
+        .append_message(user_message("after adoption"))
+        .unwrap();
+    assert_eq!(manager.get_leaf_id(), Some(fresh.as_str()));
+    assert!(manager.branch_contains(&fresh));
+    assert!(manager.branch_ids().contains(&fresh));
+    let later = manager.append_message(user_message("later")).unwrap();
+    assert!(manager.branch_contains(&later));
+    assert!(manager.branch_contains(&fresh));
+    assert!(!manager.branch_contains("sibling"));
 }
 
 /// Replay validation must stay on the retained index: the full-history query

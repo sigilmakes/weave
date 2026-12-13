@@ -906,6 +906,15 @@ impl WindowedSessionStore {
         self.settings.model.clone_from(&self.snapshot.model);
         if let Some(id) = entry.id() {
             if advance_leaf {
+                // An append advances the leaf along a new child of the current
+                // branch, so the new id is now part of that branch. Keeping the
+                // set exact here is what lets a restored window accept a fresh
+                // anchor without hydrating its older ancestry.
+                self.branch_ids.insert(id.to_owned());
+                if !self.snapshot.branch_ids.iter().any(|known| known == id) {
+                    self.snapshot.branch_ids.push(id.to_owned());
+                }
+                id.clone_into(&mut self.snapshot.leaf);
                 id.clone_into(&mut self.leaf_id);
             }
         }

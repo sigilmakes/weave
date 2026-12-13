@@ -2405,6 +2405,116 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn post_window_append_anchor_subscribes_publishes_and_projects_once() {
+        use crate::plugins::{HostCapabilities, PluginHost, PluginSource};
+        use crate::session::window::WindowedSessionStore;
+        use pa_types::ai::UserMessage;
+        use pa_types::session::AgentMessage;
+        struct Noop;
+        impl HostCapabilities for Noop {
+            fn call(&self, _: CapabilityRequest, _: CancellationToken) -> CapabilityFuture {
+                Box::pin(async { Err("no capabilities".into()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut rows = vec![serde_json::json!({
+            "type":"session", "id":"session", "version":4, "cwd":"/tmp",
+            "timestamp":"2026-01-01T00:00:00Z",
+        })];
+        rows.push(serde_json::json!({
+            "type":"message", "id":"root", "parentId":null,
+            "message":{"role":"user", "content":"root", "timestamp":0},
+        }));
+        let mut parent = Some("root".to_string());
+        for index in 0..219 {
+            let id = format!("user-{index}");
+            rows.push(serde_json::json!({
+                "type":"message", "id":id, "parentId":parent,
+                "message":{"role":"user", "content":"row", "timestamp":index + 2},
+            }));
+            parent = Some(id);
+        }
+        rows.push(serde_json::json!({
+            "type":"compaction", "id":"compacted", "parentId":"user-218",
+            "summary":"earlier turns", "firstKeptEntryId":"user-215", "tokensBefore":9000,
+        }));
+        rows.push(serde_json::json!({
+            "type":"message", "id":"user-220", "parentId":"compacted",
+            "message":{"role":"user", "content":"after", "timestamp":223},
+        }));
+        let bytes = rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, bytes).unwrap();
+
+        let window = WindowedSessionStore::open(&path).unwrap().unwrap();
+        let mut manager = SessionManager::in_memory(dir.path());
+        manager.adopt_window(window);
+        assert!(manager.branch_contains("root"), "window adopted");
+        let fresh = manager
+            .append_message(AgentMessage::User(UserMessage {
+                content: UserContent::Text("after adoption".into()),
+                timestamp: 0,
+                rest: pa_types::JsonMap::new(),
+            }))
+            .unwrap();
+        assert!(manager.branch_ids().contains(&fresh));
+        assert!(!manager.branch_contains("sibling"));
+
+        let session_id = manager.get_session_id().to_string();
+        let session = Arc::new(tokio::sync::Mutex::new(manager));
+        let host = Arc::new(PluginHost::new(Arc::new(Noop), Vec::<String>::new()));
+        host.reconcile(vec![PluginSource {
+            name: "evt".into(),
+            source: r#"return { events = { { name = "src", description = "t" } } }"#.into(),
+            config: Value::Null,
+        }])
+        .unwrap();
+        let events = PluginEvents::new(Arc::clone(&session), Arc::clone(&host), session_id);
+        events.hydrate().await;
+        events
+            .subscribe("evt", "src", PluginEventMode::React, Some(false))
+            .await
+            .unwrap();
+        let producer = Producer {
+            plugin: "evt".into(),
+            generation: host.snapshot().contributions[0].generation,
+        };
+        let handoff = events.mint_handoff(&producer, "src").await.unwrap();
+        let receipt = events
+            .publish_with_handoff(
+                &handoff.token,
+                PluginEventInput {
+                    event_id: "after-adoption".into(),
+                    mode: None,
+                    text: Some("AFTER-ADOPTION".into()),
+                    data: None,
+                    media: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                receipt,
+                PluginEventReceipt::Accepted {
+                    delivery: PluginEventMode::React,
+                    ..
+                }
+            ),
+            "{receipt:?}"
+        );
+        let visible =
+            serde_json::to_string(&session.lock().await.active_context().messages).unwrap();
+        assert_eq!(visible.matches("AFTER-ADOPTION").count(), 1, "{visible}");
+    }
+
     #[test]
     fn modes_are_ordered_as_a_ceiling() {
         assert!(PluginEventMode::Observe < PluginEventMode::React);
