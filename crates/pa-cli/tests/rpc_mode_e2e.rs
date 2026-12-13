@@ -1165,19 +1165,14 @@ impl TimedRpcChild {
             .current_dir(home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // DIAGNOSTIC: the child inherits stderr so its phase timestamps reach the
+            // target log even when this test passes (libtest captures only in-process
+            // print macros, not an inherited fd).
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("binary present");
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
-        // The child's stderr must drain: an undrained pipe fills and blocks its next log write.
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut sink = [0u8; 8192];
-            let mut stderr = stderr;
-            while matches!(stderr.read(&mut sink), Ok(n) if n > 0) {}
-        });
         TimedRpcChild {
             child,
             stdin,
@@ -1398,6 +1393,7 @@ fn case_rpc_compact_flush_is_bounded_against_a_stalled_reader(size_mib: usize) {
     // The compaction runs BEHIND the stalled pipe: the durable row's appearance IS
     // the readiness signal (polled, never a fixed sleep).
     let row_deadline = Instant::now() + Duration::from_secs(4);
+    let diag_sent = Instant::now();
     let mut compacted_behind_the_stall = false;
     while Instant::now() < row_deadline {
         let session = std::fs::read_to_string(&fixture).expect("session file");
@@ -1409,6 +1405,20 @@ fn case_rpc_compact_flush_is_bounded_against_a_stalled_reader(size_mib: usize) {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    {
+        // DIAGNOSTIC: a raw /dev/stderr write bypasses libtest's capture, so this line
+        // reaches the target log whether the test passes or fails.
+        use std::io::Write as _;
+        let line = format!(
+            "[diag] row-visible={compacted_behind_the_stall} row_ms={} verdict_4s={}\n",
+            diag_sent.elapsed().as_millis(),
+            if compacted_behind_the_stall { "within" } else { "late" }
+        );
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/stderr")
+            .and_then(|mut file| file.write_all(line.as_bytes()));
     }
     assert!(
         compacted_behind_the_stall,
