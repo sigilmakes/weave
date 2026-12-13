@@ -59,7 +59,8 @@ epochs, revocable handoff tokens for an external helper, dedup, cumulative
 text/media budgets, event-row construction, observe/react/prompt delivery, and
 the context projection that hides rows from disabled or older-epoch
 subscriptions; `PluginEventWakeSink` is the host queue seam). `AgentSession::plugin_events`
-returns the handle; `SessionManager::branch_contains` supplies the ancestry
+returns the handle; `SessionManager::branch_ids` (including a window-backed
+manager's captured branch set) and `SessionManager::branch_contains` supply the ancestry
 check that keeps grants branch-bound while descendants remain valid.
 `CapabilityRequest.origin` and `Contribution.event_media` are the two added
 inputs to the plugin capability seam: the callback kind and the declared media

@@ -386,8 +386,9 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
     plugin_events.hydrate().await;
     plugins.set_capability_delegate(
         "events.",
-        std::sync::Arc::clone(&plugin_events)
-            as std::sync::Arc<dyn crate::plugins::HostCapabilities>,
+        std::sync::Arc::new(super::plugin_events::WeakPluginEvents(
+            std::sync::Arc::downgrade(&plugin_events),
+        )) as std::sync::Arc<dyn crate::plugins::HostCapabilities>,
     );
     let selected = plugins.context_selection()?;
     let selected_route = format!("{}/{}", selected.plugin, selected.name);

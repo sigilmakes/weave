@@ -161,6 +161,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "prompt", "activeSessionId": "sess", "message": "x"}"#,
     ),
     (
+        "plugin_events",
+        r#"{"type": "plugin_events", "activeSessionId": "sess", "op": "list"}"#,
+    ),
+    (
         "cancel_prompt_admission",
         r#"{"type": "cancel_prompt_admission", "activeSessionId": "sess", "admissionId": "a1"}"#,
     ),
@@ -523,10 +527,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
 fn known_command_types_match_the_ts_list() {
     // Keep the ordered TS baseline intact. These declared public extensions
     // have fixed positions in the compatible command prefix.
-    let mut expected = Vec::with_capacity(TS_DAEMON_COMMAND_TYPES.len() + 4);
+    let mut expected = Vec::with_capacity(TS_DAEMON_COMMAND_TYPES.len() + 5);
     for command in TS_DAEMON_COMMAND_TYPES {
         match *command {
-            "get_resource_snapshot" => expected.push("plugin_command"),
+            "get_resource_snapshot" => expected.extend(["plugin_command", "plugin_events"]),
             "get_queue" => expected.extend([
                 "refresh_models",
                 "apply_model_snapshots",

@@ -156,6 +156,13 @@ impl SessionUi {
         resolved: &pa_types::slash_commands::ResolvedSlashCommand,
         view: &mut AgentView,
     ) -> Result<()> {
+        if !self.client.supports_plugin_events() {
+            self.error_row(
+                "Plugin events are not supported by this daemon. Restart or update it.",
+                view,
+            );
+            return Ok(());
+        }
         let mut words: Vec<&str> = resolved.args.split_whitespace().collect();
         let allow_media = words.contains(&"--media");
         words.retain(|word| *word != "--media");

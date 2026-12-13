@@ -337,6 +337,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "model_catalog",
                 "model_refresh",
                 "plugin_commands",
+                "plugin_events",
                 "side_question_transcript",
                 "transient_bash",
                 "kernel_bash_activity",

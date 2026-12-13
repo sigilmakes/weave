@@ -447,19 +447,20 @@ impl Worker {
             // the worker owns the queue and gates, the engine owns the mint.
             if let Some(concrete) = agent_engine.as_ref() {
                 concrete.register_arc();
-                let probe_core = Arc::clone(&core);
+                let probe_core = Arc::downgrade(&core);
                 concrete.install_plugin_event_wiring(
                     std::sync::Arc::new(crate::worker::EventWakeSink {
-                        core: Arc::clone(&core),
+                        core: Arc::downgrade(&core),
                         work_notify: Arc::clone(&work_notify),
                         engine: std::sync::Arc::downgrade(concrete),
                     }),
                     std::sync::Arc::new(move || {
-                        probe_core
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .active_event_source
-                            .clone()
+                        probe_core.upgrade().and_then(|core| {
+                            core.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .active_event_source
+                                .clone()
+                        })
                     }),
                 );
                 concrete

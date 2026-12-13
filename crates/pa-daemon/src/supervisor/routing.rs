@@ -157,6 +157,9 @@ impl Supervisor {
         if command_type == "plugin_command" && !resident.supports_plugin_commands() {
             bail!("Resident worker does not support native plugin commands");
         }
+        if command_type == "plugin_events" && !resident.supports_plugin_events() {
+            bail!("Resident worker does not support plugin events");
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let request_id = request.request_id.clone();
         resident
@@ -608,6 +611,19 @@ impl Supervisor {
                     Some(&command_id),
                     &type_name,
                     "Resident worker does not support native plugin commands; restart or update it",
+                    None,
+                ))],
+                false,
+            );
+        }
+        if matches!(command, DaemonCommand::PluginEvents { .. })
+            && !resident.supports_plugin_events()
+        {
+            return (
+                vec![response_line(&response_failure(
+                    Some(&command_id),
+                    &type_name,
+                    "Resident worker does not support plugin events; restart or update it",
                     None,
                 ))],
                 false,

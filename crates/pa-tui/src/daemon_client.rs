@@ -725,6 +725,25 @@ impl DaemonClient {
         .is_ok()
     }
 
+    /// Plugin event control requires a daemon that advertises the optional
+    /// `plugin_events` capability; older peers refuse it before any write.
+    #[must_use]
+    pub fn supports_plugin_events(&self) -> bool {
+        self.check_optional_command(&DaemonCommand::PluginEvents {
+            id: None,
+            active_session_id: String::new(),
+            op: "list".into(),
+            handoff: None,
+            source: None,
+            plugin: None,
+            mode: None,
+            allow_media: None,
+            event: None,
+            rest: Map::default(),
+        })
+        .is_ok()
+    }
+
     /// Refuse optional additions before a request can reach either socket route.
     fn check_optional_command(&self, command: &DaemonCommand) -> Result<()> {
         use pa_types::daemon::compatibility::{command_compatibility, supports_optional_command};
@@ -751,6 +770,9 @@ impl DaemonClient {
         {
             if name == "plugin_command" {
                 return Err(anyhow!("The running Weave daemon cannot execute native plugin commands; restart or update it and try again."));
+            }
+            if name == "plugin_events" {
+                return Err(anyhow!("The running Weave daemon does not support plugin events; restart or update it and try again."));
             }
             return Err(anyhow!("The running Weave daemon cannot refresh models; restart or update it and try again."));
         }

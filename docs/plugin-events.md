@@ -156,7 +156,10 @@ effective pacing constants and per-source `wakesThisHour` and
 ## Context projection
 
 Only event rows whose subscription is still enabled, whose consent epoch still
-matches, and whose source is still active project into model context.
+matches, whose branch anchor is on the live root-to-leaf path, and whose source
+is still active project into model context. A window-backed restore keeps the
+active branch's full id set from its backward walk, so a pre-window anchor
+classifies exactly without hydrating history; sibling rows stay out.
 Disabling and re-enabling creates a new epoch, so old rows stay canonical but
 never re-enter context. The model sees the newest 16 event rows within 64 KiB
 of text (including `dataBytes`), the newest 4 media rows, and 16 MiB of media bytes; an omitted prefix is replaced by one

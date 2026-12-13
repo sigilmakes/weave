@@ -1241,21 +1241,30 @@ impl Supervisor {
             )
         });
         resident.set_model_refresh_capability(connection_epoch, refresh_capable);
-        let plugin_capable = response.data.as_ref().is_some_and(|data| {
-            let capabilities: Vec<String> = data["capabilities"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            pa_types::daemon::compatibility::supports_optional_command(
-                "plugin_command",
-                data["schemaRevision"].as_u64(),
-                &capabilities,
-            )
-        });
+        let (plugin_capable, plugin_event_capable) =
+            response.data.as_ref().map_or((false, false), |data| {
+                let capabilities: Vec<String> = data["capabilities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                (
+                    pa_types::daemon::compatibility::supports_optional_command(
+                        "plugin_command",
+                        data["schemaRevision"].as_u64(),
+                        &capabilities,
+                    ),
+                    pa_types::daemon::compatibility::supports_optional_command(
+                        "plugin_events",
+                        data["schemaRevision"].as_u64(),
+                        &capabilities,
+                    ),
+                )
+            });
         resident.set_plugin_command_capability(connection_epoch, plugin_capable);
+        resident.set_plugin_event_capability(connection_epoch, plugin_event_capable);
         // The handshake answered: install the channel for routing (TS
         // `worker.client = client`). A superseded connect never installs over it.
         resident

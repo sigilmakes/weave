@@ -8,7 +8,9 @@ mod service;
 mod types;
 
 pub(crate) use service::redact_tokens;
-pub use service::{PluginEventWake, PluginEventWakeSink, PluginEvents};
+pub use service::{
+    wake_prompt, PluginEventWake, PluginEventWakeSink, PluginEvents, WeakPluginEvents,
+};
 pub use types::{
     PluginEventHandoff, PluginEventInput, PluginEventMedia, PluginEventMode, PluginEventReceipt,
     PluginEventSubscription, PLUGIN_EVENT_CUSTOM_TYPE, PLUGIN_EVENT_SUBSCRIPTION_CUSTOM_TYPE,

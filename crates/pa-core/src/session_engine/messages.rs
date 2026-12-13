@@ -422,7 +422,7 @@ fn session_llm_row_to_loop(message: &AgentMessage) -> Option<pa_agent::types::Me
 pub fn loop_convert_to_llm_projecting(
     messages: Vec<pa_agent::types::AgentMessage>,
     events: Option<&PluginEvents>,
-    branch_ids: Option<&HashSet<String, impl std::hash::BuildHasher>>,
+    branch_ids: &HashSet<String, impl std::hash::BuildHasher>,
 ) -> Vec<pa_agent::types::Message> {
     let Some(events) = events else {
         return loop_convert_to_llm(messages);
@@ -611,7 +611,7 @@ pub fn engine_convert_to_llm_with(
             Ok(loop_convert_to_llm_projecting(
                 messages,
                 Some(&events),
-                branch_ids.as_ref(),
+                &branch_ids,
             ))
         })
     })

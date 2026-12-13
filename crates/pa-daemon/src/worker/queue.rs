@@ -686,7 +686,9 @@ fn is_bash_completion_notice_for(
 /// The queue adapter for a plugin event wake. The durable row is already on
 /// the session; this only schedules (or coalesces) the best-effort turn.
 pub(crate) struct EventWakeSink {
-    pub(crate) core: Arc<Mutex<SessionCore>>,
+    /// Weak: a sink cached by an engine, event service, or plugin must never
+    /// keep the canonical session core (and its runtime lease) alive.
+    pub(crate) core: std::sync::Weak<Mutex<SessionCore>>,
     pub(crate) work_notify: Arc<Notify>,
     pub(crate) engine: std::sync::Weak<crate::agent_engine::AgentSessionEngine>,
 }
@@ -782,15 +784,26 @@ impl pa_core::session_engine::plugin_events::PluginEventWakeSink for EventWakeSi
         let Some(engine) = self.engine.upgrade() else {
             return false;
         };
-        admit_plugin_event_wake(&self.core, &self.work_notify, &wake, || {
+        let Some(core) = self.core.upgrade() else {
+            return false;
+        };
+        admit_plugin_event_wake(&core, &self.work_notify, &wake, || {
             engine.session_is_closed()
         })
     }
 
-    fn cancel(&self, plugin: &str, source: &str) {
+    fn lower(
+        &self,
+        plugin: &str,
+        source: &str,
+        mode: pa_core::session_engine::plugin_events::PluginEventMode,
+    ) {
+        use pa_core::session_engine::plugin_events::{wake_prompt, PluginEventMode};
         let prefix = format!("{plugin}@{source}@");
-        let mut core = self
-            .core
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let mut core = core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let matches = |item: &QueuedItem| {
@@ -799,8 +812,36 @@ impl pa_core::session_engine::plugin_events::PluginEventWakeSink for EventWakeSi
                     && key[PLUGIN_EVENT_WAKE_PREFIX.len()..].starts_with(&prefix)
             })
         };
-        core.steering.retain(|item| !matches(item));
-        core.follow_up.retain(|item| !matches(item));
+        if mode == PluginEventMode::Observe {
+            core.steering.retain(|item| !matches(item));
+            core.follow_up.retain(|item| !matches(item));
+            return;
+        }
+        let prompt = wake_prompt(mode);
+        let busy = core.busy;
+        let retarget = |item: &mut QueuedItem| {
+            if !matches(item) {
+                return;
+            }
+            item.message = prompt.into();
+            item.preview = Some(format!("Plugin event: {source}"));
+            item.queue_visible = false;
+            item.policy = if busy {
+                TurnPolicy::Queued
+            } else {
+                TurnPolicy::Injected
+            };
+            if let Some(custom) = item.custom_message.as_mut() {
+                custom["content"] = serde_json::json!([{"type": "text", "text": prompt}]);
+                custom["details"]["mode"] = serde_json::Value::String(mode.as_str().into());
+            }
+        };
+        for item in &mut core.steering {
+            retarget(item);
+        }
+        for item in &mut core.follow_up {
+            retarget(item);
+        }
     }
 }
 
@@ -847,6 +888,44 @@ mod plugin_event_wake_tests {
         assert_eq!(
             custom.get("customType").and_then(serde_json::Value::as_str),
             Some(pa_core::session_engine::plugin_events::PLUGIN_EVENT_WAKE_CUSTOM_TYPE)
+        );
+    }
+
+    #[test]
+    fn lowering_prompt_to_react_rewrites_the_pending_wake() {
+        use pa_core::session_engine::plugin_events::{wake_prompt, PluginEventMode};
+        let core = Arc::new(Mutex::new(SessionCore::test_core(None, String::new())));
+        let notify = Notify::new();
+        admit_plugin_event_wake(
+            &core,
+            &notify,
+            &wake("mpv", PluginEventMode::Prompt),
+            || false,
+        );
+        let sink = EventWakeSink {
+            core: Arc::downgrade(&core),
+            work_notify: Arc::new(Notify::new()),
+            engine: std::sync::Weak::new(),
+        };
+        pa_core::session_engine::plugin_events::PluginEventWakeSink::lower(
+            &sink,
+            "evt",
+            "mpv",
+            PluginEventMode::React,
+        );
+        let core = core.lock().unwrap();
+        let item = core.steering.front().expect("one retained reaction");
+        assert_eq!(item.message, wake_prompt(PluginEventMode::React));
+        assert!(!item.queue_visible);
+        let custom = item.custom_message.as_ref().unwrap();
+        assert_eq!(
+            custom["details"]["mode"].as_str(),
+            Some("react"),
+            "queued wake metadata follows the lowered ceiling"
+        );
+        assert_eq!(
+            custom["content"][0]["text"].as_str(),
+            Some(wake_prompt(PluginEventMode::React))
         );
     }
 

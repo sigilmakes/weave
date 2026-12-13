@@ -220,6 +220,7 @@ pub struct WindowedSessionStore {
     older_path_stats: WindowStats,
     first_user_message: Option<serde_json::Value>,
     leaf_id: String,
+    branch_ids: std::collections::HashSet<String>,
     settings: SessionContext,
     boundary_model: Option<(String, String)>,
     /// The body lifecycle; a second resident copy measured ~29.5MiB on the
@@ -304,6 +305,7 @@ impl WindowedSessionStore {
         let mut expected: Option<String> = None;
         let mut leaf_id = None;
         let mut first_kept = None;
+        let mut branch_ids = std::collections::HashSet::new();
         let mut found_boundary = false;
         let mut retained_start = 0;
         let mut compaction_count = 0;
@@ -441,6 +443,7 @@ impl WindowedSessionStore {
             }
             let on_path = expected.as_deref() == Some(id);
             if on_path {
+                branch_ids.insert(id.to_owned());
                 if window_done && meta.kind == "message" {
                     if let Some(message) = &meta.message {
                         older_path_stats.total_messages += 1;
@@ -634,6 +637,7 @@ impl WindowedSessionStore {
             header: serde_json::to_string(&retained[0])?,
             start: retained_start,
             leaf: leaf_id.clone(),
+            branch_ids: branch_ids.iter().cloned().collect(),
             thinking: thinking.clone().unwrap_or_else(|| "off".to_owned()),
             thinking_present,
             tier: tier.flatten(),
@@ -671,6 +675,7 @@ impl WindowedSessionStore {
             older_path_stats,
             first_user_message,
             leaf_id,
+            branch_ids,
             settings: SessionContext {
                 archive: None,
                 messages: Vec::new(),
@@ -773,6 +778,7 @@ impl WindowedSessionStore {
             older_path_stats: snapshot.stats.clone(),
             first_user_message: snapshot.first_user.clone(),
             leaf_id: snapshot.leaf.clone(),
+            branch_ids: snapshot.branch_ids.iter().cloned().collect(),
             settings: SessionContext {
                 archive: None,
                 messages: Vec::new(),
@@ -946,6 +952,13 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn leaf_id(&self) -> &str {
         &self.leaf_id
+    }
+
+    /// Every id on the active branch, including rows older than the retained
+    /// suffix. Captured by the same backward walk that builds the window.
+    #[must_use]
+    pub fn branch_ids(&self) -> &std::collections::HashSet<String> {
+        &self.branch_ids
     }
 
     #[must_use]

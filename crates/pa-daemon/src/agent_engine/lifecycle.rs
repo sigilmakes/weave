@@ -899,6 +899,13 @@ impl AgentSessionEngine {
             .lock()
             .expect("kernel release probe lock") = None;
         *self.published_goal.lock().expect("published goal lock") = None;
+        // The cached event handle holds the session manager, which retains the
+        // canonical lease. The sink/origin wiring stays installed for the
+        // replacement build and is non-owning.
+        *self
+            .plugin_event_core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The retired session's provider target goes with it: a pre-build demand seam resolves the
         // CURRENT model.
         *self.provider_target.write().expect("provider target lock") = None;

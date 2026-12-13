@@ -617,6 +617,7 @@ impl Worker {
                     "agent_roster".to_string(),
                     "model_refresh".to_string(),
                     "plugin_commands".to_string(),
+                    "plugin_events".to_string(),
                 ];
                 if !self.config.worker_instance_id.is_empty() {
                     capabilities.push("direct_peer_transport".to_string());

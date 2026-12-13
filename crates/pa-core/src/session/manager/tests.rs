@@ -559,6 +559,82 @@ fn open_treats_a_path_shaped_header_id_as_corrupted() {
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
 
+/// A window keeps the active branch's full ancestry even though only the
+/// recent suffix stays resident, so an old anchor classifies exactly without
+/// hydrating history. A sibling branch id is rejected.
+#[pa_test_scratch::pa_test]
+#[test]
+fn windowed_branch_ids_keep_old_ancestors_and_reject_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut rows = vec![serde_json::json!({
+        "type":"session", "id":"session", "version":4, "cwd":"/tmp",
+        "timestamp":"2026-01-01T00:00:00Z",
+    })];
+    rows.push(serde_json::json!({
+        "type":"message", "id":"root", "parentId":null,
+        "message":{"role":"user", "content":"root", "timestamp":0},
+    }));
+    let mut parent = Some("root".to_string());
+    for index in 0..219 {
+        let id = format!("user-{index}");
+        rows.push(serde_json::json!({
+            "type":"message", "id":id, "parentId":parent,
+            "message":{"role":"user", "content":"row", "timestamp":index + 2},
+        }));
+        parent = Some(id);
+    }
+    rows.push(serde_json::json!({
+        "type":"custom_message", "id":"active-event", "parentId":"user-218",
+        "customType":"plugin_event", "content":"ACTIVE-EVENT", "display":true,
+        "details":{"plugin":"evt","source":"src","branchId":"root"},
+        "timestamp":"2026-01-01T00:00:01Z",
+    }));
+    rows.push(serde_json::json!({
+        "type":"custom_message", "id":"sibling-event", "parentId":"user-217",
+        "customType":"plugin_event", "content":"SIBLING-EVENT", "display":true,
+        "details":{"plugin":"evt","source":"src","branchId":"sibling"},
+        "timestamp":"2026-01-01T00:00:02Z",
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"user-219", "parentId":"active-event",
+        "message":{"role":"user", "content":"last", "timestamp":222},
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"sibling", "parentId":"user-217",
+        "message":{"role":"user", "content":"sibling", "timestamp":221},
+    }));
+    rows.push(serde_json::json!({
+        "type":"compaction", "id":"compacted", "parentId":"user-219",
+        "summary":"earlier turns", "firstKeptEntryId":"user-215", "tokensBefore":9000,
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"user-220", "parentId":"compacted",
+        "message":{"role":"user", "content":"after", "timestamp":223},
+    }));
+    let bytes = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_log_fixture(&path, &bytes).unwrap();
+    let window = super::super::window::WindowedSessionStore::open(&path)
+        .unwrap()
+        .expect("windowed transcript");
+    let mut manager = SessionManager::in_memory(dir.path());
+    manager.adopt_window(window);
+    assert!(manager.window.is_some(), "no full-history hydration");
+    assert!(manager.branch_contains("root"));
+    assert!(manager.branch_contains("user-220"));
+    assert!(manager.branch_ids().contains("root"));
+    assert!(!manager.branch_contains("sibling"));
+    assert!(!manager.branch_ids().contains("sibling"));
+    let visible = serde_json::to_string(&manager.active_context().messages).unwrap();
+    assert!(visible.contains("ACTIVE-EVENT"));
+    assert!(!visible.contains("SIBLING-EVENT"));
+}
+
 /// Replay validation must stay on the retained index: the full-history query
 /// panics after window adoption. Replaying a registered row once does not
 /// suppress a later legitimate submission of the same text.
@@ -581,8 +657,32 @@ fn replay_admitted_user_rows_stays_windowed_and_reuses_only_registered_ids() {
         parent = Some(id);
     }
     rows.push(serde_json::json!({
-        "type":"compaction", "id":"compacted", "parentId":parent,
+        "type":"custom_message", "id":"active-event", "parentId":"user-218",
+        "customType":"plugin_event", "content":"ACTIVE-EVENT", "display":true,
+        "details":{"plugin":"evt","source":"src","branchId":"root"},
+        "timestamp":"2026-01-01T00:00:01Z",
+    }));
+    rows.push(serde_json::json!({
+        "type":"custom_message", "id":"sibling-event", "parentId":"user-217",
+        "customType":"plugin_event", "content":"SIBLING-EVENT", "display":true,
+        "details":{"plugin":"evt","source":"src","branchId":"sibling"},
+        "timestamp":"2026-01-01T00:00:02Z",
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"user-219", "parentId":"active-event",
+        "message":{"role":"user", "content":"last", "timestamp":222},
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"sibling", "parentId":"user-217",
+        "message":{"role":"user", "content":"sibling", "timestamp":221},
+    }));
+    rows.push(serde_json::json!({
+        "type":"compaction", "id":"compacted", "parentId":"user-219",
         "summary":"earlier turns", "firstKeptEntryId":"user-215", "tokensBefore":9000,
+    }));
+    rows.push(serde_json::json!({
+        "type":"message", "id":"user-220", "parentId":"compacted",
+        "message":{"role":"user", "content":"after", "timestamp":223},
     }));
     rows.push(serde_json::json!({
         "type":"message", "id":"accepted", "parentId":"compacted",
