@@ -53,6 +53,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "model_refresh",
             "resource_flag_suppression",
             "plugin_commands",
+            "plugin_events",
             "side_question_transcript",
             "transient_bash",
             "kernel_bash_activity",
