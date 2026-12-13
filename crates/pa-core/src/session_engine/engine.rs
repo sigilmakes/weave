@@ -314,6 +314,7 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         .stream_fn
         .ok_or_else(|| anyhow::anyhow!("a provider stream_fn is required"))?;
     // `model.info` facts, captured before the model moves into the loop.
+    let has_model_info = config.model_info.is_some();
     let model_info = match config.model_info.clone() {
         Some(full) => super::turn_boundary::ModelInfo {
             id: full.id,
@@ -566,7 +567,10 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
     }
 
     let prompt_model_selector = format!("{}/{}", model_info.provider, model_info.id);
-    let prompt_vision_capable = Some(model_info.input.contains(&pa_types::ai::ModelInput::Image));
+    // Without registry facts (model_info) the input modalities are unknown:
+    // making no claim is truthful, and the prompt dump uses the same rule.
+    let prompt_vision_capable =
+        has_model_info.then(|| model_info.input.contains(&pa_types::ai::ModelInput::Image));
     let model_prompts = crate::prompts::model_prompts::load_model_prompts(
         Some(&prompt_model_selector),
         &config.agent_dir,
