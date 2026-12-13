@@ -419,11 +419,12 @@ or mcpCatalogSources surfaces. Neither MCP discovery nor configuration activates
 a plugin or registers an inference provider. No remote row starts a process or
 creates a connection automatically.
 
-The bundled `mcp-services.bundled.json` snapshot still ships, but it is not
-authority to restore the retired service directory. Do not add a
-catalogs.mcpServices setting, fetch a service-directory URL, or create a
+The bundled MCP service snapshot no longer ships: the retired service directory
+has no packaged data, and this document is not authority to restore it. Do not
+add a catalogs.mcpServices setting, fetch a service-directory URL, or create a
 service-directory cache.
-A future service directory needs a separate product decision and migration.
+A future service directory needs a separate product decision, migration, and
+packaging.
 
 Current MCP evidence: `crates/pa-core/src/mcp/mod.rs:649-749` builds the
 configured roster and defines connected as credentials-present plus enabled,

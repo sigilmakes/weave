@@ -16,8 +16,8 @@ runtime (PI_PACKAGE_DIR override, else the directory of the executable):
   package.json           version manifest ({"version": <version>, piConfig})
   README.md
   LICENSE
-  models.bundled.json       bundled catalog assets (spec §3.2 layer 2),
-  mcp-services.bundled.json staged beside the executable
+  models.bundled.json    bundled model catalog (spec §3.2 layer 2),
+                         staged beside the executable
   prime-agent-runtime/   the kernel runtime sidecar (dev caches excluded)
   skills/                built-in skills
   docs/                  user-facing docs
@@ -28,10 +28,9 @@ native default splits the Cargo ELF into a separate shipped image and decoder;
 an explicit --binary requires its paired --decoder. The decoder stays outside
 the tarball and binaries.json. No network publishing happens here.
 
-`--catalog-assets <dir>` supplies the generated bundled catalog assets
-(scripts/release/bundle_catalog.py generates them); the packer hard-fails
-without VALIDATED assets (version gates + >= 42 transport tuples + >= 68
-services).
+`--catalog-assets <dir>` supplies the generated bundled model catalog
+(scripts/release/bundle_catalog.py generates it); the packer hard-fails
+without a VALIDATED asset (version gate + >= 42 transport tuples).
 """
 
 import argparse
@@ -51,7 +50,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # The bundled-catalog validation gate lives in scripts/release/ (the same
 # code the assemble_artifacts.py pipeline packs with).
 sys.path.insert(0, str(ROOT / "scripts" / "release"))
-from bundle_catalog import BUNDLED_CATALOG_FILES, validate_bundled_catalog_dir  # noqa: E402
+from bundle_catalog import BUNDLED_CATALOG_FILE, validate_bundled_catalog_dir  # noqa: E402
 # The shipped-content policy (runtime dev-only files, user-facing docs) lives
 # with the CI payload producer so the local dry-run and the published
 # tarball carry identical content; this packer imports it instead of
@@ -94,7 +93,6 @@ REQUIRED_FILES = (
     "README.md",
     "LICENSE",
     "models.bundled.json",
-    "mcp-services.bundled.json",
     "prime-agent-runtime/pyproject.toml",
     "prime-agent-runtime/uv.lock",
     "prime-agent-runtime/src/rlm/repl.py",
@@ -118,8 +116,7 @@ def parse_args(argv):
     parser.add_argument("--root", type=Path, default=ROOT,
                         help="package assets from this tree (default: the repo root)")
     parser.add_argument("--catalog-assets", type=Path, default=None,
-                        help="directory with models.bundled.json + "
-                             "mcp-services.bundled.json (see "
+                        help="directory with models.bundled.json (see "
                              "scripts/release/bundle_catalog.py)")
     args = parser.parse_args(argv)
     return args
@@ -222,10 +219,9 @@ def stage(root, binary, version, stage_dir, catalog_assets, binary_name):
     staged_binary = stage_dir / binary_name
     shutil.copy2(binary, staged_binary)
     staged_binary.chmod(0o755)
-    # The bundled catalog assets ride beside the executable (the runtime's
+    # The bundled model catalog rides beside the executable (the runtime's
     # <packageDir>/models.bundled.json resolution).
-    for name in BUNDLED_CATALOG_FILES:
-        shutil.copy2(catalog_assets / name, stage_dir / name)
+    shutil.copy2(catalog_assets / BUNDLED_CATALOG_FILE, stage_dir / BUNDLED_CATALOG_FILE)
     for name in TREE_ASSETS:
         if name == "prime-agent-runtime":
             copy_tree(root / name, stage_dir / name,

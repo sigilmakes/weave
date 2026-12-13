@@ -15,10 +15,9 @@ Usage:
         [--catalog-assets <dir>]
 
 `--catalog-assets` is the directory holding the generated bundled catalog
-assets (`models.bundled.json` + `mcp-services.bundled.json`); the packer
-hard-fails without VALIDATED assets (version gates + >= 42 transport tuples +
->= 68 services — see scripts/release/bundle_catalog.py, the catalog spec §3.2
-no-cold-start layer 2). CI generates them from the live catalog repo; offline
+asset (`models.bundled.json`); the packer hard-fails without a VALIDATED
+asset (version gate + >= 42 transport tuples — see
+scripts/release/bundle_catalog.py, the catalog spec §3.2 no-cold-start layer 2). CI generates them from the live catalog repo; offline
 builds use `bundle_catalog.py generate --fixture`.
 
 `--binary` defaults to `<repo>/target/<target>/release/<binary-name>` (cross
@@ -60,7 +59,7 @@ import tempfile
 from pathlib import Path
 
 # The bundled-catalog validation gate (same release-scripts directory).
-from bundle_catalog import BUNDLED_CATALOG_FILES, validate_bundled_catalog_dir
+from bundle_catalog import BUNDLED_CATALOG_FILE, validate_bundled_catalog_dir
 
 # Tarball-root payload order mirrors the TS `binaryAssets` list so the
 # installer lane can extract both distributions identically. The binary
@@ -74,11 +73,10 @@ STAGED_ENTRIES = [
     "skills",
     "LICENSE",
     "README.md",
-    # The bundled catalog assets (spec §3.2 layer 2): staged at the tarball
+    # The bundled model catalog (spec §3.2 layer 2): staged at the tarball
     # root beside the binary — the runtime resolves <packageDir>/<name> (the
-    # TS binaryAssets ship them the same way).
+    # TS binaryAssets ship it the same way).
     "models.bundled.json",
-    "mcp-services.bundled.json",
 ]
 
 
@@ -197,8 +195,7 @@ def parse_args() -> argparse.Namespace:
                         help="full commit SHA to stamp into the binary's "
                              "version manifest (continuous builds)")
     parser.add_argument("--catalog-assets", type=Path, default=None,
-                        help="directory with models.bundled.json + "
-                             "mcp-services.bundled.json (see "
+                        help="directory with models.bundled.json (see "
                              "scripts/release/bundle_catalog.py)")
     return parser.parse_args()
 
@@ -308,10 +305,9 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
     # exec bit the tar member filter re-pins below); on POSIX it makes the
     # staged binary executable for the `--version` probes.
     os.chmod(staging / binary_name, 0o755)
-    # The bundled catalog assets gate (spec §3.9): the release packer FAILS
-    # without validated assets — generate them first (network for CI, a local
-    # catalog checkout, or the offline --fixture snapshot) via
-    # scripts/release/bundle_catalog.py.
+    # The bundled model catalog gate (spec §3.9): the release packer FAILS
+    # without a validated asset — generate it first (the committed snapshot,
+    # or the offline --fixture snapshot) via scripts/release/bundle_catalog.py.
     if args.catalog_assets is None:
         fail(
             "missing bundled catalog assets: run "
@@ -320,8 +316,7 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
         )
     catalog_assets = Path(args.catalog_assets)
     catalog_facts = validate_bundled_catalog_dir(catalog_assets)
-    for name in BUNDLED_CATALOG_FILES:
-        shutil.copyfile(catalog_assets / name, staging / name)
+    shutil.copyfile(catalog_assets / BUNDLED_CATALOG_FILE, staging / BUNDLED_CATALOG_FILE)
     payload = [binary_name if entry == BINARY_PLACEHOLDER else entry
                for entry in STAGED_ENTRIES]
     manifest = {
