@@ -2469,6 +2469,7 @@ mod tests {
         assert!(!manager.branch_contains("sibling"));
 
         let session_id = manager.get_session_id().to_string();
+        let event_session_id = session_id.clone();
         let session = Arc::new(tokio::sync::Mutex::new(manager));
         let host = Arc::new(PluginHost::new(Arc::new(Noop), Vec::<String>::new()));
         host.reconcile(vec![PluginSource {
@@ -2479,10 +2480,31 @@ mod tests {
         .unwrap();
         let events = PluginEvents::new(Arc::clone(&session), Arc::clone(&host), session_id);
         events.hydrate().await;
-        events
+        let subscription = events
             .subscribe("evt", "src", PluginEventMode::React, Some(false))
             .await
             .unwrap();
+        let branch_ids = session.lock().await.branch_ids();
+        assert!(events.projects(
+            &json!({
+                "plugin": "evt",
+                "source": "src",
+                "consentId": subscription.consent_id,
+                "sessionId": event_session_id,
+                "branchId": fresh,
+            }),
+            &branch_ids,
+        ));
+        assert!(!events.projects(
+            &json!({
+                "plugin": "evt",
+                "source": "src",
+                "consentId": subscription.consent_id,
+                "sessionId": event_session_id,
+                "branchId": "sibling",
+            }),
+            &branch_ids,
+        ));
         let producer = Producer {
             plugin: "evt".into(),
             generation: host.snapshot().contributions[0].generation,
