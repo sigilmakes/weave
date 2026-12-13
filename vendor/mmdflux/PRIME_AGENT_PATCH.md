@@ -65,3 +65,9 @@ test; this vendor patch stands until a release carries it.
 - `tests/` comes from the upstream `mmdflux-v2.6.1` tag because the crates.io
   tarball excludes it while `src/internal_tests` compile it with
   `include_str!`; the published crate's test battery cannot compile without it.
+- `web/` (the upstream browser playground) is intentionally omitted from this
+  snapshot: it is not built, linked, or shipped here, and its build needs the
+  absent `crates/mmdflux-wasm` workspace member. `packages/` stays as the MMDS
+  TypeScript parity reference. Re-apply this omission when re-vendoring a newer
+  tag; the upstream workflows under `vendor/mmdflux/.github/` still mention
+  `web/` and are stale in this snapshot.
