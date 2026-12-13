@@ -289,6 +289,36 @@ async fn session_resume_fires_once_even_across_a_worker_restart() {
 
 #[tokio::test]
 #[pa_test_scratch::pa_test]
+async fn session_start_fires_once_and_not_on_a_restart() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = test_store(dir.path());
+    let core = test_core();
+    let engine: Arc<dyn SessionEngine> = Arc::new(UsageEngine {
+        percent: Mutex::new(10.0),
+    });
+    let hooks = make_hooks(&core, &store, Some(&engine));
+    let job = trigger(&store, "session:start", 1_700_000_000_000);
+
+    hooks.observe_session(false, 1_700_000_000_000);
+    let fired = drain(&core);
+    assert_eq!(fired.len(), 1);
+    assert!(fired[0].message.contains("Session started."));
+    let row = store
+        .list()
+        .into_iter()
+        .find(|candidate| candidate.id == job.id)
+        .unwrap();
+    assert_eq!(row.run_count, 1);
+
+    // A replacement worker on the same session is a resume, not a new start.
+    let restarted_core = test_core();
+    let restarted_hooks = make_hooks(&restarted_core, &store, Some(&engine));
+    restarted_hooks.observe_session(true, 1_700_000_002_000);
+    assert!(drain(&restarted_core).is_empty());
+}
+
+#[tokio::test]
+#[pa_test_scratch::pa_test]
 async fn idle_fires_once_per_interval_and_is_silent_while_attached() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = test_store(dir.path());
