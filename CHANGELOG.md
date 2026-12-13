@@ -3,6 +3,25 @@
 Release notes for Weave. Historical TypeScript release notes are
 recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.6.0] - 2026-12-13
+
+- Session-local plugin events are opt-in per source: an active plugin can publish attributed text, structured data, and opted-in media to its owning session. `observe` records the event without waking, `react` schedules one background wake, and `prompt` queues a visible wake in a busy session. `/events` grants modes and media access, lists per-source pacing and the last suppression reason, and can lower or revoke a grant. Subscriptions are branch-bound, handoffs are server-bound and short-lived, event rows are canonical while wakes are hidden custom rows, and bounds/backpressure apply to text, data, media, and queue delivery.
+- The daemon advertises the optional `plugin_events` capability. Older peers refuse the command before a socket write; the supervisor, worker, TUI, compatibility table, and command-breadth coverage know the capability.
+- RLM heartbeats accept interval (`every 30s`), one-shot (`in 20m`), and at-time (`at 2026-12-13 09:00`) schedules in addition to cron. Listings report local next-run time and missed runs; a downtime backlog fires once; interval rollover advances from the fire instant; one-shots complete after firing and do not refire after a restart.
+- RLM heartbeats can use `session:resume`, `idle:5m`, `context:75[:hysteresis]`, and `compaction:settled` triggers instead of a clock schedule. Triggers are local to the creating session, use the existing heartbeat prompt queue, and share a one-minute context/compaction delivery cooldown.
+- `/heartbeats` now shows the full prompt in a scrollable detail view, edits it in place, and reports the last run as `ran`, `failed`, or `never`. The additive `heartbeat_edit` daemon command writes the exact stored prompt; older daemons surface their unsupported-command error in the editor.
+- The `--no-skills`, `--no-prompt-templates`, and `--no-context-files` flags now reach the resource loader in the print, ACP, and daemon create paths. The daemon advertises `resource_flag_suppression`; a client that sets any of these flags refuses to create on an older daemon instead of silently loading resources. Unflagged clients keep the existing behavior.
+- Prompt inspection and refreshing are consistent with the selected model: `wv prompt --model` reports the resolved model's image-input fact or makes no claim when unresolved; `/model` and provider failover re-render the model-specific system prompt; and the missing-model messages point at the shipped `docs/configuration-as-data.md`. The mandatory prompt layers are tighter and are guarded against stale documented fields.
+- Repository cleanup removes retired GitHub-era automation, Homebrew packaging drafts, one-off review and measurement harnesses, the unused bundled MCP service snapshot, and the vendored mmdflux browser playground. The theme schema now sits beside the bundled themes.
+- Runtime and documentation wording uses Weave naming, and the docs cover manual process-tree resource sampling plus the accepted heartbeat schedule and trigger forms.
+- Test coverage expands for the shared agents-view harness, daemon roster passivation, heartbeat follow-up readiness, resource-flag propagation, and the plugin-event path. Test-only changes do not alter user-visible behavior.
+
+Known limits for this source release:
+
+- External `mpv` is not bundled. Weave's media readers decode local files; playback remains a separately installed player.
+- Older daemons without `plugin_events` or `resource_flag_suppression` refuse the affected command before a socket write or session create.
+- No binary archives, npm packages, catalog updates, installers, channel manifests, or R2 assets are published.
+
 ## [0.5.2] - 2026-12-12
 
 - Codex Responses tool results now carry audio as a flat `input_audio` part with an `audio_url` data URL, matching user audio and the official Codex function-call-output schema. 0.5.1 sent a nested `input_audio` object with `data` and `format`; Codex rejected the next request with `Missing required parameter: 'input[0].output[5].audio_url'`. WAV and MP3 families normalize to canonical `audio/wav` and `audio/mpeg` MIME types. Images, user audio, and non-Codex omission behavior are unchanged.
