@@ -85,7 +85,7 @@ fn write_selection(store: &mut SessionFile, selection: &ContextSelection) -> Res
 
 #[derive(Clone, Copy)]
 enum SdkEntryPlacement {
-    PreserveParent,
+    ExactParent,
     Leaf,
 }
 
@@ -108,7 +108,7 @@ impl CoreSessionEntryWriter {
             validate_source(&core, &self.source)?;
             let store = core.store.as_mut().context("session store unavailable")?;
             match placement {
-                SdkEntryPlacement::PreserveParent => store.persist_sdk_entry(entry)?,
+                SdkEntryPlacement::ExactParent => store.persist_sdk_entry(entry)?,
                 SdkEntryPlacement::Leaf => store.persist_sdk_leaf_entry(entry)?,
             }
             Ok(())
@@ -137,7 +137,7 @@ impl pa_core::session::manager::SessionEntryWriter for CoreSessionEntryWriter {
     }
 
     fn append(&self, entry: &mut pa_types::session::FileEntry) -> std::io::Result<()> {
-        self.write(entry, SdkEntryPlacement::PreserveParent)
+        self.write(entry, SdkEntryPlacement::ExactParent)
     }
 
     fn append_leaf(&self, entry: &mut pa_types::session::FileEntry) -> std::io::Result<()> {

@@ -174,7 +174,12 @@ policy remain separate from this generic callback host.
 
 Session persistence embeddings use `session::manager::SessionEntryWriter` through
 `SessionManager::set_entry_writer`. Each complete entry envelope goes to the
-embedding's durable log before the manager publishes it. Native engine event
-persistence runs before agent event delivery; metadata uses the same append path.
+embedding's durable log before the manager publishes it. `append` commits at the
+parent the row already names and never rewrites it, so an imported side row stays
+on its branch. `append_leaf` is for a row that must become the active leaf: a
+writer that owns the canonical leaf chooses the parent at commit time and adds
+the new row to the active ancestry. Writers that cannot identify the canonical
+leaf leave the default delegation to `append`. Native engine event persistence
+runs before agent event delivery; metadata uses the same append path.
 The engine has no session ownership, adoption, epoch, acknowledgement, or revision
 protocol. `session_engine::runtime::SessionRuntime` remains the kernel host runtime.

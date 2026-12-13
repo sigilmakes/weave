@@ -5,6 +5,15 @@ use crate::session_log::{Outcome, ReadCursor, SessionLog};
 use std::io;
 use std::time::Instant;
 
+/// How a durable append relates to the canonical active leaf.
+#[derive(Clone, Copy)]
+pub(super) enum EntryPlacement {
+    /// Keep the caller's explicit parent: an imported or retained row.
+    Preserve,
+    /// Let the writer choose the canonical leaf at commit time.
+    Advance,
+}
+
 pub(super) struct StandaloneLog {
     log: SessionLog,
     cursor: ReadCursor,
@@ -157,14 +166,62 @@ impl SessionManager {
             }
         }
         let mut changed = false;
+        let selection_changed = entries.iter().any(|entry| {
+            matches!(
+                entry,
+                FileEntry::Unknown { rest }
+                    if rest.get("type").and_then(serde_json::Value::as_str)
+                        == Some("branch_selection")
+            )
+        });
+        let mut parents: std::collections::HashMap<String, Option<String>> = self
+            .file_entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .id()
+                    .map(|id| (id.to_owned(), entry.parent_id().map(str::to_owned)))
+            })
+            .collect();
+        for entry in &entries {
+            if let Some(id) = entry.id() {
+                parents.insert(id.to_owned(), entry.parent_id().map(str::to_owned));
+            }
+        }
+        let is_ancestor = |ancestor: &str, leaf: &str| {
+            let mut current = Some(leaf.to_owned());
+            let mut seen = std::collections::HashSet::new();
+            while let Some(id) = current {
+                if id == ancestor {
+                    return true;
+                }
+                if !seen.insert(id.clone()) {
+                    break;
+                }
+                current = parents.get(&id).cloned().flatten();
+            }
+            false
+        };
+        let mut active_leaf = self.leaf_id.clone();
         for entry in entries {
             if matches!(entry, FileEntry::Header { .. })
                 || entry.id().is_some_and(|id| self.by_id.contains_key(id))
             {
                 continue;
             }
+            let id = entry.id().map(str::to_owned);
+            let (advance_leaf, backfilled_ancestor) = match (id.as_deref(), active_leaf.as_deref())
+            {
+                (Some(id), Some(leaf)) => (is_ancestor(leaf, id), is_ancestor(id, leaf)),
+                (Some(_), None) | (None, _) => (true, false),
+            };
             if let Some(window) = &mut self.window {
-                window.append_entry(entry.clone());
+                // A backfilled ancestor joins the active branch set; resetting
+                // the leaf below keeps it from becoming the active tip.
+                window.append_entry_with(entry.clone(), advance_leaf || backfilled_ancestor);
+            }
+            if advance_leaf {
+                active_leaf.clone_from(&id);
             }
             self.file_entries.push(entry);
             self.mark_rows_changed();
@@ -173,6 +230,14 @@ impl SessionManager {
         if changed {
             super::super::apply_child_usage_attributions(&mut self.file_entries);
             self.build_index();
+            if !selection_changed {
+                if let Some(leaf) = active_leaf.filter(|id| self.by_id.contains_key(id)) {
+                    if let Some(window) = &mut self.window {
+                        window.select_leaf(&leaf);
+                    }
+                    self.leaf_id = Some(leaf);
+                }
+            }
         }
         Ok(())
     }
@@ -384,23 +449,21 @@ impl SessionManager {
     pub(super) fn persist_entry(
         &mut self,
         entry: &mut FileEntry,
-        leaf_append: bool,
+        placement: EntryPlacement,
     ) -> io::Result<()> {
         self.require_format(entry)?;
         let store = self.media_store();
         let session_id = self.session_id.clone();
         if let Some(writer) = &self.entry_writer {
             let Some(mut disk) = Self::disk_form(store.as_ref(), &session_id, entry)? else {
-                return if leaf_append {
-                    writer.append_leaf(entry)
-                } else {
-                    writer.append(entry)
+                return match placement {
+                    EntryPlacement::Advance => writer.append_leaf(entry),
+                    EntryPlacement::Preserve => writer.append(entry),
                 };
             };
-            if leaf_append {
-                writer.append_leaf(&mut disk)?;
-            } else {
-                writer.append(&mut disk)?;
+            match placement {
+                EntryPlacement::Advance => writer.append_leaf(&mut disk)?,
+                EntryPlacement::Preserve => writer.append(&mut disk)?,
             }
             adopt_envelope(entry, &disk)?;
             return Ok(());

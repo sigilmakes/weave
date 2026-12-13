@@ -9,7 +9,7 @@ use crate::session_transport::LogWire;
 
 #[derive(Clone, Copy)]
 enum CommitParent {
-    Preserve,
+    Exact,
     Leaf,
 }
 
@@ -96,13 +96,13 @@ impl SessionFile {
     /// The SDK mirror receives the exact committed envelope, not a usage-folded
     /// serving row or a newly minted replacement for an unresolved retry.
     ///
-    /// The caller has already placed the row at an explicit parent, so the
-    /// parent is preserved except for the existing same-leaf race retry.
+    /// The caller has already placed the row at an explicit parent, so that
+    /// parent is committed exactly. Only a leaf append may choose a parent.
     pub(crate) fn persist_sdk_entry(
         &mut self,
         entry: &mut pa_types::session::FileEntry,
     ) -> Result<()> {
-        self.persist_sdk_entry_with(entry, CommitParent::Preserve)
+        self.persist_sdk_entry_with(entry, CommitParent::Exact)
     }
 
     /// Append an SDK mirror row that must become the active leaf. The canonical
@@ -136,8 +136,8 @@ impl SessionFile {
         let entry = self
             .pending_log_entry(&entry.type_, &entry.fields)
             .unwrap_or(entry);
-        let old_leaf = self.leaf_id.clone();
         self.observe_log_tail()?;
+        let selected = self.leaf_id.clone();
         let id = entry.id.clone();
         if self.by_id.contains_key(&id) {
             let row = self
@@ -150,14 +150,14 @@ impl SessionFile {
         let mut entry = entry;
         match parent {
             CommitParent::Leaf => entry.parent_id.clone_from(&self.leaf_id),
-            CommitParent::Preserve if entry.parent_id == old_leaf => {
-                entry.parent_id.clone_from(&self.leaf_id);
-            }
-            CommitParent::Preserve => {}
+            CommitParent::Exact => {}
         }
         let row = serde_json::to_value(&entry).context("encode the session row")?;
         self.flush_log_tail_from(0, std::slice::from_ref(&row))?;
         self.observe_log_tail()?;
+        if matches!(parent, CommitParent::Exact) {
+            self.leaf_id = selected;
+        }
         Ok(entry)
     }
 

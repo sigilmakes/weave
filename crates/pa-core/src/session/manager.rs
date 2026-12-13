@@ -49,7 +49,9 @@ pub use git::capture_git_context;
 /// Implementations preserve the complete entry envelope and return only after
 /// the row is durable. They must not call back into the session manager.
 pub trait SessionEntryWriter: Send + Sync {
-    /// Commit the entry and update its envelope to the stored identity.
+    /// Commit the entry at the parent it already names and update its envelope
+    /// to the stored identity. This is an explicit placement: a concurrent
+    /// append must not rewrite the parent.
     ///
     /// # Errors
     /// Returns append contention, validation, or durability errors.

@@ -660,6 +660,7 @@ mod tests {
     use std::io;
     use std::path::Path;
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -772,8 +773,8 @@ mod tests {
     /// Burst rows are built against the leaf each writer observed, then a
     /// foreign wake append advances the canonical leaf before they commit. Every
     /// leaf append must join the canonical leaf at commit time, so accepted
-    /// events and the hidden wake form one ancestry in provider order. A row
-    /// with an explicit branch parent must keep it without moving the leaf.
+    /// events and the hidden wake form one ancestry in provider order. An
+    /// explicit branch row keeps its parent and leaves the selected leaf alone.
     #[pa_test_scratch::pa_test]
     #[test]
     fn burst_rows_join_the_canonical_leaf_after_a_foreign_wake() {
@@ -833,7 +834,7 @@ mod tests {
             .persist_sdk_entry(&mut branch)
             .expect("explicit branch row commits");
         assert_eq!(branch.parent_id(), Some(root.as_str()));
-        assert_eq!(store.leaf_id(), Some("branch-1"));
+        assert_eq!(store.leaf_id(), Some("user-1"));
 
         let reopened = SessionFile::open(&path).expect("reopen");
         let parent = |id: &str| reopened.entry(id).expect("row durable").parent_id.clone();
@@ -843,6 +844,386 @@ mod tests {
         assert_eq!(parent("branch-1"), Some(root));
         let wake_entry = reopened.entry(&wake).expect("hidden wake durable");
         assert_eq!(wake_entry.fields.get("display"), Some(&json!(false)));
+    }
+
+    struct WakeWriter {
+        store: Arc<Mutex<SessionFile>>,
+        inject_wake: std::sync::atomic::AtomicBool,
+        wake: Mutex<Option<String>>,
+    }
+    impl pa_core::session::manager::SessionEntryWriter for WakeWriter {
+        fn read_tail(
+            &self,
+            cursor: &mut pa_core::session_log::ReadCursor,
+        ) -> io::Result<Vec<pa_types::session::FileEntry>> {
+            self.store
+                .lock()
+                .unwrap()
+                .read_sdk_tail(cursor)
+                .map_err(io::Error::other)
+        }
+
+        fn append(&self, entry: &mut pa_types::session::FileEntry) -> io::Result<()> {
+            self.inject_wake_if_requested()?;
+            self.store
+                .lock()
+                .unwrap()
+                .persist_sdk_entry(entry)
+                .map_err(io::Error::other)
+        }
+
+        fn append_leaf(&self, entry: &mut pa_types::session::FileEntry) -> io::Result<()> {
+            self.inject_wake_if_requested()?;
+            self.store
+                .lock()
+                .unwrap()
+                .persist_sdk_leaf_entry(entry)
+                .map_err(io::Error::other)
+        }
+    }
+    impl WakeWriter {
+        fn inject_wake_if_requested(&self) -> io::Result<()> {
+            if !self.inject_wake.swap(false, Ordering::SeqCst) {
+                return Ok(());
+            }
+            let wake = self
+                .store
+                .lock()
+                .unwrap()
+                .persist_entry(
+                    "custom_message",
+                    json!({
+                        "customType": "plugin_event_wake",
+                        "content": "wake",
+                        "display": false,
+                    }),
+                )
+                .map_err(io::Error::other)?;
+            *self.wake.lock().unwrap() = Some(wake);
+            Ok(())
+        }
+    }
+
+    fn wake_writer_manager(
+        tag: &str,
+    ) -> (
+        pa_core::session::manager::SessionManager,
+        Arc<WakeWriter>,
+        Arc<Mutex<SessionFile>>,
+        std::path::PathBuf,
+    ) {
+        let dir = temp_dir(tag);
+        let session_path = dir.join(format!("{tag}.jsonl"));
+        let (mut store, path) = fresh_log_session_with(&dir, tag, LogWire::fresh(&session_path));
+        store.observe_log_tail().expect("observe fresh header");
+        let cursor = store.sdk_read_cursor();
+        let header = store.header.clone();
+        let store = Arc::new(Mutex::new(store));
+        let mut manager =
+            pa_core::session::manager::SessionManager::in_memory_from_header(&dir, &dir, header)
+                .expect("mirror manager");
+        manager.set_committed_cursor(cursor);
+        let writer = Arc::new(WakeWriter {
+            store: Arc::clone(&store),
+            inject_wake: std::sync::atomic::AtomicBool::new(false),
+            wake: Mutex::new(None),
+        });
+        manager.set_entry_writer(writer.clone());
+        (manager, writer, store, path)
+    }
+
+    /// A manager can commit an advancing row after a foreign wake moved the
+    /// canonical leaf. The writer reparents that row to the wake, but the
+    /// manager does not yet know the wake. A later refresh reads the older wake;
+    /// it must add the wake without moving the active leaf back and dropping the
+    /// accepted row from the next request.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn refresh_keeps_an_appended_row_as_the_active_leaf_when_an_older_wake_arrives() {
+        let (mut manager, writer, store, path) = wake_writer_manager("refresh-ancestor-wake");
+
+        let root = manager
+            .append_custom_entry("root", None)
+            .expect("root row commits");
+        writer.inject_wake.store(true, Ordering::SeqCst);
+        let event = manager
+            .append_custom_entry("event", Some(json!({"source": "burst"})))
+            .expect("advancing event commits");
+        let wake = writer
+            .wake
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("writer committed the wake");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .entry(&wake)
+                .expect("wake row")
+                .parent_id
+                .as_deref(),
+            Some(root.as_str())
+        );
+        assert_eq!(
+            manager
+                .get_entry_by_id(&event)
+                .expect("event row")
+                .parent_id(),
+            Some(wake.as_str())
+        );
+        assert_eq!(store.lock().unwrap().leaf_id(), Some(event.as_str()));
+        assert_eq!(manager.get_leaf_id(), Some(event.as_str()));
+
+        manager
+            .refresh_committed_entries()
+            .expect("refresh reads the older wake");
+        assert_eq!(store.lock().unwrap().leaf_id(), Some(event.as_str()));
+        assert_eq!(
+            manager.get_leaf_id(),
+            Some(event.as_str()),
+            "the accepted event stays the active leaf"
+        );
+        assert!(manager.get_entry_by_id(&wake).is_some(), "wake is indexed");
+        assert_eq!(
+            manager
+                .retained_entries()
+                .iter()
+                .filter(|entry| entry.id() == Some(event.as_str()))
+                .count(),
+            1,
+            "the accepted event is retained exactly once"
+        );
+
+        let mut branch: pa_types::session::FileEntry = serde_json::from_value(json!({
+            "type": "custom",
+            "id": "branch",
+            "parentId": root,
+            "timestamp": "2026-12-13T00:00:09Z",
+            "customType": "branch-note"
+        }))
+        .expect("branch row");
+        store
+            .lock()
+            .unwrap()
+            .persist_sdk_entry(&mut branch)
+            .expect("an exact sibling commits");
+        assert_eq!(branch.parent_id(), Some(root.as_str()));
+        assert_eq!(
+            store.lock().unwrap().leaf_id(),
+            Some(event.as_str()),
+            "an exact sibling does not become the canonical leaf"
+        );
+        manager
+            .refresh_committed_entries()
+            .expect("refresh reads the sibling");
+        assert_eq!(
+            manager.get_leaf_id(),
+            Some(event.as_str()),
+            "an unrelated older branch does not become the active leaf"
+        );
+        assert!(manager.get_entry_by_id("branch").is_some());
+
+        let after = manager
+            .append_custom_entry("after", None)
+            .expect("next advancing row commits");
+        assert_eq!(
+            manager
+                .get_entry_by_id(&after)
+                .expect("after row")
+                .parent_id(),
+            Some(event.as_str()),
+            "the next row descends from the accepted event"
+        );
+        assert_eq!(store.lock().unwrap().leaf_id(), Some(after.as_str()));
+        assert_eq!(manager.get_leaf_id(), Some(after.as_str()));
+        drop(store);
+
+        let reopened = SessionFile::open(&path).expect("reopen");
+        assert_eq!(
+            reopened
+                .entry(&event)
+                .expect("event durable")
+                .parent_id
+                .as_deref(),
+            Some(wake.as_str())
+        );
+        assert_eq!(
+            reopened
+                .entry(&after)
+                .expect("after durable")
+                .parent_id
+                .as_deref(),
+            Some(event.as_str())
+        );
+    }
+
+    /// The same older-wake backfill through a restored window: the wake joins
+    /// the retained ancestry without taking the active leaf, so the event is in
+    /// the next request, and a sidecar reopen keeps that selection.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn windowed_refresh_keeps_the_event_on_the_active_path_after_a_wake_backfill() {
+        let tag = "window-refresh-ancestor-wake";
+        let dir = temp_dir(tag);
+        let session_path = dir.join(format!("{tag}.jsonl"));
+        let (mut store, path) = fresh_log_session_with(&dir, tag, LogWire::fresh(&session_path));
+        let root = store
+            .persist_entry(
+                "message",
+                json!({"message": {"role": "user", "content": "root"}}),
+            )
+            .expect("root row");
+        let compact = store
+            .persist_entry(
+                "compaction",
+                json!({
+                    "summary": "summary",
+                    "firstKeptEntryId": root,
+                    "tokensBefore": 1
+                }),
+            )
+            .expect("compaction row");
+        let leaf = store
+            .persist_entry(
+                "message",
+                json!({"message": {"role": "user", "content": "leaf", "timestamp": 0}}),
+            )
+            .expect("leaf row");
+        store.observe_log_tail().expect("observe log");
+        let window = pa_core::session::window::WindowedSessionStore::open(&path)
+            .expect("open window")
+            .expect("window");
+        assert_eq!(window.leaf_id(), leaf, "fixture leaf follows the summary");
+        let _ = compact;
+        let cursor = store.sdk_read_cursor();
+        let store = Arc::new(Mutex::new(store));
+        let mut manager = pa_core::session::manager::SessionManager::in_memory(&dir);
+        manager.adopt_window(window);
+        manager.set_committed_cursor(cursor);
+        let writer = Arc::new(WakeWriter {
+            store: Arc::clone(&store),
+            inject_wake: std::sync::atomic::AtomicBool::new(false),
+            wake: Mutex::new(None),
+        });
+        manager.set_entry_writer(writer.clone());
+        writer.inject_wake.store(true, Ordering::SeqCst);
+        let event = manager
+            .append_message(pa_types::session::AgentMessage::User(
+                pa_types::ai::UserMessage {
+                    content: pa_types::ai::UserContent::Text("window-event".into()),
+                    timestamp: 0,
+                    rest: pa_types::JsonMap::new(),
+                },
+            ))
+            .expect("event commits");
+        let wake = writer
+            .wake
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("writer committed the wake");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .entry(&event)
+                .expect("event row")
+                .parent_id
+                .as_deref(),
+            Some(wake.as_str())
+        );
+        assert_eq!(manager.get_leaf_id(), Some(event.as_str()));
+
+        manager
+            .refresh_committed_entries()
+            .expect("refresh reads the older wake");
+        assert_eq!(
+            manager.get_leaf_id(),
+            Some(event.as_str()),
+            "the event stays the active leaf after the backfill"
+        );
+        let active = format!("{:?}", manager.active_context().messages);
+        assert!(
+            active.contains("window-event"),
+            "the event reaches the active context"
+        );
+        let ids = manager.branch_ids();
+        assert!(ids.contains(&event), "the event is on the active branch");
+        assert!(
+            ids.contains(&wake),
+            "the backfilled wake joins the active branch"
+        );
+        assert!(store.lock().unwrap().entry(&wake).is_some());
+
+        let reopened = pa_core::session::window::WindowedSessionStore::open(&path)
+            .expect("reopen window")
+            .expect("window");
+        assert_eq!(reopened.leaf_id(), event, "reopen selects the event leaf");
+        let restored = format!("{:?}", reopened.context().messages);
+        assert!(
+            restored.contains("window-event"),
+            "the restored window keeps the event"
+        );
+        assert_eq!(
+            restored.matches("window-event").count(),
+            1,
+            "the event is projected once"
+        );
+        drop(store);
+    }
+
+    /// An explicit placement is a branch row: a wake may advance the canonical
+    /// leaf just before it commits, but the placed row keeps the parent the
+    /// caller chose and the selected leaf does not move onto it.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn explicit_placement_keeps_its_parent_and_selected_leaf() {
+        let (mut manager, writer, store, _path) = wake_writer_manager("explicit-placement");
+        let root = manager
+            .append_custom_entry("root", None)
+            .expect("root row commits");
+        writer.inject_wake.store(true, Ordering::SeqCst);
+        let placed = manager
+            .append_placed_message(
+                pa_types::session::AgentMessage::User(pa_types::ai::UserMessage {
+                    content: pa_types::ai::UserContent::Text("placed".into()),
+                    timestamp: 0,
+                    rest: pa_types::JsonMap::new(),
+                }),
+                Some(&root),
+            )
+            .expect("explicit placement commits");
+        let wake = writer
+            .wake
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("writer committed the wake");
+        assert_eq!(
+            manager
+                .get_entry_by_id(&placed)
+                .expect("placed row")
+                .parent_id(),
+            Some(root.as_str()),
+            "the wake does not replace the explicit parent"
+        );
+        assert_eq!(manager.get_leaf_id(), Some(root.as_str()));
+        assert_eq!(
+            store.lock().unwrap().leaf_id(),
+            Some(wake.as_str()),
+            "exact placement does not move the canonical selection onto itself"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .entry(&wake)
+                .expect("wake row")
+                .parent_id
+                .as_deref(),
+            Some(root.as_str())
+        );
     }
 
     /// A [`pa_core::session_log::Disk`] wrapper that fails exactly one fsync —

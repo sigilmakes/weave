@@ -1,6 +1,7 @@
 //! The append family: messages, retained variants, changes, compactions,
 //! customs, attributions, session info/state - and the leaf/label mutators.
 
+use super::persist::EntryPlacement;
 use super::{
     format_iso_now, generate_id, AgentMessage, ChildUsageOrigin, EntryBase, FileEntry,
     SessionManager, SessionState, SessionStateStatus,
@@ -20,7 +21,12 @@ impl SessionManager {
         advance_leaf: bool,
     ) -> std::io::Result<String> {
         let mut entry = entry;
-        self.persist_entry(&mut entry, advance_leaf)?;
+        let placement = if advance_leaf {
+            EntryPlacement::Advance
+        } else {
+            EntryPlacement::Preserve
+        };
+        self.persist_entry(&mut entry, placement)?;
         if let Some(id) = entry.id().filter(|id| self.by_id.contains_key(*id)) {
             return Ok(id.to_owned());
         }

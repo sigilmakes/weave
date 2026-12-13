@@ -963,6 +963,14 @@ impl WindowedSessionStore {
         &self.leaf_id
     }
 
+    /// Restore the selected leaf without changing the branch set. Used when a
+    /// backfilled ancestor has just joined the active branch: the ancestor is
+    /// membership, not the active tip.
+    pub(super) fn select_leaf(&mut self, leaf: &str) {
+        leaf.clone_into(&mut self.snapshot.leaf);
+        leaf.clone_into(&mut self.leaf_id);
+    }
+
     /// Every id on the active branch, including rows older than the retained
     /// suffix. Captured by the same backward walk that builds the window.
     #[must_use]
