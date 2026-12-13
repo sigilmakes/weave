@@ -605,6 +605,7 @@ fn disconnect_mid_write_releases_the_held_input_pause() {
         &json!({ "type": "prompt", "activeSessionId": session_id, "message": "go" }),
     );
     let _ = a.read_response("p-1");
+    wait_for_running_turn(&mut a, &session_id);
     a.send_command(
         "p-2",
         &json!({ "type": "prompt_and_wait", "activeSessionId": session_id, "message": "queued behind", "admissionId": "adm-1" }),
@@ -723,6 +724,33 @@ fn wave_b9_session_navigation_wire_shapes() {
     assert_eq!(response["success"], false, "{response}");
 }
 
+/// Wait until the admitted turn is observably running.
+///
+/// A prompt accepted while the session is idle takes the steering lane as the
+/// next run, and the worker's `busy` flips only when the turn runner picks it
+/// up. A second prompt that arrives before that pickup sees an idle session
+/// and takes the steering lane too, so it never appears as a follow-up. The
+/// window is the runner's own scheduling gap; waiting on the wire state keeps
+/// the queue assertion below about a prompt that really is behind a turn.
+fn wait_for_running_turn(client: &mut Client, session_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        client.send_command(
+            "turn-running",
+            &json!({ "type": "get_state", "activeSessionId": session_id }),
+        );
+        let response = client.read_response("turn-running");
+        assert_eq!(response["success"], true, "{response}");
+        if response["data"]["isStreaming"] == json!(true) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the admitted turn never started: {response}"
+        );
+    }
+}
+
 fn wait_for_queued_prompt(
     client: &mut Client,
     session_id: &str,
@@ -819,6 +847,7 @@ fn wave_b9_prompt_admission_wire_shapes() {
         &json!({ "type": "prompt", "activeSessionId": session_id, "message": "go" }),
     );
     let _ = client.read_response("p-1");
+    wait_for_running_turn(&mut client, &session_id);
     // `prompt_and_wait` keeps its admission open for the whole turn (the route deletes
     // it when the turn settles), so the queued admitted prompt is in its cancel window.
     client.send_command(
