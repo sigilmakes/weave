@@ -207,7 +207,7 @@ impl SessionUi {
                 DaemonCommand::PluginEvents {
                     id: None,
                     active_session_id: self.active_session_id.clone(),
-                    op: if off { "unsubscribe" } else { "subscribe" }.into(),
+                    op: if off { "unsubscribe" } else { "set_mode" }.into(),
                     handoff: None,
                     source: Some(source.clone()),
                     plugin: Some(plugin.clone()),

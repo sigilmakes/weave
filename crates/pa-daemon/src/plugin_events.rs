@@ -93,7 +93,11 @@ impl Worker {
                         None,
                     );
                 };
-                match engine.plugin_event_set_mode(plugin, source, mode).await {
+                let allow_media = payload.get("allowMedia").and_then(Value::as_bool);
+                match engine
+                    .plugin_event_set_mode(plugin, source, mode, allow_media)
+                    .await
+                {
                     Ok(subscription) => response_success(
                         None,
                         COMMAND,

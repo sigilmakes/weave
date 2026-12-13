@@ -115,6 +115,7 @@ impl AgentSessionEngine {
         plugin: &str,
         source: &str,
         mode: &str,
+        allow_media: Option<bool>,
     ) -> anyhow::Result<pa_core::session_engine::plugin_events::PluginEventSubscription> {
         let events = self
             .plugin_events_handle()
@@ -122,7 +123,7 @@ impl AgentSessionEngine {
             .ok_or_else(|| anyhow::anyhow!("This session has no plugin event service"))?;
         let mode = pa_core::session_engine::plugin_events::PluginEventMode::parse(mode)
             .ok_or_else(|| anyhow::anyhow!("unknown event delivery mode"))?;
-        events.set_mode(plugin, source, mode).await
+        events.set_mode(plugin, source, mode, allow_media).await
     }
 
     pub async fn plugin_event_publish(

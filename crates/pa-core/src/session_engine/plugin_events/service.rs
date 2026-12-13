@@ -521,6 +521,33 @@ impl PluginEvents {
             .cloned()
     }
 
+    /// Keep live tokens on the current root-to-leaf path in sync with an
+    /// operator grant change. Sibling-branch tokens are left untouched, and
+    /// only the host `/events` path calls this, never a plugin export.
+    async fn sync_live_handoffs(&self, subscription: &PluginEventSubscription) {
+        let branch_ids = self.branch_ids().await;
+        let mut handoffs = self
+            .inner
+            .handoffs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for handoff in handoffs.values_mut() {
+            if handoff.plugin == subscription.plugin
+                && handoff.source == subscription.source
+                && handoff.session_id == self.inner.session_id
+                && handoff
+                    .branch_id
+                    .as_deref()
+                    .is_none_or(|branch| branch_ids.contains(branch))
+            {
+                handoff.mode = subscription.mode;
+                handoff.allow_media = subscription.allow_media;
+                handoff.consent_id.clone_from(&subscription.consent_id);
+                handoff.branch_id.clone_from(&subscription.branch_id);
+            }
+        }
+    }
+
     /// Operator surface: subscribe one declared source. Media consent on a
     /// fresh or disabled row defaults to off; an enabled mode-only change
     /// preserves it.
@@ -607,6 +634,7 @@ impl PluginEvents {
         plugin: &str,
         source: &str,
         mode: PluginEventMode,
+        allow_media: Option<bool>,
     ) -> anyhow::Result<PluginEventSubscription> {
         if self
             .subscription(plugin, source)
@@ -614,7 +642,9 @@ impl PluginEvents {
         {
             anyhow::bail!("no active subscription for {plugin}/{source}");
         }
-        self.subscribe(plugin, source, mode, None).await
+        let subscription = self.subscribe(plugin, source, mode, allow_media).await?;
+        self.sync_live_handoffs(&subscription).await;
+        Ok(subscription)
     }
 
     /// Disable one subscription and clear its media consent.
@@ -695,27 +725,6 @@ impl PluginEvents {
                 (subscription.plugin.clone(), subscription.source.clone()),
                 subscription.clone(),
             );
-        // /events is a host-owned grant update: every live handoff for this
-        // source follows the new mode/media on the same branch, so an active
-        // watch changes without a restart. An external producer can never make
-        // this change; it only holds the token.
-        {
-            let mut handoffs = self
-                .inner
-                .handoffs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for handoff in handoffs.values_mut() {
-                if handoff.plugin == subscription.plugin
-                    && handoff.source == subscription.source
-                    && handoff.session_id == self.inner.session_id
-                {
-                    handoff.mode = subscription.mode;
-                    handoff.allow_media = subscription.allow_media;
-                    handoff.consent_id.clone_from(&subscription.consent_id);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1967,7 +1976,8 @@ mod tests {
         let host = Arc::new(PluginHost::new(Arc::new(Noop), Vec::<String>::new()));
         host.reconcile(vec![PluginSource {
             name: "evt".into(),
-            source: r#"return { events = { { name = "src", description = "t" } } }"#.into(),
+            source: r#"return { events = { { name = "src", description = "t", media = true } } }"#
+                .into(),
             config: Value::Null,
         }])
         .unwrap();
@@ -2020,9 +2030,10 @@ mod tests {
         ));
 
         events
-            .set_mode("evt", "src", PluginEventMode::Prompt)
+            .set_mode("evt", "src", PluginEventMode::Prompt, Some(true))
             .await
             .unwrap();
+        assert!(events.subscription("evt", "src").unwrap().allow_media);
         {
             let mut state = events.inner.state.lock().unwrap();
             state.last_wake_ms = None;
