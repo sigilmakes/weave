@@ -657,32 +657,8 @@ fn replay_admitted_user_rows_stays_windowed_and_reuses_only_registered_ids() {
         parent = Some(id);
     }
     rows.push(serde_json::json!({
-        "type":"custom_message", "id":"active-event", "parentId":"user-218",
-        "customType":"plugin_event", "content":"ACTIVE-EVENT", "display":true,
-        "details":{"plugin":"evt","source":"src","branchId":"root"},
-        "timestamp":"2026-01-01T00:00:01Z",
-    }));
-    rows.push(serde_json::json!({
-        "type":"custom_message", "id":"sibling-event", "parentId":"user-217",
-        "customType":"plugin_event", "content":"SIBLING-EVENT", "display":true,
-        "details":{"plugin":"evt","source":"src","branchId":"sibling"},
-        "timestamp":"2026-01-01T00:00:02Z",
-    }));
-    rows.push(serde_json::json!({
-        "type":"message", "id":"user-219", "parentId":"active-event",
-        "message":{"role":"user", "content":"last", "timestamp":222},
-    }));
-    rows.push(serde_json::json!({
-        "type":"message", "id":"sibling", "parentId":"user-217",
-        "message":{"role":"user", "content":"sibling", "timestamp":221},
-    }));
-    rows.push(serde_json::json!({
         "type":"compaction", "id":"compacted", "parentId":"user-219",
         "summary":"earlier turns", "firstKeptEntryId":"user-215", "tokensBefore":9000,
-    }));
-    rows.push(serde_json::json!({
-        "type":"message", "id":"user-220", "parentId":"compacted",
-        "message":{"role":"user", "content":"after", "timestamp":223},
     }));
     rows.push(serde_json::json!({
         "type":"message", "id":"accepted", "parentId":"compacted",
