@@ -616,7 +616,7 @@ fn a_trigger_hook_lists_its_trigger_form() {
     let mut picker = HeartbeatsPicker::new(catalog, None, None, 24);
     let frame = picker.render(&theme(), 80, &kb());
     let text = frame_text(&frame).join("\n");
-    assert!(text.contains("context:75"), "{text}");
+    assert!(text.contains("context:75 (disarmed)"), "{text}");
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 80, &kb());
     let text = frame_text(&frame).join("\n");
