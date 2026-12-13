@@ -203,7 +203,7 @@ fn read_supports_keyboard_enhancement_flags() -> io::Result<bool> {
 pub(crate) fn read_supports_keyboard_enhancement_raw() -> io::Result<bool> {
     use crate::event::{
         filter::{KeyboardEnhancementFlagsFilter, PrimaryDeviceAttributesFilter},
-        poll_internal, read_internal, InternalEvent,
+        read_internal, InternalEvent,
     };
     use std::io::Write;
     use std::time::{Duration, Instant};
@@ -249,7 +249,14 @@ pub(crate) fn read_supports_keyboard_enhancement_raw() -> io::Result<bool> {
                 "The keyboard enhancement status could not be read within a normal duration",
             ));
         }
-        match poll_internal(Some(leftover.min(slice)), &KeyboardEnhancementFlagsFilter) {
+        // Wait the window for the reader lock, but hold it only one slice:
+        // a lock-wait bounded to the slice loses to the app reader's own
+        // steady polls under load and the probe never reads the queued reply.
+        match crate::event::poll_internal_with_lock_wait(
+            leftover,
+            leftover.min(slice),
+            &KeyboardEnhancementFlagsFilter,
+        ) {
             Ok(true) => {
                 match read_internal(&KeyboardEnhancementFlagsFilter) {
                     Ok(InternalEvent::KeyboardEnhancementFlags(_current_flags)) => {
