@@ -55,7 +55,9 @@ commands. Hooks, providers, and context-strategy callbacks cannot issue grants.
 A mode-only subscription change preserves the current media consent; `/events
 off` then a fresh subscription, or a plugin `events.subscribe({media = false})`,
 drops it. An active handoff follows the live subscription for both mode and
-media; `/events` updates it in place, while the producer cannot alter it.
+media; the host `/events` path updates existing tokens in place, while a plugin
+`events.subscribe` only changes future grants and cannot raise an existing
+token by itself.
 
 ## Local helper handoff
 
