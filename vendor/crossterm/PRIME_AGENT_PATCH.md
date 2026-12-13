@@ -1,6 +1,6 @@
 # Crossterm 0.28.1 keyboard-probe timeout patch
 
-Pinned source of crates.io `crossterm` 0.28.1 (MIT). The only upstream source change is `src/terminal/sys/unix.rs`: the kitty/DA1 support query's answer window. See benchmark diagnostic record `1c5af0f` (`kitty-ab-diagnostic-20260925`): unanswered kitty queries starved app key reads for two seconds, and the same fix class continues here.
+Pinned source of crates.io `crossterm` 0.28.1 (MIT). The upstream source changes are `src/terminal/sys/unix.rs` (the kitty/DA1 support query's answer window and its slice shape) and `src/event.rs` (the lock-wait slice poll described at the end). See benchmark diagnostic record `1c5af0f` (`kitty-ab-diagnostic-20260925`): unanswered kitty queries starved app key reads for two seconds, and the same fix class continues here.
 
 The window bound is 250ms (instead of upstream's 2000ms), held in 10ms poll slices instead of one blocking hold: each slice parks the process-global event-reader lock for at most a slice, so the app reader interleaves and delivers input typed during the probe at its own cadence, while the probe still reads its reply through the same shared queue (a reply read on the app side is found by the probe's next slice; the parked-reply and skipped-event queues are the same shared state under the same lock). A slice timeout yields to the app reader and re-polls until the 250ms deadline — the settle time, the answer contract, the response filtering, and the queued user keys are unchanged; only the lock-hold shape changes. A poll error retries inside the same window and settles at the deadline (upstream retried without a bound, parking the lock 250ms at a time on a broken tty). Answering terminals still resolve immediately (a DA1 reply alone settles no-kitty early — the flags filter matches the primary-device-attributes reply too); a silent PTY settles at 250ms. Responses after the deadline remain filtered, but do not enable kitty on this first surface. Prefer upstreaming a configurable bounded-query API (ideally with lock-free slices) to crossterm before removing this vendor patch.
 
@@ -61,3 +61,21 @@ the enhancement for the RTT>50ms class (the product's primary remote-SSH
 deployment shape) while buying only the silent class's raced-transition
 stall, which no user rides. The timed contract is locked by
 `crates/pa-cli/tests/kitty_verdict_time_e2e.rs`.
+
+# The probe's lock wait (2026-12-12, kitty-probe-lock-wait)
+
+Each 10ms probe slice used `poll_internal(Some(10ms))`, which acquires the
+shared reader with `try_lock_internal_event_reader_for(10ms)` and returns
+`Ok(false)` without polling when it loses. The app reader's own 10ms polls
+while the probe is in flight could barge ahead on every slice. Measured on a
+loaded host: the probe performed zero queue scans in the 264ms the check ran,
+while the app reader queued the flags and DA1 replies 15 times, and the 250ms
+window expired — a kitty terminal settled legacy with its reply already in
+the queue.
+
+`event::poll_internal_with_lock_wait(lock_wait, hold, filter)` waits up to
+`lock_wait` for the reader lock, then polls for at most `hold` minus the wait
+already spent, so the probe keeps its one-slice hold, the app reader still
+interleaves for early typing, and the slice never runs past the window it was
+given. Only the probe calls it; every other caller keeps `poll_internal` and
+its non-blocking lock semantics.
