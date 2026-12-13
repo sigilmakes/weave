@@ -850,8 +850,14 @@ impl Worker {
             Some(token) => self.register_session_attach(token, &client_id),
             None => true,
         };
-        if retained && !core.attached_client_ids.iter().any(|id| id == &client_id) {
-            core.attached_client_ids.push(client_id.clone());
+        if retained {
+            core.last_activity_ms = crate::util::now_ms();
+            if !core.attached_client_ids.iter().any(|id| id == &client_id) {
+                core.attached_client_ids.push(client_id.clone());
+            }
+            // A second client keeps the idle trigger parked; the attach is
+            // activity, so a later detach starts a full idle interval.
+            self.scheduled.notify_idle_activity();
         }
         let summary = self.summary_locked(&core, summary_inputs);
         let client_capabilities = echoed_client_capabilities
@@ -1078,10 +1084,12 @@ impl Worker {
                 core.attached_client_ids.retain(|entry| entry != id);
             }
         }
+        core.last_activity_ms = crate::util::now_ms();
         drop(core);
         // The runner's park re-arms: the released hold opens the idle
         // passivation's unattached gate for a now-detached child.
         self.work_notify.notify_one();
+        self.scheduled.notify_idle_activity();
     }
 
     pub(crate) fn handle_detach(&self, payload: &Value) -> DaemonResponse {
@@ -1112,10 +1120,12 @@ impl Worker {
         if !held_elsewhere {
             core.attached_client_ids.retain(|id| id != &client_id);
         }
+        core.last_activity_ms = crate::util::now_ms();
         drop(core);
         // The notify re-arms the runner's idle-passivation window now
         // that the client detached.
         self.work_notify.notify_one();
+        self.scheduled.notify_idle_activity();
         response_success(None, "detach", None)
     }
 }

@@ -888,6 +888,17 @@ fn format_agent_cron_job(job: &Value) -> String {
         .and_then(|schedule| schedule.get("expression"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let schedule = match job.get("trigger").and_then(Value::as_str) {
+        Some(trigger) => {
+            let disarmed = if job.get("triggerArmed").and_then(Value::as_bool) == Some(false) {
+                " disarmed"
+            } else {
+                ""
+            };
+            format!(" trigger=\"{trigger}\"{disarmed}")
+        }
+        None => format!(" schedule=\"{expression}\""),
+    };
     let prompt: String = job
         .get("prompt")
         .and_then(Value::as_str)
@@ -902,7 +913,7 @@ fn format_agent_cron_job(job: &Value) -> String {
         .map(|error| format!(" error={error}"))
         .unwrap_or_default();
     format!(
-        "{id} {status}{label} next={next} last={last}{skipped}{missed} runs={run_count} schedule=\"{expression}\" prompt=\"{preview}\"{error}"
+        "{id} {status}{label} next={next} last={last}{skipped}{missed} runs={run_count}{schedule} prompt=\"{preview}\"{error}"
     )
 }
 

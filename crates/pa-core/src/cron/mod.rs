@@ -4,6 +4,7 @@
 
 pub mod scheduler;
 pub mod store;
+pub mod trigger;
 
 use std::collections::BTreeSet;
 
@@ -70,6 +71,18 @@ pub struct AgentCronJob {
     pub label: Option<String>,
     pub prompt: String,
     pub schedule: AgentCronSchedule,
+    /// The session/context trigger that delivers this hook, when it is not
+    /// a time schedule. A trigger hook has no `nextRunAt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// Whether a context trigger may fire again. False until usage falls
+    /// into the hysteresis band (or the hook is resumed).
+    #[serde(
+        rename = "triggerArmed",
+        default = "default_true",
+        skip_serializing_if = "is_true"
+    )]
+    pub trigger_armed: bool,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     #[serde(rename = "updatedAt")]
@@ -99,6 +112,15 @@ pub struct AgentCronJob {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero_count(value: &u64) -> bool {
     *value == 0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -790,9 +812,20 @@ pub fn format_agent_cron_job(job: &AgentCronJob) -> String {
     } else {
         String::new()
     };
+    let schedule = match &job.trigger {
+        Some(trigger) => {
+            let disarmed = if job.trigger_armed {
+                String::new()
+            } else {
+                " disarmed".to_string()
+            };
+            format!(" trigger=\"{trigger}\"{disarmed}")
+        }
+        None => format!(" schedule=\"{}\"", job.schedule.expression),
+    };
     format!(
-        "{} {status}{} next={next} last={last}{skipped}{missed} runs={} schedule=\"{}\" prompt=\"{preview}\"{error}",
-        job.id, label, job.run_count, job.schedule.expression
+        "{} {status}{} next={next} last={last}{skipped}{missed} runs={}{schedule} prompt=\"{preview}\"{error}",
+        job.id, label, job.run_count
     )
 }
 
@@ -950,7 +983,8 @@ fn strip_matching_quotes(value: &str) -> &str {
 }
 
 /// ISO-8601 parse to epoch millis (RFC 3339 subset).
-pub(crate) fn parse_iso_millis(text: &str) -> Option<u64> {
+#[must_use]
+pub fn parse_iso_millis(text: &str) -> Option<u64> {
     let text = text.trim();
     let (date, time) = text.split_once('T')?;
     let date_parts: Vec<&str> = date.split('-').collect();
@@ -1234,6 +1268,8 @@ mod tests {
                 expression: "every 5m".to_string(),
                 interval_ms: Some(300_000),
             },
+            trigger: None,
+            trigger_armed: true,
             created_at: String::new(),
             updated_at: String::new(),
             next_run_at: Some("2000-01-01T00:00:00Z".to_string()),
@@ -1305,6 +1341,8 @@ mod tests {
                 expression: "every 5m".to_string(),
                 interval_ms: Some(300_000),
             },
+            trigger: None,
+            trigger_armed: true,
             next_run_at: Some("2000-01-01T00:00:00Z".to_string()),
             last_run_at: None,
             last_skipped_at: None,
@@ -1323,6 +1361,14 @@ mod tests {
         assert!(
             formatted.contains("runs=3 schedule=\"every 5m\" prompt=\"keep working\" error=boom")
         );
+        let trigger = AgentCronJob {
+            trigger: Some("context:75".to_string()),
+            trigger_armed: false,
+            ..job
+        };
+        let formatted = format_agent_cron_job(&trigger);
+        assert!(formatted.contains("trigger=\"context:75\" disarmed"));
+        assert!(!formatted.contains("schedule="));
     }
     #[cfg(unix)]
     #[pa_test_scratch::pa_test]

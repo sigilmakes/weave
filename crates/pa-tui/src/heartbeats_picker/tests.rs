@@ -605,6 +605,25 @@ fn the_last_run_and_schedule_survive_the_real_viewport() {
     assert!(text.contains("last 2026-01-02 03:04 (failed)"), "{text}");
 }
 
+/// A trigger hook lists its trigger form instead of a time schedule.
+#[test]
+fn a_trigger_hook_lists_its_trigger_form() {
+    let mut catalog = entries();
+    catalog[0].job.trigger = Some("context:75".to_string());
+    catalog[0].job.schedule_expression = "context:75".to_string();
+    catalog[0].job.trigger_armed = false;
+    catalog[0].job.next_run_at = None;
+    let mut picker = HeartbeatsPicker::new(catalog, None, None, 24);
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(text.contains("context:75 (disarmed)"), "{text}");
+    picker.handle_key("enter", &kb());
+    let frame = picker.render(&theme(), 80, &kb());
+    let text = frame_text(&frame).join("\n");
+    assert!(text.contains("context:75 (disarmed)"), "{text}");
+    assert!(!text.contains("every 10m"), "{text}");
+}
+
 #[test]
 fn a_missing_next_run_keeps_the_columns_aligned() {
     let mut catalog = entries();

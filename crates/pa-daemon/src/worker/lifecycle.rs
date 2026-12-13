@@ -501,6 +501,12 @@ impl Worker {
                 self.resume_queued_input();
             }
         }
+        // A manual compaction is a settled attempt like the automatic ones;
+        // observe it after the suspension resume so the trigger prompt is not
+        // parked behind the compaction hold.
+        self.scheduled.observe_compaction(
+            &crate::scheduled_jobs::CompactionObservation::from_outcome(&outcome),
+        );
         match outcome {
             crate::engine::CompactionOutcome::Compacted { run } => {
                 let run = *run;

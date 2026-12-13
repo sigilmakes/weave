@@ -35,6 +35,8 @@ pub fn rlm_heartbeat_host_response(job: &AgentCronJob) -> Value {
         "last_error": nullable_string(job.last_error.clone()),
         "run_count": job.run_count,
         "missed_runs": job.missed_runs,
+        "trigger": nullable_string(job.trigger.clone()),
+        "trigger_armed": job.trigger_armed,
     })
 }
 
@@ -235,15 +237,26 @@ pub fn handle_rlm_heartbeat_host_request(
             };
             let interval = string_field("interval")?;
             let schedule = string_field("schedule")?;
+            let trigger = string_field("trigger")?;
             if interval.is_some() && schedule.is_some() {
                 anyhow::bail!("rlm_heartbeat.create accepts either interval or schedule, not both");
+            }
+            if trigger.is_some() && (interval.is_some() || schedule.is_some()) {
+                anyhow::bail!(
+                    "rlm_heartbeat.create accepts either trigger or a time schedule, not both"
+                );
             }
             let label = string_field("label")?;
             create_input.prompt = instruction.to_string();
             create_input.label = label;
-            create_input.schedule_text = schedule
-                .or(interval)
-                .unwrap_or_else(|| "every 5m".to_string());
+            create_input.trigger = trigger;
+            create_input.schedule_text = if create_input.trigger.is_some() {
+                String::new()
+            } else {
+                schedule
+                    .or(interval)
+                    .unwrap_or_else(|| "every 5m".to_string())
+            };
             create_input.delivery_mode = delivery_mode;
             let heartbeat = store.create_rlm_heartbeat(&create_input)?;
             let response = json!({ "heartbeat": rlm_heartbeat_host_response(&heartbeat) });
@@ -264,8 +277,14 @@ pub fn handle_rlm_heartbeat_host_request(
             let instruction = string_field("instruction")?;
             let interval = string_field("interval")?;
             let schedule = string_field("schedule")?;
+            let trigger = string_field("trigger")?;
             if interval.is_some() && schedule.is_some() {
                 anyhow::bail!("rlm_heartbeat.update accepts either interval or schedule, not both");
+            }
+            if trigger.is_some() && (interval.is_some() || schedule.is_some()) {
+                anyhow::bail!(
+                    "rlm_heartbeat.update accepts either trigger or a time schedule, not both"
+                );
             }
             let schedule_text = schedule.or(interval);
             let label = string_field("label")?;
@@ -284,6 +303,7 @@ pub fn handle_rlm_heartbeat_host_request(
             };
             if instruction.is_none()
                 && schedule_text.is_none()
+                && trigger.is_none()
                 && label.is_none()
                 && status.is_none()
                 && delivery_mode.is_none()
@@ -295,6 +315,7 @@ pub fn handle_rlm_heartbeat_host_request(
             // resume-only updates do not.
             let drop_queued = instruction.is_some()
                 || schedule_text.is_some()
+                || trigger.is_some()
                 || status == Some(RlmHeartbeatStatusUpdate::Pause)
                 || delivery_mode.is_some();
             let heartbeat = store.update_rlm_heartbeat(
@@ -304,6 +325,7 @@ pub fn handle_rlm_heartbeat_host_request(
                     label,
                     prompt: instruction,
                     schedule_text,
+                    trigger,
                     status,
                     delivery_mode,
                     now: Some(now),
@@ -602,7 +624,17 @@ mod tests {
             resumed.response["heartbeat"]["next_run_at"].as_str(),
             Some(next)
         );
-        // The two names for the schedule field are mutually exclusive.
+        // The two names for the schedule field are mutually exclusive, on
+        // create and on update alike.
+        let error = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({ "instruction": "check the build", "interval": "every 5m", "schedule": "every 10m" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("either interval or schedule"));
         let error = handle_rlm_heartbeat_host_request(
             "rlm_heartbeat.update",
             &json!({ "id": id, "interval": "every 5m", "schedule": "every 10m" }),
@@ -612,5 +644,73 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("either interval or schedule"));
+    }
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn rlm_heartbeat_trigger_round_trips_and_rejects_a_mixed_schedule() {
+        let store = heartbeat_store();
+        let bind = binding();
+        let created = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({ "instruction": "trim the context", "trigger": "context:75" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        let heartbeat = created.response.get("heartbeat").cloned().unwrap();
+        assert_eq!(heartbeat["trigger"], "context:75");
+        assert_eq!(heartbeat["trigger_armed"], true);
+        assert_eq!(heartbeat["next_run_at"], Value::Null);
+        let id = heartbeat["id"].as_str().unwrap().to_string();
+
+        let updated = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.update",
+            &json!({ "id": id, "trigger": "idle:5m" }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        assert_eq!(updated.response["heartbeat"]["trigger"], "idle:5m");
+        assert_eq!(updated.response["heartbeat"]["next_run_at"], Value::Null);
+
+        let error = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({
+                "instruction": "trim the context",
+                "trigger": "context:75",
+                "interval": "every 5m"
+            }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("either trigger or a time schedule"));
+    }
+
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn session_resume_registers_through_the_public_create_request() {
+        let store = heartbeat_store();
+        let bind = binding();
+        let created = handle_rlm_heartbeat_host_request(
+            "rlm_heartbeat.create",
+            &json!({
+                "instruction": "summarize what changed",
+                "trigger": "session:resume"
+            }),
+            &store,
+            "live-1",
+            &bind,
+        )
+        .unwrap();
+        let heartbeat = created.response.get("heartbeat").cloned().unwrap();
+        assert_eq!(heartbeat["trigger"], "session:resume");
+        assert_eq!(heartbeat["trigger_armed"], true);
+        assert_eq!(heartbeat["next_run_at"], Value::Null);
     }
 }

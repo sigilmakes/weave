@@ -610,6 +610,8 @@ mod tests {
                 expression: "every 10m".to_string(),
                 interval_ms: Some(600_000),
             },
+            trigger: None,
+            trigger_armed: true,
             created_at: "2026-09-22T00:00:00.000Z".to_string(),
             updated_at: "2026-09-22T00:00:00.000Z".to_string(),
             next_run_at: Some("2026-09-22T00:10:00.000Z".to_string()),

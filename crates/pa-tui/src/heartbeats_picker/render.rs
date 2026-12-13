@@ -10,7 +10,7 @@ use super::{
 /// The table's column width caps: the schedule expression and the label
 /// shrink to their content, the next-run column is the fixed cell, and
 /// the status word keeps its own width.
-const INTERVAL_CAP: usize = 18;
+const INTERVAL_CAP: usize = 21;
 const LABEL_CAP: usize = 32;
 /// The next-run column's fixed cell: wide enough for its header and every
 /// countdown the schedule can produce (the next run is bounded within a
@@ -63,12 +63,28 @@ pub(super) fn last_run_outcome(entry: &HeartbeatEntry) -> String {
 /// with the raw cron riding beside it whenever the interpretation covers
 /// it (the storage format stays reachable, "every 2 minutes (*/2 * * * *)").
 fn human_schedule_pair(entry: &HeartbeatEntry) -> String {
+    if let Some(trigger) = entry.job.trigger.as_deref() {
+        return trigger.to_string();
+    }
     let expression = entry.job.schedule_expression.trim();
     let human = human_schedule(expression);
     if human == expression {
         human
     } else {
         format!("{human} ({expression})")
+    }
+}
+
+/// The interval-column value: the trigger form for a trigger hook, else
+/// the interpreted time schedule.
+pub(super) fn schedule_label(entry: &HeartbeatEntry) -> String {
+    let Some(trigger) = entry.job.trigger.as_deref() else {
+        return human_schedule(&entry.job.schedule_expression);
+    };
+    if entry.job.trigger_armed {
+        trigger.to_string()
+    } else {
+        format!("{trigger} (disarmed)")
     }
 }
 
@@ -133,7 +149,7 @@ impl Columns {
     pub(super) fn new(width: usize, entries: &[HeartbeatEntry]) -> Self {
         let interval_content = entries
             .iter()
-            .map(|entry| str_width(&human_schedule(&entry.job.schedule_expression)))
+            .map(|entry| str_width(&schedule_label(entry)))
             .chain([str_width("Interval")])
             .max()
             .unwrap_or(0)
@@ -196,10 +212,7 @@ impl Columns {
         row.push(Span::raw(" "));
         row.push(theme.fg_span(
             ThemeColor::Muted,
-            plain_cell(
-                &human_schedule(&entry.job.schedule_expression),
-                self.interval,
-            ),
+            plain_cell(&schedule_label(entry), self.interval),
         ));
         row.push(Span::raw("  "));
         if selected {

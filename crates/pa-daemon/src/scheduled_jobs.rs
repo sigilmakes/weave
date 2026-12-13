@@ -4,7 +4,7 @@
 //! turn mid-stream; this port's lanes deliver at the next turn boundary.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
@@ -14,12 +14,17 @@ use pa_core::cron::store::{
     AgentCronJobStore, CancelJobsFilter, CreateAgentCronJobInput, HeartbeatManagementAction,
     SessionBinding,
 };
+use pa_core::cron::trigger::{
+    context_trigger_action, idle_trigger_due, ContextTriggerAction, HookTrigger,
+    CONTEXT_TRIGGER_COOLDOWN_MS,
+};
 use pa_core::cron::{
     is_heartbeat_cron_job, normalize_heartbeat_delivery_mode, normalize_heartbeat_schedule,
-    should_defer_heartbeat_cron_job, AgentCronJob, DeliveryMode, HeartbeatSessionActivity,
-    JobStatus,
+    parse_iso_millis, should_defer_heartbeat_cron_job, AgentCronJob, DeliveryMode,
+    HeartbeatSessionActivity, JobStatus,
 };
 
+use crate::engine::SessionEngine;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::{QueuedItem, SessionCore, Worker};
 
@@ -40,6 +45,72 @@ pub(crate) struct QueueHooks {
     store: Arc<AgentCronJobStore>,
     /// The worker recovery journal (the fire checkpoint's busy evidence).
     recovery: Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,
+    /// The live session engine, for context-usage samples. Weak: the engine
+    /// holds the heartbeat mutation hook, which holds this worker's
+    /// [`ScheduledJobs`]; a strong edge would close that cycle.
+    engine: Mutex<Option<Weak<dyn SessionEngine>>>,
+}
+
+/// One settled compaction attempt, captured from the turn's engine events
+/// or from a manual `/compact` run.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactionObservation {
+    pub(crate) outcome: &'static str,
+    pub(crate) entry: Value,
+    /// The failure text for a failed attempt, when the event carries one.
+    pub(crate) error: Option<String>,
+}
+
+impl CompactionObservation {
+    pub(crate) fn from_event(event: &Value, entry: &Value) -> Self {
+        let aborted = event.get("aborted").and_then(Value::as_bool) == Some(true);
+        let error = event
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let warning = event.get("errorSeverity").and_then(Value::as_str) == Some("warning");
+        let outcome = if event.get("result").is_some() && !aborted {
+            "ran"
+        } else if aborted {
+            "aborted"
+        } else if warning {
+            "skipped"
+        } else if error.is_some() {
+            "failed"
+        } else {
+            "skipped"
+        };
+        Self {
+            outcome,
+            entry: entry.clone(),
+            error: if outcome == "failed" { error } else { None },
+        }
+    }
+
+    pub(crate) fn from_outcome(outcome: &crate::engine::CompactionOutcome) -> Self {
+        match outcome {
+            crate::engine::CompactionOutcome::Compacted { run } => Self {
+                outcome: "ran",
+                entry: run.entry.clone(),
+                error: None,
+            },
+            crate::engine::CompactionOutcome::Skipped { .. } => Self {
+                outcome: "skipped",
+                entry: Value::Null,
+                error: None,
+            },
+            crate::engine::CompactionOutcome::Aborted => Self {
+                outcome: "aborted",
+                entry: Value::Null,
+                error: None,
+            },
+            crate::engine::CompactionOutcome::Failed { error } => Self {
+                outcome: "failed",
+                entry: Value::Null,
+                error: Some(error.clone()),
+            },
+        }
+    }
 }
 
 impl QueueHooks {
@@ -87,6 +158,413 @@ impl QueueHooks {
             crate::util::now_ms(),
         )?;
         Ok(())
+    }
+}
+
+impl QueueHooks {
+    /// Attach the live session engine for context-usage samples. The weak
+    /// edge keeps the engine's heartbeat mutation hook from closing a
+    /// reference cycle through this worker.
+    pub(crate) fn set_engine(&self, engine: &Arc<dyn SessionEngine>) {
+        *self
+            .engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(engine));
+    }
+
+    /// The live session's id when a worker has been created and is not
+    /// shutting down.
+    fn trigger_session_id(&self) -> Option<String> {
+        let core = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (core.created && !core.shutdown_requested).then(|| core.active_session_id.clone())
+    }
+
+    /// A trigger may deliver while the session is live and not holding
+    /// parked input behind a deliberate suspension. A held session defers
+    /// crossings; events that cannot be replayed are dropped.
+    fn can_deliver_trigger(&self) -> bool {
+        let core = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        core.created && !core.shutdown_requested && !core.queued_input_suspended
+    }
+
+    async fn context_percent(&self) -> Option<f64> {
+        let engine = {
+            let guard = self
+                .engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().and_then(Weak::upgrade)
+        }?;
+        match engine.live_context_usage().await {
+            Ok(Some(usage)) => usage.percent,
+            _ => None,
+        }
+    }
+
+    /// Fire one trigger row durably, then hand the prompt to the session
+    /// queue as a best-effort wake.
+    fn fire_trigger_job(
+        &self,
+        job: &AgentCronJob,
+        detail: &str,
+        now: u64,
+        armed: Option<bool>,
+    ) -> bool {
+        if !self.can_deliver_trigger() {
+            return false;
+        }
+        let updated = match self.store.record_trigger_fired(&job.id, now, armed) {
+            Ok(Some(updated)) => updated,
+            Ok(None) => return false,
+            Err(error) => {
+                eprintln!("pa-daemon: hook trigger row persist failed: {error:#}");
+                return false;
+            }
+        };
+        self.enqueue_trigger(&updated, detail)
+    }
+
+    /// Park one trigger prompt on the heartbeat lane. The row is already
+    /// durable; a failed enqueue leaves the attempt recorded.
+    fn enqueue_trigger(&self, job: &AgentCronJob, detail: &str) -> bool {
+        let trigger = job.trigger.as_deref().unwrap_or("hook");
+        let message = format!("[hook: {trigger}]\n\n{detail}\n\n{}", job.prompt);
+        let preview = Some(format!("Hook {trigger}"));
+        let queue_key = Some(format!("heartbeat:{}", job.id));
+        let rides_steering = !matches!(job.delivery_mode, Some(DeliveryMode::FollowUp));
+        {
+            let mut core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !core.created
+                || core.shutdown_requested
+                || core.queued_input_suspended
+                || job.status != JobStatus::Active
+            {
+                return false;
+            }
+            if let Some(key) = &queue_key {
+                core.steering
+                    .retain(|item| item.queue_key.as_deref() != Some(key.as_str()));
+                core.follow_up
+                    .retain(|item| item.queue_key.as_deref() != Some(key.as_str()));
+            }
+            let lane = if rides_steering {
+                &mut core.steering
+            } else {
+                &mut core.follow_up
+            };
+            crate::worker::enqueue_priority(
+                lane,
+                QueuedItem {
+                    priority: crate::worker::QueuePriority::Background,
+                    message,
+                    preview,
+                    custom_message: None,
+                    agent_message: None,
+                    admission_id: None,
+                    images: Vec::new(),
+                    media_paths: Vec::new(),
+                    queue_key,
+                    done: None,
+                    queue_visible: true,
+                    policy: crate::worker::TurnPolicy::Injected,
+                    forced_batch: false,
+                },
+            );
+        }
+        crate::worker::checkpoint_queue_recovery(
+            &self.recovery,
+            &self.core,
+            crate::worker::QueueCheckpoint::Admitted {
+                operation: if rides_steering {
+                    "steer_queued"
+                } else {
+                    "follow_up_queued"
+                },
+            },
+        );
+        self.work_notify.notify_one();
+        true
+    }
+
+    fn last_context_delivery(jobs: &[AgentCronJob]) -> Option<u64> {
+        jobs.iter()
+            .filter(|job| {
+                job.trigger
+                    .as_deref()
+                    .and_then(|text| HookTrigger::parse(text).ok())
+                    .is_some_and(|trigger| trigger.is_context())
+            })
+            .filter_map(|job| job.last_run_at.as_deref().and_then(parse_iso_millis))
+            .max()
+    }
+
+    fn cooldown_allows(last: Option<u64>, now: u64) -> bool {
+        last.is_none_or(|last| now.saturating_sub(last) >= CONTEXT_TRIGGER_COOLDOWN_MS)
+    }
+
+    fn compaction_detail(observation: &CompactionObservation) -> String {
+        let entry = observation
+            .entry
+            .get("firstKeptEntryId")
+            .and_then(Value::as_str)
+            .or_else(|| observation.entry.get("id").and_then(Value::as_str))
+            .unwrap_or("none");
+        match observation.error.as_deref() {
+            Some(error) => format!(
+                "Outcome: {}\nError: {error}\nEntry: {entry}",
+                observation.outcome
+            ),
+            None => format!("Outcome: {}\nEntry: {entry}", observation.outcome),
+        }
+    }
+
+    /// Observe the bind of an existing session. `lastRunAt` keeps the
+    /// resume prompt once per session across worker restarts.
+    pub(crate) fn observe_resume(&self, now: u64) {
+        let Some(active_session_id) = self.trigger_session_id() else {
+            return;
+        };
+        for job in self.store.list_hook_triggers(&active_session_id) {
+            let is_resume = job
+                .trigger
+                .as_deref()
+                .and_then(|text| HookTrigger::parse(text).ok())
+                == Some(HookTrigger::SessionResume);
+            if !is_resume || job.last_run_at.is_some() {
+                continue;
+            }
+            self.fire_trigger_job(&job, "Session resumed.", now, None);
+        }
+    }
+
+    /// Observe one manual compaction attempt.
+    pub(crate) fn observe_compaction(&self, observation: &CompactionObservation, now: u64) {
+        let Some(active_session_id) = self.trigger_session_id() else {
+            return;
+        };
+        let jobs = self.store.list_hook_triggers(&active_session_id);
+        let mut last_delivery = Self::last_context_delivery(&jobs);
+        if !Self::cooldown_allows(last_delivery, now) {
+            return;
+        }
+        let detail = Self::compaction_detail(observation);
+        for job in &jobs {
+            if job
+                .trigger
+                .as_deref()
+                .and_then(|text| HookTrigger::parse(text).ok())
+                != Some(HookTrigger::CompactionSettled)
+            {
+                continue;
+            }
+            if Self::cooldown_allows(last_delivery, now)
+                && self.fire_trigger_job(job, &detail, now, None)
+            {
+                last_delivery = Some(now);
+            }
+        }
+    }
+
+    /// Observe a settled turn: compaction attempts, then context crossings,
+    /// then due idle triggers. Context and compaction share one delivery
+    /// cooldown; a crossing is still consumed while the cooldown holds.
+    pub(crate) async fn observe_settled_turn(
+        &self,
+        compactions: Vec<CompactionObservation>,
+        now: u64,
+    ) {
+        let Some(active_session_id) = self.trigger_session_id() else {
+            return;
+        };
+        {
+            let mut core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            core.last_activity_ms = now;
+        }
+        let jobs = self.store.list_hook_triggers(&active_session_id);
+        let mut last_delivery = Self::last_context_delivery(&jobs);
+
+        for observation in compactions {
+            if !Self::cooldown_allows(last_delivery, now) {
+                break;
+            }
+            let detail = Self::compaction_detail(&observation);
+            for job in &jobs {
+                if job
+                    .trigger
+                    .as_deref()
+                    .and_then(|text| HookTrigger::parse(text).ok())
+                    != Some(HookTrigger::CompactionSettled)
+                {
+                    continue;
+                }
+                if Self::cooldown_allows(last_delivery, now)
+                    && self.fire_trigger_job(job, &detail, now, None)
+                {
+                    last_delivery = Some(now);
+                }
+            }
+        }
+
+        let context_jobs: Vec<(AgentCronJob, HookTrigger)> = jobs
+            .iter()
+            .filter_map(|job| {
+                let trigger = job
+                    .trigger
+                    .as_deref()
+                    .and_then(|text| HookTrigger::parse(text).ok())?;
+                matches!(trigger, HookTrigger::Context { .. }).then(|| (job.clone(), trigger))
+            })
+            .collect();
+        if !context_jobs.is_empty() {
+            if let Some(percent) = self.context_percent().await {
+                for (job, trigger) in context_jobs {
+                    let HookTrigger::Context {
+                        threshold,
+                        hysteresis,
+                    } = trigger
+                    else {
+                        continue;
+                    };
+                    match context_trigger_action(percent, threshold, hysteresis, job.trigger_armed)
+                    {
+                        ContextTriggerAction::None => {}
+                        ContextTriggerAction::Rearm => {
+                            let _ = self.store.set_trigger_armed(&job.id, true, now);
+                        }
+                        ContextTriggerAction::Fire => {
+                            if !self.can_deliver_trigger() {
+                                continue;
+                            }
+                            let detail =
+                                format!("Context usage: {percent:.0}% (threshold {threshold}%)");
+                            if Self::cooldown_allows(last_delivery, now) {
+                                if self.fire_trigger_job(&job, &detail, now, Some(false)) {
+                                    last_delivery = Some(now);
+                                }
+                            } else {
+                                // The crossing happened; consume it so a long
+                                // turn above the threshold never fires twice.
+                                let _ = self.store.set_trigger_armed(&job.id, false, now);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.fire_idle_triggers_for(&active_session_id, now);
+    }
+
+    /// Fire every idle trigger whose interval elapsed. Idle is a settled
+    /// turn with no attached client and no queued or compacting work.
+    pub(crate) fn fire_idle_triggers(&self, now: u64) {
+        let Some(active_session_id) = self.trigger_session_id() else {
+            return;
+        };
+        self.fire_idle_triggers_for(&active_session_id, now);
+    }
+
+    fn fire_idle_triggers_for(&self, active_session_id: &str, now: u64) {
+        let (last_activity, ready) = {
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                core.last_activity_ms,
+                core.created
+                    && !core.shutdown_requested
+                    && !core.queued_input_suspended
+                    && !core.compacting
+                    && !core.busy
+                    && core.attached_client_ids.is_empty()
+                    && core.steering.is_empty()
+                    && core.follow_up.is_empty()
+                    && core.pending_next_turn.is_empty(),
+            )
+        };
+        if !ready {
+            return;
+        }
+        for job in self.store.list_hook_triggers(active_session_id) {
+            let Some(HookTrigger::Idle { interval_ms }) = job
+                .trigger
+                .as_deref()
+                .and_then(|text| HookTrigger::parse(text).ok())
+            else {
+                continue;
+            };
+            let last_run = job.last_run_at.as_deref().and_then(parse_iso_millis);
+            if !idle_trigger_due(now, last_activity, last_run, interval_ms) {
+                continue;
+            }
+            let detail = format!(
+                "Idle for {} with no attached client.",
+                job.trigger.as_deref().unwrap_or("the interval")
+            );
+            self.fire_trigger_job(&job, &detail, now, None);
+        }
+    }
+
+    /// The earliest idle trigger deadline, or `None` while the session is
+    /// attached, busy, or has no idle trigger.
+    pub(crate) fn next_idle_deadline(&self) -> Option<std::time::Duration> {
+        let active_session_id = self.trigger_session_id()?;
+        let (ready, last_activity) = {
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                !core.compacting
+                    && !core.busy
+                    && core.attached_client_ids.is_empty()
+                    && core.steering.is_empty()
+                    && core.follow_up.is_empty()
+                    && core.pending_next_turn.is_empty()
+                    && !core.queued_input_suspended,
+                core.last_activity_ms,
+            )
+        };
+        if !ready {
+            return None;
+        }
+        let now = crate::util::now_ms();
+        let last_activity = if last_activity == 0 {
+            now
+        } else {
+            last_activity
+        };
+        self.store
+            .list_hook_triggers(&active_session_id)
+            .into_iter()
+            .filter_map(|job| {
+                let HookTrigger::Idle { interval_ms } = job
+                    .trigger
+                    .as_deref()
+                    .and_then(|text| HookTrigger::parse(text).ok())?
+                else {
+                    return None;
+                };
+                let last_run = job.last_run_at.as_deref().and_then(parse_iso_millis);
+                let due_at = last_activity
+                    .max(last_run.unwrap_or(0))
+                    .saturating_add(interval_ms);
+                Some(std::time::Duration::from_millis(due_at.saturating_sub(now)))
+            })
+            .min()
     }
 }
 
@@ -219,6 +697,10 @@ pub(crate) struct ScheduledJobs {
     store: Arc<AgentCronJobStore>,
     hooks: Arc<QueueHooks>,
     scheduler: tokio::sync::Mutex<Option<Arc<AgentCronScheduler<QueueHooks>>>>,
+    /// Wakes the idle-trigger loop when activity, attachment, or the catalog
+    /// changes the next deadline.
+    idle_notify: Arc<Notify>,
+    idle_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ScheduledJobs {
@@ -243,14 +725,83 @@ impl ScheduledJobs {
                 user_bash,
                 store: Arc::clone(&store),
                 recovery,
+                engine: Mutex::new(None),
             }),
             store,
             scheduler: tokio::sync::Mutex::new(None),
+            idle_notify: Arc::new(Notify::new()),
+            idle_task: Mutex::new(None),
         }
     }
 
     pub(crate) fn store(&self) -> &Arc<AgentCronJobStore> {
         &self.store
+    }
+
+    /// Attach the live session engine for context-usage samples.
+    pub(crate) fn set_engine(&self, engine: &Arc<dyn SessionEngine>) {
+        self.hooks.set_engine(engine);
+    }
+
+    /// Start the single idle-trigger timer for this worker. The loop wakes
+    /// on activity or at the earliest idle deadline; it never polls.
+    pub(crate) fn start_idle_loop(self: &Arc<Self>) {
+        let mut slot = self
+            .idle_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        *slot = Some(tokio::spawn(async move {
+            loop {
+                let Some(scheduled) = weak.upgrade() else {
+                    return;
+                };
+                let Some(deadline) = scheduled.next_idle_deadline() else {
+                    scheduled.idle_notify.notified().await;
+                    continue;
+                };
+                tokio::select! {
+                    () = scheduled.idle_notify.notified() => {}
+                    () = tokio::time::sleep(deadline) => {
+                        scheduled.hooks.fire_idle_triggers(crate::util::now_ms());
+                    }
+                }
+            }
+        }));
+    }
+
+    /// The earliest idle-trigger deadline for this worker.
+    pub(crate) fn next_idle_deadline(&self) -> Option<std::time::Duration> {
+        self.hooks.next_idle_deadline()
+    }
+
+    /// Wake the idle timer without changing the activity clock.
+    pub(crate) fn notify_idle_activity(&self) {
+        self.idle_notify.notify_one();
+    }
+
+    /// Observe the bind of an existing session.
+    pub(crate) fn observe_resume(&self) {
+        self.hooks.observe_resume(crate::util::now_ms());
+        self.idle_notify.notify_one();
+    }
+
+    /// Observe a settled turn and its compaction attempts.
+    pub(crate) async fn observe_settled_turn(&self, compactions: Vec<CompactionObservation>) {
+        self.hooks
+            .observe_settled_turn(compactions, crate::util::now_ms())
+            .await;
+        self.idle_notify.notify_one();
+    }
+
+    /// Observe one manual compaction attempt.
+    pub(crate) fn observe_compaction(&self, observation: &CompactionObservation) {
+        self.hooks
+            .observe_compaction(observation, crate::util::now_ms());
+        self.idle_notify.notify_one();
     }
 
     /// Bind the live session (TS `rebindCronJobsToState`): register the session's artifact
@@ -271,6 +822,7 @@ impl ScheduledJobs {
         let mut guard = self.scheduler.lock().await;
         if let Some(scheduler) = guard.as_ref() {
             scheduler.wake().await;
+            self.idle_notify.notify_one();
             return Ok(());
         }
         let scheduler = Arc::new(AgentCronScheduler::new(
@@ -279,6 +831,7 @@ impl ScheduledJobs {
         ));
         scheduler.start().await;
         *guard = Some(scheduler);
+        self.idle_notify.notify_one();
         Ok(())
     }
 
@@ -303,6 +856,7 @@ impl ScheduledJobs {
                     scheduled.remove_queued_heartbeat_follow_up(&mutation.job);
                 }
                 scheduled.wake().await;
+                scheduled.notify_idle_activity();
             })
         })
     }
@@ -480,3 +1034,5 @@ mod arms;
 // The inline unit battery lives in scheduled_jobs::tests.
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trigger_tests;
