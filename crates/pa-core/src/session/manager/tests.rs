@@ -747,6 +747,56 @@ fn host_writer_receives_exact_entry_before_publication() {
 
 #[pa_test_scratch::pa_test]
 #[test]
+fn leaf_appends_reparent_to_the_writers_committed_leaf() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Writer {
+        leaf: Mutex<Option<String>>,
+        rows: Mutex<Vec<FileEntry>>,
+    }
+    impl super::SessionEntryWriter for Writer {
+        fn read_tail(
+            &self,
+            _: &mut crate::session_log::ReadCursor,
+        ) -> std::io::Result<Vec<FileEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn append(&self, entry: &mut FileEntry) -> std::io::Result<()> {
+            self.rows.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+
+        fn append_leaf(&self, entry: &mut FileEntry) -> std::io::Result<()> {
+            let mut leaf = self.leaf.lock().unwrap();
+            if let Some(parent) = leaf.as_deref() {
+                let mut value = serde_json::to_value(&*entry)?;
+                value["parentId"] = parent.into();
+                *entry = serde_json::from_value(value)?;
+            }
+            *leaf = entry.id().map(str::to_owned);
+            self.rows.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+    }
+    let writer = Arc::new(Writer::default());
+    let mut manager = SessionManager::in_memory(Path::new("/tmp"));
+    manager.set_entry_writer(writer.clone());
+    let root = manager
+        .append_custom_entry("root", None)
+        .expect("root row commits");
+    assert_eq!(writer.leaf.lock().unwrap().as_deref(), Some(root.as_str()));
+    *writer.leaf.lock().unwrap() = Some("wake".to_owned());
+    let event = manager
+        .append_custom_entry("event", Some(serde_json::json!({"source": "burst"})))
+        .expect("event row commits");
+    let entry = manager.get_entry_by_id(&event).expect("event row");
+    assert_eq!(entry.parent_id(), Some("wake"));
+    assert_eq!(writer.leaf.lock().unwrap().as_deref(), Some(event.as_str()));
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
 fn host_writer_failure_does_not_publish_an_entry() {
     struct Writer;
     impl super::SessionEntryWriter for Writer {

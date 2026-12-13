@@ -20,7 +20,7 @@ impl SessionManager {
         advance_leaf: bool,
     ) -> std::io::Result<String> {
         let mut entry = entry;
-        self.persist_entry(&mut entry)?;
+        self.persist_entry(&mut entry, advance_leaf)?;
         if let Some(id) = entry.id().filter(|id| self.by_id.contains_key(*id)) {
             return Ok(id.to_owned());
         }

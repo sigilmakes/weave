@@ -381,15 +381,27 @@ impl SessionManager {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
     }
 
-    pub(super) fn persist_entry(&mut self, entry: &mut FileEntry) -> io::Result<()> {
+    pub(super) fn persist_entry(
+        &mut self,
+        entry: &mut FileEntry,
+        leaf_append: bool,
+    ) -> io::Result<()> {
         self.require_format(entry)?;
         let store = self.media_store();
         let session_id = self.session_id.clone();
         if let Some(writer) = &self.entry_writer {
             let Some(mut disk) = Self::disk_form(store.as_ref(), &session_id, entry)? else {
-                return writer.append(entry);
+                return if leaf_append {
+                    writer.append_leaf(entry)
+                } else {
+                    writer.append(entry)
+                };
             };
-            writer.append(&mut disk)?;
+            if leaf_append {
+                writer.append_leaf(&mut disk)?;
+            } else {
+                writer.append(&mut disk)?;
+            }
             adopt_envelope(entry, &disk)?;
             return Ok(());
         }

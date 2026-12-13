@@ -7,6 +7,12 @@ use super::SessionEntry;
 use super::SessionFile;
 use crate::session_transport::LogWire;
 
+#[derive(Clone, Copy)]
+enum CommitParent {
+    Preserve,
+    Leaf,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct LogProgress(std::sync::Mutex<ReadPosition>);
 
@@ -83,22 +89,48 @@ impl SessionFile {
     /// The log's boundary policy (a foreign `Busy` holder, a refused row, or
     /// an undecided write), plus the row's encoding.
     pub(crate) fn persist_built_log_entry(&mut self, entry: SessionEntry) -> Result<String> {
-        self.commit_log_entry(entry).map(|entry| entry.id)
+        self.commit_log_entry(entry, CommitParent::Leaf)
+            .map(|entry| entry.id)
     }
 
     /// The SDK mirror receives the exact committed envelope, not a usage-folded
     /// serving row or a newly minted replacement for an unresolved retry.
+    ///
+    /// The caller has already placed the row at an explicit parent, so the
+    /// parent is preserved except for the existing same-leaf race retry.
     pub(crate) fn persist_sdk_entry(
         &mut self,
         entry: &mut pa_types::session::FileEntry,
     ) -> Result<()> {
+        self.persist_sdk_entry_with(entry, CommitParent::Preserve)
+    }
+
+    /// Append an SDK mirror row that must become the active leaf. The canonical
+    /// leaf is chosen at commit time, so a concurrent append cannot leave the
+    /// row on a sibling branch.
+    pub(crate) fn persist_sdk_leaf_entry(
+        &mut self,
+        entry: &mut pa_types::session::FileEntry,
+    ) -> Result<()> {
+        self.persist_sdk_entry_with(entry, CommitParent::Leaf)
+    }
+
+    fn persist_sdk_entry_with(
+        &mut self,
+        entry: &mut pa_types::session::FileEntry,
+        parent: CommitParent,
+    ) -> Result<()> {
         let requested = serde_json::from_value(serde_json::to_value(&*entry)?)?;
-        let committed = self.commit_log_entry(requested)?;
+        let committed = self.commit_log_entry(requested, parent)?;
         *entry = serde_json::from_value(serde_json::to_value(committed)?)?;
         Ok(())
     }
 
-    fn commit_log_entry(&mut self, entry: SessionEntry) -> Result<SessionEntry> {
+    fn commit_log_entry(
+        &mut self,
+        entry: SessionEntry,
+        parent: CommitParent,
+    ) -> Result<SessionEntry> {
         // An undecided caller intent retains its full original envelope even if
         // the public retry rebuilt its ID and timestamp.
         let entry = self
@@ -116,8 +148,12 @@ impl SessionFile {
             return serde_json::from_value(row).context("decode committed session row");
         }
         let mut entry = entry;
-        if entry.parent_id == old_leaf {
-            entry.parent_id.clone_from(&self.leaf_id);
+        match parent {
+            CommitParent::Leaf => entry.parent_id.clone_from(&self.leaf_id),
+            CommitParent::Preserve if entry.parent_id == old_leaf => {
+                entry.parent_id.clone_from(&self.leaf_id);
+            }
+            CommitParent::Preserve => {}
         }
         let row = serde_json::to_value(&entry).context("encode the session row")?;
         self.flush_log_tail_from(0, std::slice::from_ref(&row))?;

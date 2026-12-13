@@ -769,6 +769,82 @@ mod tests {
             .expect("a brief holder must not refuse the row");
     }
 
+    /// Burst rows are built against the leaf each writer observed, then a
+    /// foreign wake append advances the canonical leaf before they commit. Every
+    /// leaf append must join the canonical leaf at commit time, so accepted
+    /// events and the hidden wake form one ancestry in provider order. A row
+    /// with an explicit branch parent must keep it without moving the leaf.
+    #[pa_test_scratch::pa_test]
+    #[test]
+    fn burst_rows_join_the_canonical_leaf_after_a_foreign_wake() {
+        let dir = temp_dir("sdk-leaf-race");
+        let session_path = dir.join("sdk-leaf-race.jsonl");
+        let (mut store, path) =
+            fresh_log_session_with(&dir, "sdk-leaf-race", LogWire::fresh(&session_path));
+        let root = store
+            .persist_entry(
+                "message",
+                json!({"message": {"role": "user", "content": "root"}}),
+            )
+            .expect("root row");
+        let row = |id: &str, parent: &str| -> pa_types::session::FileEntry {
+            serde_json::from_value(json!({
+                "type": "message",
+                "id": id,
+                "parentId": parent,
+                "timestamp": "2026-12-13T00:00:01Z",
+                "message": {"role": "user", "content": id},
+            }))
+            .expect("late row")
+        };
+        let mut burst_one = row("burst-1", &root);
+        let mut burst_two = row("burst-2", &root);
+        let mut user = row("user-1", &root);
+        let wake = store
+            .persist_entry(
+                "custom_message",
+                json!({
+                    "customType": "plugin_event_wake",
+                    "content": "wake",
+                    "display": false,
+                }),
+            )
+            .expect("foreign append advances the leaf");
+        assert_eq!(store.leaf_id(), Some(wake.as_str()));
+
+        store
+            .persist_sdk_leaf_entry(&mut burst_one)
+            .expect("first burst row commits");
+        assert_eq!(burst_one.parent_id(), Some(wake.as_str()));
+        assert_eq!(store.leaf_id(), Some("burst-1"));
+        store
+            .persist_sdk_leaf_entry(&mut burst_two)
+            .expect("second burst row commits");
+        assert_eq!(burst_two.parent_id(), Some("burst-1"));
+        assert_eq!(store.leaf_id(), Some("burst-2"));
+        store
+            .persist_sdk_leaf_entry(&mut user)
+            .expect("user row commits at the canonical leaf");
+        assert_eq!(user.parent_id(), Some("burst-2"));
+        assert_eq!(store.leaf_id(), Some("user-1"));
+
+        let mut branch = row("branch-1", &root);
+        store
+            .persist_sdk_entry(&mut branch)
+            .expect("explicit branch row commits");
+        assert_eq!(branch.parent_id(), Some(root.as_str()));
+        assert_eq!(store.leaf_id(), Some("branch-1"));
+
+        let reopened = SessionFile::open(&path).expect("reopen");
+        let parent = |id: &str| reopened.entry(id).expect("row durable").parent_id.clone();
+        assert_eq!(parent("burst-1"), Some(wake.clone()));
+        assert_eq!(parent("burst-2"), Some("burst-1".to_owned()));
+        assert_eq!(parent("user-1"), Some("burst-2".to_owned()));
+        assert_eq!(parent("branch-1"), Some(root));
+        let wake_entry = reopened.entry(&wake).expect("hidden wake durable");
+        assert_eq!(wake_entry.fields.get("display"), Some(&json!(false)));
+    }
+
     /// A [`pa_core::session_log::Disk`] wrapper that fails exactly one fsync —
     /// a write's durability barrier — while its bytes still land. The failed
     /// barrier's unlock arms the rival: a plain [`File`] takes the log's flock

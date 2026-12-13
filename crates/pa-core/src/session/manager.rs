@@ -54,6 +54,15 @@ pub trait SessionEntryWriter: Send + Sync {
     /// # Errors
     /// Returns append contention, validation, or durability errors.
     fn append(&self, entry: &mut FileEntry) -> std::io::Result<()>;
+    /// Commit an entry that must become the active leaf. A writer that owns the
+    /// canonical leaf chooses the parent at commit time, so a concurrent append
+    /// cannot strand this row on a sibling branch. Defaults to [`Self::append`].
+    ///
+    /// # Errors
+    /// Returns append contention, validation, or durability errors.
+    fn append_leaf(&self, entry: &mut FileEntry) -> std::io::Result<()> {
+        self.append(entry)
+    }
     /// Read committed rows through this manager's independent bounded cursor.
     ///
     /// # Errors
