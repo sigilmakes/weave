@@ -36,8 +36,11 @@ active branch at grant time.
 The source may be omitted when the plugin declares exactly one active source.
 Modes form a ceiling: `observe < react < prompt`. A producer may request a
 lower mode per event. An omitted `mode` follows the effective grant: the lower
-of the live subscription and the handoff ceiling. A mode-only `/events` change updates every live handoff for that source in
-place, so an active watch follows it without a restart. This is a host-owned
+of the live subscription and the handoff ceiling. A mode-only `/events` change updates every live handoff for that source on the
+current branch path in place (sibling-branch tokens are untouched), so an
+active watch follows it without a restart.
+`/events <mode> <plugin>/<source> --media` is the host way to enable media on an active watch; omitting `--media`
+preserves an enabled media grant. This is a host-owned
 grant update; an external producer holding the token cannot change it, and an
 explicit event mode can only lower the effective grant.
 
