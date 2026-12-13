@@ -155,6 +155,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "retry_worker",
     "restart",
     "shutdown",
+    "heartbeat_edit",
     "list_kernel_bash",
     "tail_kernel_bash",
     "kill_kernel_bash",
@@ -756,6 +757,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::HeartbeatManage {
             active_session_id, ..
         }
+        | DaemonCommand::HeartbeatEdit {
+            active_session_id, ..
+        }
         | DaemonCommand::CronAdd {
             active_session_id, ..
         }
@@ -1001,6 +1005,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::CronList { .. } => "cron_list",
         DaemonCommand::HeartbeatsList { .. } => "heartbeats_list",
         DaemonCommand::HeartbeatManage { .. } => "heartbeat_manage",
+        DaemonCommand::HeartbeatEdit { .. } => "heartbeat_edit",
         DaemonCommand::CronAdd { .. } => "cron_add",
         DaemonCommand::CronCancel { .. } => "cron_cancel",
         DaemonCommand::HeartbeatGet { .. } => "heartbeat_get",

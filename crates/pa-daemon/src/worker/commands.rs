@@ -234,6 +234,7 @@ impl Worker {
             "heartbeat_get" => self.handle_heartbeat_get(payload),
             "heartbeat_set" => self.handle_heartbeat_set(payload).await,
             "heartbeat_update" => self.handle_heartbeat_update(payload).await,
+            "heartbeat_edit" => self.handle_heartbeat_edit(payload),
             other => response_failure(
                 None,
                 command_type,

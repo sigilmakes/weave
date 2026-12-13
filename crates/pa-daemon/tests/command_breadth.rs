@@ -324,6 +324,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "heartbeat_manage", "activeSessionId": "sess", "jobId": "j", "action": "pause"}"#,
     ),
     (
+        "heartbeat_edit",
+        r#"{"type": "heartbeat_edit", "activeSessionId": "sess", "jobId": "j", "prompt": "p"}"#,
+    ),
+    (
         "cron_add",
         r#"{"type": "cron_add", "activeSessionId": "sess", "schedule": "0 0 * * *", "prompt": "p"}"#,
     ),
@@ -548,6 +552,7 @@ fn known_command_types_match_the_ts_list() {
             matches!(
                 *extra,
                 "worker_register"
+                    | "heartbeat_edit"
                     | "worker_roster_delta"
                     | "get_worker_peer_transport"
                     | "commit_update_restart"

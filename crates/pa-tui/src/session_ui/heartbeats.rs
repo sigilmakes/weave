@@ -54,6 +54,14 @@ impl SessionUi {
                 self.run_heartbeat_manage(active_session_id, job_id, action, view)
                     .await;
             }
+            Some(HeartbeatsPickerAction::EditPrompt {
+                active_session_id,
+                job_id,
+                prompt,
+            }) => {
+                self.run_heartbeat_edit(active_session_id, job_id, prompt, view)
+                    .await;
+            }
             None => {}
         }
         Ok(())
@@ -118,6 +126,66 @@ impl SessionUi {
             Err(error) => {
                 if let Some(picker) = view.heartbeats_picker.as_mut() {
                     picker.set_action_error(format!("{error:#}"));
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Write one heartbeat's edited instruction through the daemon: the
+    /// same job patch the management actions use, with the editor left
+    /// mounted on failure so the draft survives a retry.
+    async fn run_heartbeat_edit(
+        &mut self,
+        active_session_id: String,
+        job_id: String,
+        prompt: String,
+        view: &mut AgentView,
+    ) {
+        let request = DaemonCommand::HeartbeatEdit {
+            id: None,
+            active_session_id,
+            job_id,
+            prompt,
+            rest: Map::default(),
+        };
+        match self
+            .bounded_request(Duration::from_millis(UI_REQUEST_TIMEOUT_MS), request)
+            .await
+        {
+            Ok(data) => {
+                match data
+                    .get("heartbeat")
+                    .and_then(crate::heartbeats_picker::parse_heartbeat_job)
+                {
+                    Some(job) => {
+                        let job_id = job.id.clone();
+                        if let Some(picker) = view.heartbeats_picker.as_mut() {
+                            picker.apply_edited_job(job.clone());
+                        }
+                        if let Some(entry) = self
+                            .heartbeat_catalog
+                            .iter_mut()
+                            .find(|entry| entry.job.id == job_id)
+                        {
+                            entry.job = job;
+                        }
+                    }
+                    None => {
+                        if let Some(picker) = view.heartbeats_picker.as_mut() {
+                            picker.set_edit_error(
+                                "The daemon returned an unreadable heartbeat".to_string(),
+                            );
+                        }
+                    }
+                }
+                self.sync_activity_dock(view);
+                self.spawn_heartbeat_refresh();
+                self.dirty = true;
+            }
+            Err(error) => {
+                if let Some(picker) = view.heartbeats_picker.as_mut() {
+                    picker.set_edit_error(format!("{error:#}"));
                 }
                 self.dirty = true;
             }
