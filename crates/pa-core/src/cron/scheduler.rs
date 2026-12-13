@@ -643,10 +643,76 @@ mod tests {
         assert_eq!(jobs[0].status, crate::cron::JobStatus::Active);
         assert_eq!(
             crate::cron::parse_iso_millis(jobs[0].next_run_at.as_deref().unwrap()),
-            Some(now)
+            Some(now + crate::cron::ONE_SHOT_DEFER_RETRY_MS)
         );
         assert!(jobs[0].last_skipped_at.is_some());
         scheduler.stop().await;
+    }
+
+    /// A busy session defers a one-shot, but the retry is bounded to one
+    /// scheduler pass per second rather than a millisecond fsync loop, and
+    /// the job still fires exactly once.
+    #[tokio::test]
+    #[pa_test_scratch::pa_test]
+    async fn a_deferred_one_shot_attempts_once_per_second_and_fires_once() {
+        struct BusyHooks {
+            now: std::sync::Mutex<u64>,
+            busy: AtomicBool,
+            attempts: AtomicUsize,
+            runs: AtomicUsize,
+        }
+        impl AgentCronSchedulerHooks for BusyHooks {
+            fn run_job(
+                &self,
+                _job: &AgentCronJob,
+            ) -> impl std::future::Future<Output = anyhow::Result<Option<&'static str>>>
+            {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.busy.load(Ordering::SeqCst) {
+                    std::future::ready(Ok(Some("skipped")))
+                } else {
+                    self.runs.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(None))
+                }
+            }
+            fn now(&self) -> u64 {
+                *self.now.lock().unwrap()
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(AgentCronJobStore::new(dir.path().join("jobs.json")));
+        let now = 1_700_000_000_000;
+        store.create(&input("tick", "in 1m", now - 61_000)).unwrap();
+        let hooks = Arc::new(BusyHooks {
+            now: std::sync::Mutex::new(now),
+            busy: AtomicBool::new(true),
+            attempts: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
+        });
+        let scheduler = AgentCronScheduler::new(store.clone(), hooks.clone());
+
+        assert_eq!(scheduler.run_due().await.unwrap(), 0);
+        assert_eq!(hooks.attempts.load(Ordering::SeqCst), 1);
+        *hooks.now.lock().unwrap() = now + 300;
+        assert_eq!(scheduler.run_due().await.unwrap(), 0);
+        assert_eq!(
+            hooks.attempts.load(Ordering::SeqCst),
+            1,
+            "the 300ms retry probe must not spin"
+        );
+        *hooks.now.lock().unwrap() = now + 999;
+        assert_eq!(scheduler.run_due().await.unwrap(), 0);
+        assert_eq!(hooks.attempts.load(Ordering::SeqCst), 1);
+        *hooks.now.lock().unwrap() = now + crate::cron::ONE_SHOT_DEFER_RETRY_MS;
+        hooks.busy.store(false, Ordering::SeqCst);
+        assert_eq!(scheduler.run_due().await.unwrap(), 1);
+        assert_eq!(hooks.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 1);
+        let job = store.list().into_iter().next().unwrap();
+        assert_eq!(job.status, crate::cron::JobStatus::Completed);
+        assert_eq!(job.run_count, 1);
+        assert_eq!(job.next_run_at, None);
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::cron::{
     is_due_job, next_run_at_for_schedule, parse_agent_cron_schedule, parse_iso_millis,
-    AgentCronJob, JobStatus, ScheduleKind,
+    AgentCronJob, JobStatus, ScheduleKind, ONE_SHOT_DEFER_RETRY_MS,
 };
 
 impl AgentCronJobStore {
@@ -347,9 +347,9 @@ impl AgentCronJobStore {
     }
 
     /// Record the outcome of a claimed dispatch: release the claim, mark a deferral or record
-    /// the fire, and complete a one-shot only when it actually ran. The claim already rolled a
-    /// recurring slot and kept a one-shot's target, so a skipped one-shot stays active for the
-    /// next claim. Returns the updated job.
+    /// the fire, and complete a one-shot only when it actually ran. A skipped one-shot stays
+    /// active and retries after [`ONE_SHOT_DEFER_RETRY_MS`]; a recurring job's claim already
+    /// rolled its next slot. Returns the updated job.
     ///
     /// # Errors
     ///
@@ -383,9 +383,14 @@ impl AgentCronJobStore {
                         return job;
                     }
                     if result.outcome == "skipped" && result.error.is_none() {
-                        // A deferral is not a fire. The claim already kept a
-                        // one-shot's target and rolled a recurring slot, so
-                        // only the skip marker changes here.
+                        // A deferral is not a fire. A one-shot stays active
+                        // with a bounded retry so a busy session cannot spin
+                        // the scheduler on a past target; a recurring job's
+                        // claim already rolled its slot.
+                        if job.schedule.kind == ScheduleKind::Once {
+                            job.next_run_at =
+                                Some(iso_from_millis(now.saturating_add(ONE_SHOT_DEFER_RETRY_MS)));
+                        }
                         job.last_skipped_at = Some(now_iso.clone());
                         job.updated_at.clone_from(&now_iso);
                     } else {
@@ -500,14 +505,14 @@ mod tests {
 
     #[pa_test_scratch::pa_test]
     #[test]
-    fn a_deferred_one_shot_keeps_its_target_and_still_fires() {
+    fn a_deferred_one_shot_retries_without_spinning_and_still_fires_once() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
         let now = 1_700_000_000_000;
         let target = now + 600_000;
         let mut once_input = input("one and done", "in 10m", now);
         once_input.session_id = "session-once".to_string();
-        let job = store.create(&once_input).unwrap();
+        let _job = store.create(&once_input).unwrap();
 
         let dispatches = store.claim_due(target, target).unwrap();
         assert_eq!(dispatches.len(), 1);
@@ -524,19 +529,20 @@ mod tests {
             .unwrap();
         assert_eq!(deferred.status, JobStatus::Active);
         assert_eq!(deferred.run_count, 0);
+        let retry_at = target + ONE_SHOT_DEFER_RETRY_MS;
         assert_eq!(
             deferred.next_run_at.as_deref(),
-            Some(iso_from_millis(target).as_str())
+            Some(iso_from_millis(retry_at).as_str())
         );
-        assert!(store.due(target + 1).iter().any(|due| due.id == job.id));
+        assert!(store.due(target + 1).is_empty(), "the retry is bounded");
 
-        let retry = store.claim_due(target + 1, target + 1).unwrap();
+        let retry = store.claim_due(retry_at, retry_at).unwrap();
         assert_eq!(retry.len(), 1);
         let fired = store
             .record_dispatch_result(
                 &retry[0].id,
                 &DispatchResultOptions {
-                    now: Some(target + 1),
+                    now: Some(retry_at),
                     outcome: "ran",
                     error: None,
                 },

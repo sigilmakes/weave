@@ -679,6 +679,11 @@ pub fn next_run_at_for_schedule(
     }
 }
 
+/// A deferred one-shot retries this far after the skip instead of leaving a
+/// past target in place, so a busy session cannot turn the scheduler into a
+/// millisecond fsync loop. One retry per second is the floor.
+pub(crate) const ONE_SHOT_DEFER_RETRY_MS: u64 = 1_000;
+
 /// The next run after a due claim. An interval advances from the scheduled
 /// slot, so a claim that is a little late does not push the cadence later on
 /// every fire. A claim later than one whole interval collapses the downtime
