@@ -57,15 +57,33 @@ pub(crate) struct QueueHooks {
 pub(crate) struct CompactionObservation {
     pub(crate) outcome: &'static str,
     pub(crate) entry: Value,
+    /// The failure text for a failed attempt, when the event carries one.
+    pub(crate) error: Option<String>,
 }
 
 impl CompactionObservation {
     pub(crate) fn from_event(event: &Value, entry: &Value) -> Self {
-        let completed = event.get("result").is_some()
-            && event.get("aborted").and_then(Value::as_bool) != Some(true);
+        let aborted = event.get("aborted").and_then(Value::as_bool) == Some(true);
+        let error = event
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let warning = event.get("errorSeverity").and_then(Value::as_str) == Some("warning");
+        let outcome = if event.get("result").is_some() && !aborted {
+            "ran"
+        } else if aborted {
+            "aborted"
+        } else if warning {
+            "skipped"
+        } else if error.is_some() {
+            "failed"
+        } else {
+            "skipped"
+        };
         Self {
-            outcome: if completed { "ran" } else { "skipped" },
+            outcome,
             entry: entry.clone(),
+            error: if outcome == "failed" { error } else { None },
         }
     }
 
@@ -74,12 +92,22 @@ impl CompactionObservation {
             crate::engine::CompactionOutcome::Compacted { run } => Self {
                 outcome: "ran",
                 entry: run.entry.clone(),
+                error: None,
             },
-            crate::engine::CompactionOutcome::Skipped { .. }
-            | crate::engine::CompactionOutcome::Aborted
-            | crate::engine::CompactionOutcome::Failed { .. } => Self {
+            crate::engine::CompactionOutcome::Skipped { .. } => Self {
                 outcome: "skipped",
                 entry: Value::Null,
+                error: None,
+            },
+            crate::engine::CompactionOutcome::Aborted => Self {
+                outcome: "aborted",
+                entry: Value::Null,
+                error: None,
+            },
+            crate::engine::CompactionOutcome::Failed { error } => Self {
+                outcome: "failed",
+                entry: Value::Null,
+                error: Some(error.clone()),
             },
         }
     }
@@ -290,7 +318,13 @@ impl QueueHooks {
             .and_then(Value::as_str)
             .or_else(|| observation.entry.get("id").and_then(Value::as_str))
             .unwrap_or("none");
-        format!("Outcome: {}\nEntry: {entry}", observation.outcome)
+        match observation.error.as_deref() {
+            Some(error) => format!(
+                "Outcome: {}\nError: {error}\nEntry: {entry}",
+                observation.outcome
+            ),
+            None => format!("Outcome: {}\nEntry: {entry}", observation.outcome),
+        }
     }
 
     /// Observe a worker bind: a brand-new session fires `session:start`,
@@ -467,6 +501,7 @@ impl QueueHooks {
                     && !core.shutdown_requested
                     && !core.queued_input_suspended
                     && !core.compacting
+                    && !core.busy
                     && core.attached_client_ids.is_empty()
                     && core.steering.is_empty()
                     && core.follow_up.is_empty()
@@ -507,6 +542,7 @@ impl QueueHooks {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 !core.compacting
+                    && !core.busy
                     && core.attached_client_ids.is_empty()
                     && core.steering.is_empty()
                     && core.follow_up.is_empty()

@@ -209,6 +209,7 @@ async fn a_compaction_attempt_fires_with_its_outcome_and_entry() {
         &CompactionObservation {
             outcome: "ran",
             entry: json!({ "firstKeptEntryId": "entry-1" }),
+            error: None,
         },
         1_700_000_000_000,
     );
@@ -229,6 +230,7 @@ async fn a_compaction_attempt_fires_with_its_outcome_and_entry() {
         &CompactionObservation {
             outcome: "skipped",
             entry: Value::Null,
+            error: None,
         },
         1_700_000_030_000,
     );
@@ -239,6 +241,7 @@ async fn a_compaction_attempt_fires_with_its_outcome_and_entry() {
         &CompactionObservation {
             outcome: "skipped",
             entry: Value::Null,
+            error: None,
         },
         1_700_000_061_000,
     );
@@ -246,6 +249,44 @@ async fn a_compaction_attempt_fires_with_its_outcome_and_entry() {
     assert_eq!(fired.len(), 1);
     assert!(fired[0].message.contains("Outcome: skipped"));
     assert!(fired[0].message.contains("Entry: none"));
+
+    // A failed attempt reports the failure and its error, not a bare skip.
+    hooks.observe_compaction(
+        &CompactionObservation::from_outcome(&crate::engine::CompactionOutcome::Failed {
+            error: "summarizer route gone".to_string(),
+        }),
+        1_700_000_122_000,
+    );
+    let fired = drain(&core);
+    assert_eq!(fired.len(), 1);
+    assert!(fired[0].message.contains("Outcome: failed"));
+    assert!(fired[0].message.contains("Error: summarizer route gone"));
+}
+
+#[pa_test_scratch::pa_test]
+#[test]
+fn compaction_events_keep_skip_failure_and_abort_distinct() {
+    let entry = json!({ "firstKeptEntryId": "entry-1" });
+    let ran = CompactionObservation::from_event(&json!({ "result": { "ok": true } }), &entry);
+    assert_eq!(ran.outcome, "ran");
+    assert_eq!(ran.error, None);
+
+    let skipped = CompactionObservation::from_event(
+        &json!({ "errorMessage": "nothing to compact", "errorSeverity": "warning" }),
+        &Value::Null,
+    );
+    assert_eq!(skipped.outcome, "skipped");
+    assert_eq!(skipped.error, None);
+
+    let failed = CompactionObservation::from_event(
+        &json!({ "errorMessage": "summarizer route gone" }),
+        &Value::Null,
+    );
+    assert_eq!(failed.outcome, "failed");
+    assert_eq!(failed.error.as_deref(), Some("summarizer route gone"));
+
+    let aborted = CompactionObservation::from_event(&json!({ "aborted": true }), &Value::Null);
+    assert_eq!(aborted.outcome, "aborted");
 }
 
 #[tokio::test]
@@ -334,6 +375,13 @@ async fn idle_fires_once_per_interval_and_is_silent_while_attached() {
     hooks.fire_idle_triggers(base + 240_000);
     assert!(drain(&core).is_empty(), "four minutes is too early");
 
+    // A detached session running a turn is not idle, even with empty lanes.
+    core.lock().unwrap().busy = true;
+    assert!(hooks.next_idle_deadline().is_none());
+    hooks.fire_idle_triggers(base + 300_000);
+    assert!(drain(&core).is_empty(), "a busy turn is not idle");
+    core.lock().unwrap().busy = false;
+
     hooks.fire_idle_triggers(base + 300_000);
     let fired = drain(&core);
     assert_eq!(fired.len(), 1);
@@ -384,6 +432,7 @@ async fn context_and_compaction_share_one_prompt_per_minute() {
             vec![CompactionObservation {
                 outcome: "ran",
                 entry: json!({ "firstKeptEntryId": "entry-9" }),
+                error: None,
             }],
             1_700_000_001_000,
         )
