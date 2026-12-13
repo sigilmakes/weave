@@ -972,11 +972,68 @@ fn core_layer_documents_every_runtime_field() {
         let source = read_workspace_file(relative);
         let fields = python_dataclass_fields(&source, class);
         assert!(!fields.is_empty(), "{relative} has no dataclass {class}");
+        let documented = documented_dataclass_fields(class);
+        assert!(
+            !documented.is_empty(),
+            "the core layer lists no field line for {class}; every documented dataclass \
+             needs a `- `Class`:` line the guard can read"
+        );
         for field in fields {
             assert!(
-                CORE_LAYER.contains(&field),
+                documented.contains(&field),
                 "the core layer documents no {class}.{field}; keep the handle, roster, \
                  and result field lists whole when the runtime gains a field"
+            );
+        }
+    }
+}
+
+/// The field names the core layer lists on one `- Class: ...` line, in
+/// order. Segments are semicolon-separated and each starts with a backticked
+/// field name, optionally followed by its type; a prose gloss after that is
+/// not a field.
+fn documented_dataclass_fields(class: &str) -> Vec<String> {
+    let prefix = format!("- `{class}`:");
+    let Some(line) = CORE_LAYER.lines().find(|line| line.starts_with(&prefix)) else {
+        return Vec::new();
+    };
+    line[prefix.len()..]
+        .split(';')
+        .filter_map(|segment| {
+            let start = segment.find('`')? + 1;
+            let end = segment[start..].find('`')? + start;
+            Some(
+                segment[start..end]
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            )
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The reverse of the missing-field guard: a documented field that the
+/// runtime dataclass no longer has is stale prompt text, and fails here.
+#[pa_test_scratch::pa_test]
+#[test]
+fn core_layer_documents_no_stale_runtime_fields() {
+    for (class, relative) in DOCUMENTED_DATACLASSES {
+        let documented = documented_dataclass_fields(class);
+        assert!(
+            !documented.is_empty(),
+            "the core layer lists no field line for {class}; a guard that skips the \
+             class would hide a stale field list"
+        );
+        let source = read_workspace_file(relative);
+        let fields = python_dataclass_fields(&source, class);
+        for field in &documented {
+            assert!(
+                fields.contains(field),
+                "the core layer documents {class}.{field}, but {relative} has no such \
+                 field; a stale field list must shrink with the runtime class"
             );
         }
     }
