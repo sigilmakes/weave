@@ -85,10 +85,9 @@ impl AgentSessionEngine {
                 } else {
                     let docs = pa_core::packages::docs_path();
                     format!(
-                        "No API key found for {}.\n\nUse /login to log into a provider via OAuth or API key. See:\n  {}\n  {}",
+                        "No API key found for {}.\n\nUse /login to log into a provider via OAuth or API key. See:\n  {}",
                         preflight_model.provider,
-                        docs.join("providers.md").display(),
-                        docs.join("models.md").display()
+                        docs.join("configuration-as-data.md").display()
                     )
                 };
                 return TurnResult::Error {

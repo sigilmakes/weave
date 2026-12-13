@@ -70,13 +70,12 @@ fn discovery_warnings(report: &ModelRefreshReport) -> Vec<String> {
         .collect()
 }
 
-/// Guidance plus the bundled docs paths for providers and models.
+/// Guidance plus the bundled configuration doc.
 fn no_models_available_message() -> String {
     let docs = pa_core::packages::docs_path();
     format!(
-        "No models available. Use /login to log into a provider via OAuth or API key. See:\n  {}\n  {}",
-        docs.join("providers.md").display(),
-        docs.join("models.md").display()
+        "No models available. Use /login to log into a provider via OAuth or API key. See:\n  {}",
+        docs.join("configuration-as-data.md").display()
     )
 }
 
@@ -256,5 +255,17 @@ mod tests {
     #[test]
     fn a_clean_refresh_emits_no_warning() {
         assert!(discovery_warnings(&ModelRefreshReport::default()).is_empty());
+    }
+
+    #[test]
+    fn no_models_message_names_the_shipped_configuration_doc() {
+        let message = no_models_available_message();
+        assert!(
+            message.contains("docs/configuration-as-data.md"),
+            "{message}"
+        );
+        let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/configuration-as-data.md");
+        assert!(doc.is_file(), "missing {}", doc.display());
     }
 }
