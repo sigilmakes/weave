@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    CapabilityRequest, ContextDataMode, Contribution, ContributionKind, HostCapabilities,
-    InvocationEvent, InvocationMode, InvocationOutcome, PluginError, PluginSource,
+    CapabilityFuture, CapabilityRequest, ContextDataMode, Contribution, ContributionKind,
+    HostCapabilities, InvocationEvent, InvocationMode, InvocationOutcome, PluginError,
+    PluginSource,
 };
 
 struct Registered {
@@ -28,6 +29,8 @@ pub(super) struct Generation {
     pub retirement: CancellationToken,
     lua: Lua,
     callbacks: BTreeMap<(ContributionKind, String), Registered>,
+    /// Declared producer sources. They carry no callable and are never invoked.
+    event_sources: Vec<Contribution>,
 }
 
 // Result::map_err needs an owned-error adapter; no Lua error escapes the module.
@@ -105,6 +108,7 @@ pub(super) fn evaluate(source: &PluginSource) -> Result<EvaluatedChunk, PluginEr
             "context_strategies",
             "compactors",
             "providers",
+            "events",
         ],
     )?;
     Ok(EvaluatedChunk { lua, declaration })
@@ -224,6 +228,7 @@ impl Generation {
                             .unwrap_or_default(),
                         mode,
                         context_data,
+                        event_media: false,
                     },
                     callback: entry.get("run").map_err(lua_error)?,
                 };
@@ -232,6 +237,53 @@ impl Generation {
                         "duplicate {field} callback {name}"
                     )));
                 }
+            }
+        }
+        let mut event_sources = Vec::new();
+        if let Some(entries) = declaration
+            .get::<Option<Table>>("events")
+            .map_err(lua_error)?
+        {
+            if entries.raw_len() > 8 {
+                return Err(PluginError::Invalid(
+                    "a plugin may declare at most 8 event sources".into(),
+                ));
+            }
+            for entry in dense_array(&entries, "events")? {
+                validate_fields(&entry, &["name", "description", "media"])?;
+                let name: String = entry.get("name").map_err(lua_error)?;
+                super::names::validate_contribution_name(ContributionKind::EventSource, &name)?;
+                if event_sources
+                    .iter()
+                    .any(|source: &Contribution| source.name == name)
+                {
+                    return Err(PluginError::Invalid(format!(
+                        "duplicate events source {name}"
+                    )));
+                }
+                let description: String = entry
+                    .get::<Option<String>>("description")
+                    .map_err(lua_error)?
+                    .unwrap_or_default();
+                if description.len() > 512 {
+                    return Err(PluginError::Invalid(format!(
+                        "events source {name} description exceeds 512 bytes"
+                    )));
+                }
+                let event_media: bool = entry
+                    .get::<Option<bool>>("media")
+                    .map_err(lua_error)?
+                    .unwrap_or(false);
+                event_sources.push(Contribution {
+                    plugin: source.name.clone(),
+                    generation: id,
+                    kind: ContributionKind::EventSource,
+                    name,
+                    description,
+                    mode: InvocationMode::Unary,
+                    context_data: ContextDataMode::Json,
+                    event_media,
+                });
             }
         }
         lua.remove_hook();
@@ -248,6 +300,7 @@ impl Generation {
             retirement: CancellationToken::new(),
             lua,
             callbacks,
+            event_sources,
         })
     }
 
@@ -255,6 +308,41 @@ impl Generation {
         self.callbacks
             .values()
             .map(|registered| &registered.contribution)
+            .chain(self.event_sources.iter())
+    }
+}
+
+/// Adds the host-owned producer identity to event capabilities. The plugin
+/// cannot choose or overwrite it; every other capability passes through
+/// unchanged.
+struct ScopedCapabilities {
+    plugin: String,
+    generation: Uuid,
+    inner: Arc<dyn HostCapabilities>,
+}
+
+impl HostCapabilities for ScopedCapabilities {
+    fn call(
+        &self,
+        mut request: CapabilityRequest,
+        cancellation: CancellationToken,
+    ) -> CapabilityFuture {
+        if request.operation.starts_with("events.") {
+            let Value::Object(mut input) = request.input else {
+                return Box::pin(async {
+                    Err("events capability input must be a JSON object".into())
+                });
+            };
+            input.insert(
+                "__producer".into(),
+                serde_json::json!({
+                    "plugin": self.plugin,
+                    "generation": self.generation.to_string(),
+                }),
+            );
+            request.input = Value::Object(input);
+        }
+        self.inner.call(request, cancellation)
     }
 }
 
@@ -277,6 +365,7 @@ impl CallScope {
             async move {
                 let request = CapabilityRequest {
                     invocation: scope.invocation,
+                    origin: scope.contribution.kind,
                     operation,
                     input: lua.from_value(input)?,
                 };
@@ -329,6 +418,11 @@ pub(super) async fn run(
     // Cancel this adapter token on both success and failure, independently of delivery.
     let work = cancellation.child_token();
     let _cancel_work_on_exit = work.clone().drop_guard();
+    let capabilities: Arc<dyn HostCapabilities> = Arc::new(ScopedCapabilities {
+        plugin: contribution.plugin.clone(),
+        generation: contribution.generation,
+        inner: capabilities,
+    });
     let scope = CallScope {
         invocation: Uuid::new_v4(),
         contribution: contribution.clone(),

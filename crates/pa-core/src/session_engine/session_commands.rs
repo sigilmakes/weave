@@ -201,14 +201,14 @@ pub async fn execute_plugin_session_command(
     match engine.invoke_plugin_command(target, &command.args).await {
         Ok(value) => execution.push_message(slash_command_result(
             command,
-            value.to_string(),
+            super::plugin_events::redact_tokens(&value.to_string()),
             true,
             "info",
             None,
             true,
         )),
         Err(error) => {
-            let message = error.to_string();
+            let message = super::plugin_events::redact_tokens(&error.to_string());
             execution.push_message(session_command_failure_row(command, &message));
             execution.error = Some(message);
         }

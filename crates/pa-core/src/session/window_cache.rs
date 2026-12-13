@@ -53,7 +53,7 @@ impl Generation {
 /// version (any other version is rebuilt by the full walk). A served
 /// snapshot's `WindowStats` already folds the child usage attributions,
 /// and unread keys are ignored on load (no `deny_unknown_fields`).
-pub(super) const SNAPSHOT_VERSION: u32 = 10;
+pub(super) const SNAPSHOT_VERSION: u32 = 11;
 // `retained_whole_file` is `#[serde(default)]` false: older sidecars
 // deserialize it as false and skip the full-history fast paths until the
 // next walk rewrites the sidecar (a version bump would force a re-walk).
@@ -73,6 +73,10 @@ pub(super) struct Snapshot {
     pub header: String,
     pub start: u64,
     pub leaf: String,
+    /// Every id on the active branch at capture time, including rows older
+    /// than the retained suffix. Branch checks must not need full hydration.
+    #[serde(default)]
+    pub branch_ids: Vec<String>,
     pub thinking: String,
     pub thinking_present: bool,
     pub tier: Option<pa_types::ai::ServiceTier>,
@@ -221,6 +225,9 @@ pub(super) fn committed(
         return;
     };
     id.clone_into(&mut snapshot.leaf);
+    if !snapshot.branch_ids.iter().any(|known| known == id) {
+        snapshot.branch_ids.push(id.to_owned());
+    }
     super::window::update_snapshot(snapshot, entry);
     snapshot.generation = Generation::of(&metadata);
 }

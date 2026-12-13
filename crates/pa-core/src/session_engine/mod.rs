@@ -26,6 +26,7 @@ pub mod messages;
 pub mod ollama_cloud;
 pub(crate) mod optchat;
 mod plugin_context;
+pub mod plugin_events;
 mod plugin_jobs;
 mod plugin_services;
 mod plugin_stages;
@@ -133,6 +134,7 @@ pub struct AgentSession {
     prompt_templates: Vec<PromptTemplate>,
     slash_commands: SlashCommandRegistry,
     plugins: Option<Arc<plugins::SessionPlugins>>,
+    plugin_events: Option<Arc<plugin_events::PluginEvents>>,
     auxiliary_inference: Option<Arc<inference_router::AuxiliaryInference>>,
     plugin_command_barrier: Arc<tokio::sync::Mutex<()>>,
     plugin_jobs: Option<Arc<plugin_jobs::PluginJobs>>,
@@ -194,6 +196,12 @@ impl AgentSession {
         if let Some(jobs) = &self.plugin_jobs {
             jobs.set_sink(sink);
         }
+    }
+
+    /// The session-local plugin event service, when this session has a plugin host.
+    #[must_use]
+    pub fn plugin_events(&self) -> Option<Arc<plugin_events::PluginEvents>> {
+        self.plugin_events.clone()
     }
 
     /// Opaque admitted job IDs for correlating one command or prompt's new work.
@@ -310,6 +318,7 @@ impl AgentSession {
             prompt_templates,
             slash_commands: SlashCommandRegistry::builtin(),
             plugins: None,
+            plugin_events: None,
             auxiliary_inference: None,
             plugin_command_barrier: Arc::default(),
             plugin_jobs: None,

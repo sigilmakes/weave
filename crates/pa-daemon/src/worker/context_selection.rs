@@ -83,9 +83,38 @@ fn write_selection(store: &mut SessionFile, selection: &ContextSelection) -> Res
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum SdkEntryPlacement {
+    ExactParent,
+    Leaf,
+}
+
 struct CoreSessionEntryWriter {
     core: Arc<Mutex<SessionCore>>,
     source: ContextSelectionSource,
+}
+
+impl CoreSessionEntryWriter {
+    fn write(
+        &self,
+        entry: &mut pa_types::session::FileEntry,
+        placement: SdkEntryPlacement,
+    ) -> std::io::Result<()> {
+        let mut write = || -> Result<()> {
+            let mut core = self
+                .core
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session core lock poisoned"))?;
+            validate_source(&core, &self.source)?;
+            let store = core.store.as_mut().context("session store unavailable")?;
+            match placement {
+                SdkEntryPlacement::ExactParent => store.persist_sdk_entry(entry)?,
+                SdkEntryPlacement::Leaf => store.persist_sdk_leaf_entry(entry)?,
+            }
+            Ok(())
+        };
+        write().map_err(std::io::Error::other)
+    }
 }
 
 impl pa_core::session::manager::SessionEntryWriter for CoreSessionEntryWriter {
@@ -108,17 +137,11 @@ impl pa_core::session::manager::SessionEntryWriter for CoreSessionEntryWriter {
     }
 
     fn append(&self, entry: &mut pa_types::session::FileEntry) -> std::io::Result<()> {
-        let mut write = || -> Result<()> {
-            let mut core = self
-                .core
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session core lock poisoned"))?;
-            validate_source(&core, &self.source)?;
-            let store = core.store.as_mut().context("session store unavailable")?;
-            store.persist_sdk_entry(entry)?;
-            Ok(())
-        };
-        write().map_err(std::io::Error::other)
+        self.write(entry, SdkEntryPlacement::ExactParent)
+    }
+
+    fn append_leaf(&self, entry: &mut pa_types::session::FileEntry) -> std::io::Result<()> {
+        self.write(entry, SdkEntryPlacement::Leaf)
     }
 }
 

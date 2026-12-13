@@ -13,6 +13,172 @@ use super::{
     SideQuestionRequest, StartupScope, TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
 };
 
+impl AgentSessionEngine {
+    /// The session-local event service, when the core session is built and has
+    /// a plugin host. The daemon handler uses this one handle for control and
+    /// publisher ingress; no caller-supplied identity crosses it.
+    /// Install the worker-owned wake sink and origin probe before the lazy
+    /// session build. The build applies them to the core event service.
+    pub fn install_plugin_event_wiring(
+        &self,
+        sink: Arc<dyn pa_core::session_engine::plugin_events::PluginEventWakeSink>,
+        origin: Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>,
+    ) {
+        *self
+            .plugin_event_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+        *self
+            .plugin_event_origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(origin);
+    }
+
+    /// Sync build-time handle: the session is constructed before the worker
+    /// runner starts, so the wake sink and origin probe are installed before
+    /// any first publish.
+    pub fn plugin_events_now(
+        &self,
+    ) -> Option<Arc<pa_core::session_engine::plugin_events::PluginEvents>> {
+        self.session.try_lock().ok().and_then(|session| {
+            session
+                .as_ref()
+                .and_then(|engine| engine.session.plugin_events())
+        })
+    }
+
+    /// Cached event handle from build time; safe while a turn holds the
+    /// session lock, unlike `plugin_events_now`.
+    pub fn plugin_event_core_now(
+        &self,
+    ) -> Option<Arc<pa_core::session_engine::plugin_events::PluginEvents>> {
+        self.plugin_event_core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub async fn plugin_events_handle(
+        &self,
+    ) -> Option<Arc<pa_core::session_engine::plugin_events::PluginEvents>> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|engine| engine.session.plugin_events())
+    }
+
+    /// Subscribe one declared event source for this session.
+    ///
+    /// # Errors
+    /// Returns an error for a missing service, an unknown mode, or a rejected
+    /// subscription.
+    pub async fn plugin_event_subscribe(
+        &self,
+        plugin: &str,
+        source: &str,
+        mode: &str,
+        allow_media: Option<bool>,
+    ) -> anyhow::Result<pa_core::session_engine::plugin_events::PluginEventSubscription> {
+        let events = self
+            .plugin_events_handle()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("This session has no plugin event service"))?;
+        let mode = pa_core::session_engine::plugin_events::PluginEventMode::parse(mode)
+            .ok_or_else(|| anyhow::anyhow!("unknown event delivery mode"))?;
+        events.subscribe(plugin, source, mode, allow_media).await
+    }
+
+    /// Disable one event subscription.
+    ///
+    /// # Errors
+    /// Returns an error for a missing service or a failed append.
+    pub async fn plugin_event_unsubscribe(
+        &self,
+        plugin: &str,
+        source: &str,
+    ) -> anyhow::Result<pa_core::session_engine::plugin_events::PluginEventSubscription> {
+        let events = self
+            .plugin_events_handle()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("This session has no plugin event service"))?;
+        events.unsubscribe(plugin, source).await
+    }
+
+    /// Change one enabled event subscription mode in place.
+    ///
+    /// # Errors
+    /// Returns an error for a missing service, unknown mode, or missing
+    /// enabled subscription.
+    pub async fn plugin_event_set_mode(
+        &self,
+        plugin: &str,
+        source: &str,
+        mode: &str,
+        allow_media: Option<bool>,
+    ) -> anyhow::Result<pa_core::session_engine::plugin_events::PluginEventSubscription> {
+        let events = self
+            .plugin_events_handle()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("This session has no plugin event service"))?;
+        let mode = pa_core::session_engine::plugin_events::PluginEventMode::parse(mode)
+            .ok_or_else(|| anyhow::anyhow!("unknown event delivery mode"))?;
+        events.set_mode(plugin, source, mode, allow_media).await
+    }
+
+    pub async fn plugin_event_publish(
+        &self,
+        handoff: &str,
+        event: Value,
+    ) -> pa_core::session_engine::plugin_events::PluginEventReceipt {
+        let Some(events) = self.plugin_events_handle().await else {
+            return pa_core::session_engine::plugin_events::PluginEventReceipt::rejected(
+                "disabled",
+                "This session has no plugin event service",
+            );
+        };
+        let event = match serde_json::from_value(event) {
+            Ok(event) => event,
+            Err(error) => {
+                return pa_core::session_engine::plugin_events::PluginEventReceipt::rejected(
+                    "invalid",
+                    error.to_string(),
+                )
+            }
+        };
+        events.publish_with_handoff(handoff, event).await
+    }
+
+    /// Revoke event handoffs and pending wakes for a plugin/source.
+    ///
+    /// # Errors
+    /// Returns an error when this session has no event service.
+    pub async fn plugin_event_revoke(
+        &self,
+        plugin: &str,
+        source: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let events = self
+            .plugin_events_handle()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("This session has no plugin event service"))?;
+        events.revoke(plugin, source);
+        Ok(())
+    }
+
+    /// List event sources, subscriptions, counters, and recent outcomes.
+    ///
+    /// # Errors
+    /// Returns an error when this session has no event service.
+    pub async fn plugin_event_list(&self) -> anyhow::Result<Value> {
+        let events = self
+            .plugin_events_handle()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("This session has no plugin event service"))?;
+        Ok(events.list())
+    }
+}
+
 impl SessionEngine for AgentSessionEngine {
     fn persists_session_entries(&self) -> bool {
         self.row_sink_ready

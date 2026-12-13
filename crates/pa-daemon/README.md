@@ -253,6 +253,17 @@ broadcast owns its surface here too (the worker's cron-store
 to every client, so any heartbeat mutation anywhere in the daemon reaches
 attached UIs daemon-wide).
 
+## Plugin event ingress
+
+The worker serves the `plugin_events` line-JSON command on the supervisor
+client socket: `list`, `subscribe`, `unsubscribe`, `set_mode`, `publish`, and
+`revoke`. A publish carries only a host-issued handoff token and the event
+payload; the core resolves plugin, generation, source, consent epoch, branch,
+and media allowance from the token. The worker installs the event wake sink
+and origin probe before the lazy session build, admits coalesced best-effort
+wakes that are excluded from the recovery journal, and drops a wake whose
+branch anchor is no longer on the active leaf's path.
+
 ## Non-goals
 No agent behavior inside workers beyond hosting a pa-core engine; no UI.
 

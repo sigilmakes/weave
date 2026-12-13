@@ -709,6 +709,10 @@ fn sequential_appends_keep_reopens_amortized() {
             stats.jsonl_bytes
         );
         assert_eq!(store.leaf_id(), id, "append {i} lost the leaf");
+        assert!(
+            store.branch_ids().contains(&id),
+            "append {i} lost branch membership in the reloaded sidecar"
+        );
         parent = id;
     }
 }

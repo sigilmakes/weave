@@ -8,6 +8,7 @@ use std::sync::Arc;
 use pa_agent::agent::{Agent, AgentInitialState, AgentOptions};
 use pa_agent::stream::StreamFn;
 use pa_agent::types::{Model, ThinkingLevel};
+use pa_ai::types::ModelExt;
 use pa_types::ai::PYTHON_TOOL_NAME;
 
 use crate::resources::{load_resources, ResourceLoaderOptions};
@@ -445,6 +446,18 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         }
         tracing::warn!(%error, "plugin activation failed; keeping ordinary session startup");
     }
+    let plugin_events = std::sync::Arc::new(super::plugin_events::PluginEvents::new(
+        wiring.session.clone(),
+        plugins.host(),
+        session_id.clone(),
+    ));
+    plugin_events.hydrate().await;
+    plugins.set_capability_delegate(
+        "events.",
+        std::sync::Arc::new(super::plugin_events::WeakPluginEvents(
+            std::sync::Arc::downgrade(&plugin_events),
+        )) as std::sync::Arc<dyn crate::plugins::HostCapabilities>,
+    );
     let selected = plugins.context_selection()?;
     let selected_route = format!("{}/{}", selected.plugin, selected.name);
     if stored_context_selection
@@ -709,6 +722,21 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
     // rebuild after a `history.edit` must see a live model switch, not the
     // model this engine was built with.
     let context_model = Arc::new(std::sync::RwLock::new(full_model.clone()));
+    {
+        let model = Arc::clone(&context_model);
+        plugin_events.set_media_capabilities_probe(Arc::new(move || {
+            model
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map_or((false, false), |model| {
+                    (
+                        model.supports_image_input(),
+                        model.supports_audio_user_content(),
+                    )
+                })
+        }));
+    }
     // A `history.edit` writes canonical history mid-turn; the view is
     // assembled through the same path a send uses, so a pinned context strategy
     // still shapes it, and the accepted archive it publishes stops expanding a
@@ -839,7 +867,7 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         // arrives through explicit contributions.
         convert_to_llm: Some(super::request_timing::instrument_convert_to_llm(
             std::sync::Arc::clone(&request_timing_wiring),
-            super::messages::engine_convert_to_llm(),
+            super::messages::engine_convert_to_llm_with(std::sync::Arc::clone(&plugin_events)),
         )),
         // Refresh the durable projection before the model-phase strategy callback.
         transform_context: Some(super::request_timing::instrument_transform_context(
@@ -974,6 +1002,7 @@ async fn create_session_inner(mut config: SessionEngineConfig) -> anyhow::Result
         resources.prompts.clone(),
     );
     session.plugins = Some(Arc::clone(&plugins));
+    session.plugin_events = Some(plugin_events);
     session.plugin_command_barrier = plugin_command_barrier;
     session.plugin_jobs = Some(jobs);
     session.turn_activity = turn_activity;

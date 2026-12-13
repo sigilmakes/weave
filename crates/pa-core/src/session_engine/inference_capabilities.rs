@@ -766,6 +766,7 @@ mod tests {
     fn request(operation: &str, input: Value) -> CapabilityRequest {
         CapabilityRequest {
             invocation: Uuid::new_v4(),
+            origin: crate::plugins::ContributionKind::Provider,
             operation: operation.into(),
             input,
         }
