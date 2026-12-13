@@ -49,7 +49,7 @@ pub(super) fn detail_pairs(entry: &HeartbeatEntry, now_ms: u64) -> Vec<(&'static
 /// a heartbeat that has not fired reads "never".
 pub(super) fn last_run_outcome(entry: &HeartbeatEntry) -> String {
     let Some(last_run_at) = entry.job.last_run_at.as_deref() else {
-        return "never".to_string();
+        return "never run".to_string();
     };
     let outcome = if entry.job.last_error.is_some() {
         "failed"

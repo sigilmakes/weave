@@ -767,7 +767,7 @@ impl HeartbeatsPicker {
             lines.extend(detail_block_lines(theme, width, &visible_pairs));
         }
         if let Some(error) = job_error {
-            lines.push(error_line(theme, width, &format!("Last error: {error}")));
+            lines.push(error_line(theme, width, &error));
         }
         lines.push(Vec::new());
         for (index, (label, _, description)) in actions.iter().enumerate() {
