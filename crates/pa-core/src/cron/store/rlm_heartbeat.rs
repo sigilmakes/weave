@@ -9,6 +9,7 @@ use super::{
     iso_from_millis, now_millis, AgentCronJobStore, CreateAgentCronJobInput,
     RlmHeartbeatStatusUpdate, RlmHeartbeatUpdate,
 };
+use crate::cron::trigger::HookTrigger;
 use crate::cron::{
     next_run_at_for_schedule, parse_agent_cron_schedule, AgentCronJob, JobStatus, ScheduleKind,
     DEFAULT_HEARTBEAT_DELIVERY_MODE,
@@ -45,13 +46,33 @@ impl AgentCronJobStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the schedule is invalid or not recurring.
+    /// Returns an error when the prompt is empty, the trigger or time
+    /// schedule is invalid, or both are supplied.
     pub fn create_rlm_heartbeat(
         &self,
         input: &CreateAgentCronJobInput,
     ) -> anyhow::Result<AgentCronJob> {
         let now = input.now.unwrap_or_else(now_millis);
-        let parsed = parse_agent_cron_schedule(&input.schedule_text, now)?;
+        let trigger = input
+            .trigger
+            .as_deref()
+            .map(HookTrigger::parse)
+            .transpose()?;
+        let (schedule, next_run_at, trigger) = if let Some(trigger) = trigger {
+            let text = trigger.canonical();
+            (
+                crate::cron::AgentCronSchedule {
+                    kind: ScheduleKind::Once,
+                    expression: text.clone(),
+                    interval_ms: None,
+                },
+                None,
+                Some(text),
+            )
+        } else {
+            let parsed = parse_agent_cron_schedule(&input.schedule_text, now)?;
+            (parsed.0, Some(iso_from_millis(parsed.1)), None)
+        };
         let prompt = input.prompt.trim();
         if prompt.is_empty() {
             anyhow::bail!("RLM heartbeat instruction cannot be empty");
@@ -73,10 +94,12 @@ impl AgentCronJobStore {
             cwd: input.cwd.clone(),
             label: normalize_optional_label(input.label.as_deref()),
             prompt: prompt.to_string(),
-            schedule: parsed.0,
+            schedule,
+            trigger,
+            trigger_armed: true,
             created_at: now_iso.clone(),
             updated_at: now_iso,
-            next_run_at: Some(iso_from_millis(parsed.1)),
+            next_run_at,
             last_run_at: None,
             last_skipped_at: None,
             last_error: None,
@@ -102,6 +125,9 @@ impl AgentCronJobStore {
         update: &RlmHeartbeatUpdate,
     ) -> anyhow::Result<Option<AgentCronJob>> {
         let now = update.now.unwrap_or_else(now_millis);
+        if update.trigger.is_some() && update.schedule_text.is_some() {
+            anyhow::bail!("RLM heartbeat update accepts either trigger or schedule, not both");
+        }
         let now_iso = iso_from_millis(now);
         let mut updated: Option<AgentCronJob> = None;
         let mut matched = false;
@@ -133,10 +159,28 @@ impl AgentCronJobStore {
                     }
                     next.prompt = prompt.to_string();
                 }
+                if let Some(trigger_text) = &update.trigger {
+                    match HookTrigger::parse(trigger_text) {
+                        Ok(trigger) => {
+                            let text = trigger.canonical();
+                            next.trigger = Some(text.clone());
+                            next.schedule = crate::cron::AgentCronSchedule {
+                                kind: ScheduleKind::Once,
+                                expression: text,
+                                interval_ms: None,
+                            };
+                            next.next_run_at = None;
+                            next.trigger_armed = true;
+                        }
+                        Err(_) => return job,
+                    }
+                }
                 if let Some(schedule_text) = &update.schedule_text {
                     match parse_agent_cron_schedule(schedule_text, now) {
                         Ok(parsed) => {
                             next.schedule = parsed.0;
+                            next.trigger = None;
+                            next.trigger_armed = true;
                             // A paused one-shot keeps its target: resuming it
                             // must not recompute a relative delay.
                             next.next_run_at = if next.status == JobStatus::Paused
@@ -159,7 +203,12 @@ impl AgentCronJobStore {
                     }
                     Some(RlmHeartbeatStatusUpdate::Resume) => {
                         next.status = JobStatus::Active;
-                        if next.schedule.kind == ScheduleKind::Once {
+                        if next.trigger.is_some() {
+                            // A trigger has no clock target; resuming re-arms
+                            // its crossing state.
+                            next.trigger_armed = true;
+                            next.next_run_at = None;
+                        } else if next.schedule.kind == ScheduleKind::Once {
                             // A consumed one-shot has no target left; the
                             // update is rejected rather than firing at "now".
                             if next.next_run_at.is_none() {

@@ -30,6 +30,9 @@ pub(super) struct TurnRunner {
     /// runner reads it at every boundary so a create-time rebind is always
     /// current.
     pub(super) herdr: std::sync::Arc<std::sync::Mutex<crate::herdr::HerdrReporter>>,
+    /// The session's hook-trigger observer. Tests that drive no triggers
+    /// leave it absent.
+    pub(super) scheduled: Option<std::sync::Arc<crate::scheduled_jobs::ScheduledJobs>>,
 }
 
 /// The idle-passivation context on the turn runner: the worker token
@@ -115,7 +118,10 @@ impl TurnRunner {
                     let _ = self.emit_action_update(&snapshot);
                 }
                 self.push_roster_delta();
-                self.run_turn(engine, items).await;
+                let compactions = self.run_turn(engine, items).await;
+                if let Some(scheduled) = &self.scheduled {
+                    scheduled.observe_settled_turn(compactions).await;
+                }
             } else {
                 self.idle_notify.notify_waiters();
                 // Every park re-stamps the activity end: the idle-eviction
@@ -319,10 +325,12 @@ impl TurnRunner {
         &self,
         engine: std::sync::Arc<dyn SessionEngine>,
         items: Vec<QueuedItem>,
-    ) {
+    ) -> Vec<crate::scheduled_jobs::CompactionObservation> {
         let Some((first, batched)) = items.split_first() else {
-            return;
+            return Vec::new();
         };
+        let settled_compactions = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let compaction_sink = std::sync::Arc::clone(&settled_compactions);
         self.emit_turn_event(json!({ "type": "agent_start" }));
         self.emit_turn_event(json!({ "type": "turn_start" }));
         // The pane reporter's run boundary (TS `agent_start`): working.
@@ -592,6 +600,9 @@ impl TurnRunner {
                             }),
                         );
                     }
+                    compaction_sink.lock().unwrap().push(
+                        crate::scheduled_jobs::CompactionObservation::from_event(payload, entry),
+                    );
                 }
                 match &event {
                     EngineEvent::ModelChange(change) => {
@@ -1216,6 +1227,8 @@ impl TurnRunner {
                 let _ = done.send(result.clone());
             }
         }
+        let compactions = settled_compactions.lock().unwrap().clone();
+        compactions
     }
 
     /// The post-turn queue projection: an unchanged snapshot stays

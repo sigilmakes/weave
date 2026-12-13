@@ -16,6 +16,8 @@ await rlm_heartbeat.create("check test progress", schedule="every 5m", label="te
 await rlm_heartbeat.create("watch build", delivery_mode="follow_up")
 await rlm_heartbeat.create("re-check after the deploy", schedule="in 20m")
 await rlm_heartbeat.create("daily review", schedule="at 2026-12-13 09:00")
+await rlm_heartbeat.create("trim context", trigger="context:75")
+await rlm_heartbeat.create("welcome back", trigger="session:resume")
 await rlm_heartbeat.list()
 await rlm_heartbeat.update("job-id", status="pause")
 await rlm_heartbeat.delete("job-id")
@@ -36,19 +38,38 @@ daemon restart. A paused one-shot keeps its target. The listing's
 `next_run_at_local` is the local wall clock; `missed_runs` counts occurrences
 skipped while the daemon was down (the first due occurrence still fires once).
 
+## Triggers
+
+Pass `trigger` instead of a time schedule:
+
+- `session:start` / `session:resume` — once per session at a worker bind;
+  a restart inside the same session does not fire it again.
+- `idle:5m` — once per idle interval, where idle means a settled turn with
+  no attached client. Activity and attachment re-arm the interval.
+- `context:75` — once when usage crosses 75%; it re-arms only after usage
+  falls into the 5-point band (70%) and crosses again. `context:75:10` sets
+  a 10-point band.
+- `compaction:settled` — once per compaction attempt, with `ran` or
+  `skipped` and the first kept entry id.
+
+Context and compaction triggers share a one-minute delivery cooldown per
+session, so a session that crosses 90% and then compacts gets at most one
+prompt. A trigger hook has no `next_run_at`; its listing carries `trigger` and
+`trigger_armed`.
+
 ## API
 
 - `await rlm_heartbeat.list(include_inactive=False)` — list this session's
   internal RLM heartbeats. By default this includes active and paused entries.
 - `await rlm_heartbeat.create(instruction, interval=None, label=None,
-  delivery_mode=None, schedule=None)` — create a heartbeat for this session.
+  delivery_mode=None, schedule=None, trigger=None)` — create a heartbeat.
   The default is every 5 minutes. Pass `schedule` for a cron, interval,
   one-shot delay, or local at-time; `interval` is the older name for the same
   field and cannot be combined with it. Multiple heartbeats may run at once;
   use labels to distinguish them. `delivery_mode` is `"steer"` (default) or
   `"follow_up"`.
 - `await rlm_heartbeat.update(id, instruction=None, interval=None, label=None,
-  status=None, delivery_mode=None, schedule=None)` — update one RLM heartbeat
+  status=None, delivery_mode=None, schedule=None, trigger=None)` — update one RLM heartbeat
   by id. `status` may be `"pause"` or `"resume"`; `delivery_mode` may be
   `"steer"` or `"follow_up"`. A one-shot keeps its target while paused.
 - `await rlm_heartbeat.delete(id)` — cancel one RLM heartbeat by id.

@@ -91,6 +91,8 @@ impl AgentCronJobStore {
             label: normalize_optional_label(input.label.as_deref()),
             prompt: prompt.to_string(),
             schedule: parsed.0,
+            trigger: None,
+            trigger_armed: true,
             created_at: now_iso.clone(),
             updated_at: now_iso,
             next_run_at: Some(iso_from_millis(parsed.1)),

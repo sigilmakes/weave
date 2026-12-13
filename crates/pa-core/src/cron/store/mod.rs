@@ -15,6 +15,7 @@ mod jobs;
 mod rlm_heartbeat;
 mod session_artifacts;
 mod state;
+mod trigger;
 
 pub use session_artifacts::read_scheduled_jobs_artifact;
 
@@ -132,6 +133,8 @@ impl AgentCronJobStore {
                     label: job.label.clone(),
                     prompt: job.prompt.clone(),
                     schedule: job.schedule.clone(),
+                    trigger: job.trigger.clone(),
+                    trigger_armed: job.trigger_armed,
                     created_at: job.created_at.clone(),
                 })
                 .collect::<Vec<_>>(),
@@ -150,6 +153,7 @@ pub struct CreateAgentCronJobInput {
     pub label: Option<String>,
     pub prompt: String,
     pub schedule_text: String,
+    pub trigger: Option<String>,
     pub source: Option<String>,
     pub runtime_kind: Option<String>,
     pub delivery_mode: Option<DeliveryMode>,
@@ -189,6 +193,7 @@ pub struct RlmHeartbeatUpdate {
     pub label: Option<String>,
     pub prompt: Option<String>,
     pub schedule_text: Option<String>,
+    pub trigger: Option<String>,
     pub status: Option<RlmHeartbeatStatusUpdate>,
     pub delivery_mode: Option<DeliveryMode>,
     pub now: Option<u64>,
@@ -222,6 +227,8 @@ struct HeartbeatCatalogEntry {
     label: Option<String>,
     prompt: String,
     schedule: AgentCronSchedule,
+    trigger: Option<String>,
+    trigger_armed: bool,
     created_at: String,
 }
 

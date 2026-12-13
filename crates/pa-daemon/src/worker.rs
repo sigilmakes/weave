@@ -373,6 +373,7 @@ impl Worker {
             Arc::clone(&events),
             Arc::clone(&recovery),
         ));
+        scheduled.start_idle_loop();
         let (engine, agent_engine, roster_pushes): (
             std::sync::Arc<dyn SessionEngine>,
             Option<std::sync::Arc<crate::agent_engine::AgentSessionEngine>>,
@@ -680,12 +681,14 @@ impl Worker {
                     worker_token,
                 },
                 herdr: std::sync::Arc::clone(&herdr_slot),
+                scheduled: Some(std::sync::Arc::clone(&scheduled)),
             };
             tokio::spawn(async move {
                 runner.run().await;
             });
             (engine, agent_engine, roster_pushes)
         };
+        scheduled.set_engine(&engine);
         let side_questions = crate::side_question::SideQuestionManager::new(
             std::sync::Arc::clone(&engine),
             events.clone(),

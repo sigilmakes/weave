@@ -624,6 +624,9 @@ impl Worker {
         if let Err(error) = self.bind_scheduled_jobs().await {
             return response_failure(None, "create", &error.to_string(), None);
         }
+        // A session-start or session-resume hook fires at the bind, once per
+        // session: the row's `lastRunAt` survives worker restarts.
+        self.scheduled.observe_session(is_continuing);
         // Recovery journal writes must not happen while holding the core
         // lock: record_recovery locks the core to read the store.
         let _ = self.record_recovery(true, "create");
