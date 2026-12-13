@@ -624,11 +624,12 @@ impl PluginEvents {
         Ok(subscription)
     }
 
-    /// Change one enabled subscription's mode in place.
+    /// Host grant/update: change an enabled subscription's mode/media in
+    /// place, or subscribe a missing or disabled row as a fresh grant.
     ///
     /// # Errors
-    /// Returns an error when no enabled subscription exists or the new row
-    /// cannot be appended.
+    /// Returns an error for an inactive source, an undeclared media request,
+    /// or a failed subscription append.
     pub async fn set_mode(
         &self,
         plugin: &str,
