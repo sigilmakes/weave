@@ -1,4 +1,4 @@
-"""Tiny rlm-compatible kernel shim for Prime Agent."""
+"""Tiny rlm-compatible kernel shim for Weave."""
 
 from __future__ import annotations
 
@@ -146,10 +146,10 @@ def _parse_host_reply(request_type: str, reply: dict[str, Any]) -> dict[str, Any
 
 
 async def host_request(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Send a typed request to the Prime Agent host and await its reply.
+    """Send a typed request to the Weave host and await its reply.
 
     This is the kernel side of the generic host bridge: Python skills call
-    ``await host_request("<type>", {...})`` and the TypeScript host dispatches
+    ``await host_request("<type>", {...})`` and the host dispatches
     on the type. Raises RuntimeError when the host reports an error or when no
     handler for the type is registered in this session.
     """
@@ -179,7 +179,7 @@ async def spawn(
     thinking: str | None = None,
     context: str | dict[str, int] | None = None,
 ) -> RLMSpawnHandle:
-    """Spawn a recursive Prime Agent child and return once its task is admitted.
+    """Spawn a recursive Weave child and return once its task is admitted.
 
     ``name`` is required, at most 64 characters, and unique among siblings.
     ``model`` selects a child with a ``provider/model`` selector or a short form
